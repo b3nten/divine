@@ -177,13 +177,13 @@ impl Supervisor {
         // collision with the parent ID). Failed attempts can safely leave gaps.
         let previous = agent
             .history
-            .iter()
+            .message_refs()
+            .into_iter()
             .flat_map(|m| m.tool_calls())
             .filter(|c| matches!(c.name.as_str(), "spawn_agent" | "spawn_worker"))
             .count() as u64;
         let mut template = agent.clone();
-        template.history = Vec::new();
-        template.history_items = History::default();
+        template.history = History::default();
         template.checkpoint = None;
         template.subagents = Arc::default();
         template.context = None;

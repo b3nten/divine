@@ -66,8 +66,7 @@ pub struct Agent {
     subagent_context: Option<Arc<dyn SubagentContext>>,
     max_subagents: usize,
     request: CompletionRequest,
-    history: Vec<Arc<Message>>,
-    history_items: History<()>,
+    history: History<()>,
     compactor: Arc<dyn Compactor>,
     context: Option<Arc<dyn ContextSource>>,
     checkpoint: Option<Checkpoint>,
@@ -178,8 +177,7 @@ impl Agent {
             subagent_context: None,
             max_subagents: 6,
             request: CompletionRequest::default(),
-            history: Vec::new(),
-            history_items: History::default(),
+            history: History::default(),
             compactor: Arc::new(CompactionPolicy::default()),
             context: None,
             checkpoint: None,
@@ -195,18 +193,15 @@ impl Agent {
         self
     }
     pub fn with_history(mut self, history: impl IntoIterator<Item = Message>) -> Self {
-        let messages: Vec<Message> = history.into_iter().collect();
-        self.history_items = History::from_messages(messages.clone());
-        self.history = messages.into_iter().map(Arc::new).collect();
+        self.history = History::from_messages(history);
         self.checkpoint = None;
         self
     }
-    /// Restore a conversation from its unified history, deriving the pure model
-    /// messages and latest checkpoint from the items.
+    /// Restore a conversation from its unified history, deriving the latest
+    /// checkpoint from the items.
     pub fn with_transcript(mut self, history: History<()>) -> Self {
-        self.history = history.messages().into_iter().map(Arc::new).collect();
         self.checkpoint = history.latest_checkpoint();
-        self.history_items = history;
+        self.history = history;
         self
     }
     pub fn with_checkpoint(mut self, checkpoint: Option<Checkpoint>) -> Self {
@@ -221,8 +216,7 @@ impl Agent {
     /// history and may choose whether to append the returned messages.
     pub async fn step(&self, messages: &[Arc<Message>]) -> Result<Step, AgentError> {
         let mut agent = self.clone();
-        agent.history = messages.to_vec();
-        agent.history_items =
+        agent.history =
             History::from_messages(messages.iter().map(|message| message.as_ref().clone()));
         agent.checkpoint = None;
         let mut driver = driver::Driver::direct(agent);

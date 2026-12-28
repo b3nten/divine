@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use celeste_client::display::{NoticeDisplay, hidden_tool, tool_action};
 use celeste_client::{
     CompactionId, CompactionOutcome, CompactionRecord, HistoryItem, ServerExtension, ServerHistory,
     ServerItem, StatusId, StatusRecord, StatusReport,
@@ -176,40 +177,23 @@ impl ToolRow {
 
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
         // Keep coordination calls in history so a later failure can appear in place.
-        if matches!(
-            self.name.as_str(),
-            "list_agents"
-                | "list_workers"
-                | "inspect_agent"
-                | "inspect_worker"
-                | "wait_agent"
-                | "wait_worker"
-        ) && !self.failed()
-        {
+        if hidden_tool(&self.name, self.failed()) {
             return;
         }
         let (symbol, color) = self.state();
-        let action = match self.name.as_str() {
-            "spawn_agent" | "spawn_worker" => Some("delegate"),
-            "send_agent" | "send_worker" => Some("follow_up"),
-            "wait_agent" | "wait_worker" => Some("wait_for"),
-            "close_agent" | "close_worker" => Some("close"),
-            "list_agents" | "list_workers" => Some("workers"),
-            "inspect_agent" | "inspect_worker" => Some("inspect"),
-            _ => None,
-        };
+        let action = tool_action(&self.name);
         let preview = self.preview();
         lines.push(status_header(
             symbol,
             color,
-            action.unwrap_or(&self.name),
+            action,
             preview.as_deref(),
             width,
         ));
         if !self.expanded {
             return;
         }
-        if action.is_some() {
+        if action != self.name.as_str() {
             // Show the full task below the header only when the preview was clipped.
             if let Some(text) = preview.as_deref()
                 && lines
@@ -422,72 +406,11 @@ struct WorkerReport {
 
 impl WorkerReport {
     fn from_notice(notice: &Notice) -> Self {
-        let raw_title = notice
-            .title
-            .as_deref()
-            .map(|title| title.strip_prefix("Subagent ").unwrap_or(title));
-        let child = notice
-            .meta
-            .get("child")
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                let title = raw_title?;
-                if title == "awaiting answer" {
-                    return None;
-                }
-                title
-                    .split_once(" · ")
-                    .or_else(|| title.split_once(" asks"))
-                    .or_else(|| title.split_once(" stopped"))
-                    .or_else(|| title.split_once(" failed"))
-                    .map(|(name, _)| name)
-                    .filter(|name| !name.is_empty())
-            });
-        let role = notice
-            .meta
-            .get("role")
-            .and_then(serde_json::Value::as_str)
-            .filter(|role| !role.is_empty() && *role != "worker");
-        let label = match notice.kind.as_str() {
-            "subagent.question" => match child {
-                Some(child) => format!("{child} asks"),
-                None => "Worker asks".into(),
-            },
-            "subagent.waiting" => match child {
-                Some(child) => format!("{child} awaiting answer"),
-                None => "Awaiting answer".into(),
-            },
-            "subagent.error" => {
-                let stopped = raw_title.is_some_and(|t| t.contains("stopped"));
-                match (child, stopped) {
-                    (Some(child), true) => format!("{child} stopped"),
-                    (Some(child), false) => format!("{child} failed"),
-                    (None, true) => "Worker stopped".into(),
-                    (None, false) => "Worker failed".into(),
-                }
-            }
-            "subagent.report" => match (child, role) {
-                (Some(child), Some(role)) => format!("{child} · {role}"),
-                (Some(child), None) => child.to_owned(),
-                (None, _) => raw_title.unwrap_or("Worker").to_owned(),
-            },
-            _ => raw_title.unwrap_or("Notice").to_owned(),
-        };
-        // Never fold a request for input or an error into routine activity.
-        let expanded = matches!(
-            notice.kind.as_str(),
-            "subagent.question" | "subagent.error" | "subagent.waiting"
-        ) || raw_title.is_some_and(|title| {
-            title.contains(" asks (")
-                || title == "awaiting answer"
-                || title.ends_with(" failed")
-                || title.ends_with("stopped at the round limit")
-        });
+        let display = NoticeDisplay::from_notice(notice);
         Self {
-            label,
-            body: notice.body.trim().to_owned(),
-            expanded,
+            label: display.label,
+            body: display.body,
+            expanded: display.expanded_by_default,
         }
     }
 

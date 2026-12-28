@@ -2,6 +2,7 @@
 //! a normal `celeste_core::Model`; it never needs the provider's API key.
 mod assistant;
 mod connection;
+pub mod display;
 mod live;
 mod turn;
 mod voice;

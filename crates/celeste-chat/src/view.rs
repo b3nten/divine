@@ -1145,8 +1145,9 @@ mod tests {
         assert_eq!(line(10).trim_end(), "");
         assert_eq!(line(11).trim_end(), "›");
         assert_eq!(buffer[(0, 0)].fg, accent());
-        assert_eq!(buffer[(6, 0)].fg, dim());
-        assert_eq!(buffer[(9, 0)].fg, ink());
+        assert_eq!(buffer[(6, 0)].fg, accent());
+        assert_eq!(buffer[(9, 0)].fg, dim());
+        assert_eq!(buffer[(12, 0)].fg, ink());
         assert_eq!(buffer[(17, 0)].fg, dim());
         for (page, color) in [
             (Page::Model, ink()),
@@ -1210,10 +1211,10 @@ mod tests {
         );
         assert!(
             app.hits
-                .contains(&(Rect::new(0, 0, 6, 1), Page::Workspaces))
+                .contains(&(Rect::new(0, 0, 9, 1), Page::Workspaces))
         );
         assert!(app.hits.contains(&(Rect::new(0, 1, 7, 1), Page::Reconnect)));
-        assert!(app.hits.contains(&(Rect::new(9, 0, 5, 1), Page::Sessions)));
+        assert!(app.hits.contains(&(Rect::new(12, 0, 5, 1), Page::Sessions)));
         assert!(app.hits.contains(&(Rect::new(0, 2, 29, 1), Page::Model)));
         assert!(app.hits.contains(&(Rect::new(0, 3, 11, 1), Page::Worker)));
     }

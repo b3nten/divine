@@ -137,7 +137,7 @@ impl Drop for Driver {
 impl Driver {
     pub fn direct(mut agent: Agent) -> Self {
         agent.cancel = agent.cancel.child();
-        let next_compaction = agent.history_items.next_compaction_id().get();
+        let next_compaction = agent.history.next_compaction_id().get();
         Self {
             agent,
             mail: None,
@@ -153,7 +153,7 @@ impl Driver {
     }
 
     pub fn actor(agent: Agent, mail: Mailbox) -> Self {
-        let next_compaction = agent.history_items.next_compaction_id().get();
+        let next_compaction = agent.history.next_compaction_id().get();
         Self {
             agent,
             mail: Some(mail),
@@ -177,9 +177,8 @@ impl Driver {
     }
 
     fn commit(&mut self, content: Message) {
-        self.agent.history.push(Arc::new(content.clone()));
         self.agent
-            .history_items
+            .history
             .push(HistoryItem::Message(content.clone()));
         self.emit(EventKind::Committed { content });
     }
@@ -327,7 +326,7 @@ impl Driver {
         };
         let reasoning = self.agent.request.reasoning;
         self.agent
-            .history_items
+            .history
             .push(HistoryItem::Configured(ConfiguredEntry {
                 provider: provider.clone(),
                 model: model.clone(),
@@ -789,11 +788,10 @@ impl Driver {
             .max_duration
             .map(|duration| Instant::now() + duration);
         if let Some(checkpoint) = &self.agent.checkpoint {
-            checkpoint
-                .validate(&self.agent.history)
-                .map_err(Stop::Error)?;
+            let messages = self.agent.history.message_arcs();
+            checkpoint.validate(&messages).map_err(Stop::Error)?;
         }
-        let turn_start = self.agent.history.len();
+        let turn_start = self.agent.history.message_count();
         let resume = input.is_none();
         if let Some(message) = input {
             self.commit(message);
@@ -838,8 +836,8 @@ impl Driver {
                 }
                 Ok(step) if step.is_finished() && self.steering.is_empty() => {
                     return Ok(Run {
-                        messages: self.agent.history.clone(),
-                        history: self.agent.history_items.clone(),
+                        messages: self.agent.history.message_arcs(),
+                        history: self.agent.history.clone(),
                         checkpoint: self.agent.checkpoint.clone(),
                         answer: step.assistant.into(),
                         rounds,
@@ -855,11 +853,12 @@ impl Driver {
     }
 
     fn request(&self, checkpoint: Option<&Checkpoint>) -> Result<CompletionRequest, Stop> {
+        let history = self.agent.history.message_arcs();
         let messages = self
             .agent
             .compactor
             .context(
-                &self.agent.history,
+                &history,
                 checkpoint,
                 self.agent.model.spec().context_window,
             )
@@ -895,7 +894,7 @@ impl Driver {
         let covered = previous
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.covered_messages);
-        if self.agent.history.len() <= covered {
+        if self.agent.history.message_count() <= covered {
             return Err(Stop::Error(AgentError::Compaction(
                 "no new history to compact".into(),
             )));
@@ -907,7 +906,7 @@ impl Driver {
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
         self.agent
-            .history_items
+            .history
             .push(HistoryItem::Compaction(CompactionRecord::Started {
                 id,
                 automatic,
@@ -919,7 +918,7 @@ impl Driver {
             instructions: preview,
         });
         let model = self.agent.model.clone();
-        let history = self.agent.history.clone();
+        let history = self.agent.history.message_arcs();
         let result = self
             .compact_work(deadline, model, history, previous, covered, instructions)
             .await;
@@ -931,7 +930,7 @@ impl Driver {
             },
         };
         self.agent
-            .history_items
+            .history
             .push(HistoryItem::Compaction(CompactionRecord::Ended {
                 id,
                 outcome: outcome.clone(),
@@ -986,9 +985,10 @@ impl Driver {
     }
 
     pub async fn step(&mut self, deadline: Option<Instant>) -> Result<Step, Stop> {
-        celeste_core::check(&self.agent.history).map_err(|error| Stop::Error(error.into()))?;
+        let messages = self.agent.history.message_arcs();
+        celeste_core::check(&messages).map_err(|error| Stop::Error(error.into()))?;
         let request = CompletionRequest {
-            messages: self.agent.history.clone(),
+            messages,
             tools: self.agent.tools.specs(),
             ..self.agent.request.clone()
         };
@@ -1011,7 +1011,7 @@ impl Driver {
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.covered_messages);
         let used = compaction::estimate(&request).saturating_add(self.token_correction);
-        if self.agent.history.len().saturating_sub(covered) > 1
+        if self.agent.history.message_count().saturating_sub(covered) > 1
             && self.agent.compactor.should_compact(&request, window, used)
         {
             request = self.compact(deadline, None).await?;
@@ -1020,8 +1020,9 @@ impl Driver {
                 .checkpoint
                 .as_ref()
                 .is_some_and(|checkpoint| checkpoint.covered_messages > turn_start)
+                && let Some(original) = self.agent.history.message_at(turn_start)
             {
-                let original = self.agent.history[turn_start].text();
+                let original = original.text();
                 let mut resume = String::from(match mode {
                     RoundMode::Normal => {
                         "Continue the unfinished task from the checkpoint and recent results. \
@@ -1045,7 +1046,7 @@ impl Driver {
             && self
                 .agent
                 .history
-                .last()
+                .last_message()
                 .is_some_and(|message| message.is_model_output())
         {
             request.messages.push(Arc::new(Message::user(
@@ -1135,7 +1136,7 @@ impl Driver {
             .tool_calls()
             .next()
             .is_some()
-            .then(|| Arc::new(self.agent.history.clone()))
+            .then(|| Arc::new(self.agent.history.message_arcs()))
             .unwrap_or_default();
         let mut stop = None;
         // Keep the combined base64 payload of a tool round below the 16 MiB frame limit.

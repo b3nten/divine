@@ -1,6 +1,7 @@
 use super::{Checkpoint, CompactionId};
 use celeste_core::{Message, Reasoning};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// One item in the durable conversation history: either a model-facing message
 /// or a record of something that happened to the thread around it.
@@ -77,6 +78,52 @@ impl<T> History<T> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Number of model-facing messages in the history.
+    pub fn message_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item, HistoryItem::Message(_)))
+            .count()
+    }
+
+    /// Borrowed model-facing messages, in transcript order.
+    pub fn message_refs(&self) -> Vec<&Message> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                HistoryItem::Message(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Shared model-facing messages, in transcript order.
+    pub fn message_arcs(&self) -> Vec<Arc<Message>> {
+        self.message_refs()
+            .into_iter()
+            .map(|message| Arc::new(message.clone()))
+            .collect()
+    }
+
+    /// The message at `index` among the model-facing messages.
+    pub fn message_at(&self, index: usize) -> Option<&Message> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                HistoryItem::Message(message) => Some(message),
+                _ => None,
+            })
+            .nth(index)
+    }
+
+    /// The most recent model-facing message, if any.
+    pub fn last_message(&self) -> Option<&Message> {
+        self.items.iter().rev().find_map(|item| match item {
+            HistoryItem::Message(message) => Some(message),
+            _ => None,
+        })
     }
 
     /// The latest completed compaction, if any.
