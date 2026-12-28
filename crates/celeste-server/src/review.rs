@@ -2,7 +2,7 @@
 
 use crate::{config::NamedModel, server::Resolver};
 use celeste_core::{
-    CompletionRequest, Message, Reasoning, ResponseFormat, Role, ToolCall, ToolContext, ToolSpec,
+    CompletionRequest, Message, Reasoning, ResponseFormat, ToolCall, ToolContext, ToolSpec,
 };
 use celeste_protocol::ReviewDecision;
 use serde::Deserialize;
@@ -291,15 +291,16 @@ pub(crate) fn excerpt(history: &[Arc<Message>]) -> String {
     let start = history.len().saturating_sub(6);
     let last_user = history
         .iter()
-        .rposition(|message| message.role == Role::User);
+        .rposition(|message| matches!(message.as_ref(), Message::User { .. }));
     for (index, message) in history.iter().enumerate() {
         if index < start && Some(index) != last_user {
             continue;
         }
-        let role = match message.role {
-            Role::User => "User",
-            Role::Assistant => "Assistant",
-            Role::System | Role::Tool => continue,
+        let role = match message.as_ref() {
+            Message::User { .. } => "User",
+            Message::Assistant(_) => "Assistant",
+            Message::Notice(_) => "Notice",
+            Message::System { .. } | Message::Tool { .. } => continue,
         };
         let text = message.text();
         let text = text.trim();

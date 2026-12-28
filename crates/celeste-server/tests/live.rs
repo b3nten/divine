@@ -29,7 +29,7 @@ async fn a_thread_answers_a_question_against_a_real_provider() {
             EventKind::Delta {
                 delta: celeste_core::Delta::Text { text: chunk },
             } => text.push_str(&chunk),
-            EventKind::Committed { content } if content.role == celeste_core::Role::Assistant => {
+            EventKind::Committed { content } if content.is_model_output() => {
                 committed += 1;
                 assert!(
                     content.text().to_lowercase().contains("pong"),
@@ -99,7 +99,7 @@ async fn a_thread_reads_a_file_with_a_tool_and_answers_from_it() {
                     tool_text.push_str(result.text());
                 }
             }
-            EventKind::Committed { content } if content.role == celeste_core::Role::Assistant => {
+            EventKind::Committed { content } if content.is_model_output() => {
                 final_text = content.text();
             }
             EventKind::Failed { error } => panic!("the thread failed: {error}"),

@@ -1,4 +1,4 @@
-use celeste_core::{Delta, Message, Script, ScriptedModel, Usage};
+use celeste_core::{AssistantMessage, Delta, Script, ScriptedModel, Usage};
 use celeste_server::Server;
 use std::{fs, process::Stdio, sync::Arc};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -24,7 +24,7 @@ async fn piped_ask_requires_configuration_and_only_writes_the_final_answer() {
 
     let model = Arc::new(ScriptedModel::new(vec![Script {
         deltas: vec![Delta::reasoning("private"), Delta::text("draft")],
-        message: Some(Message::assistant("final\n").with_usage(Usage {
+        message: Some(AssistantMessage::text_message("final\n").with_usage(Usage {
             input_tokens: 42,
             ..Default::default()
         })),

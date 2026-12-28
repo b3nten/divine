@@ -1,5 +1,5 @@
 use crate::{Client, Error, Result, encode};
-use celeste_core::{Message, Role};
+use celeste_core::Message;
 use celeste_protocol::{
     EventKind, MAX_FRAME, TurnEvent, TurnRequest, TurnResult,
     http::{MAX_RECORD, TURNS},
@@ -62,7 +62,7 @@ impl Stream for TurnStream {
             Poll::Ready(Some(Ok(TurnEvent::Event(kind)))) => {
                 if let EventKind::Committed { content } = &kind {
                     this.messages.push(content.clone());
-                    if content.role == Role::Assistant {
+                    if content.is_model_output() {
                         this.answer = Some(content.clone());
                     }
                 }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use arboard::Clipboard;
-use celeste_core::{Attachment, Message, Part, Role};
+use celeste_core::{Attachment, Message, UserPart};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -237,10 +237,10 @@ impl Input {
 
     pub(crate) fn message(&self, set: &commands::CommandSet) -> Message {
         let text = set.unescape(&self.draft.text, &self.draft.literal_slashes);
-        Self::compose(&text, &self.draft.slots)
+        Message::user_parts(Self::compose(&text, &self.draft.slots))
     }
 
-    fn compose(text: &str, slots: &[Slot]) -> Message {
+    fn compose(text: &str, slots: &[Slot]) -> Vec<UserPart> {
         let mut parts = Vec::new();
         let mut splits = text.split(PASTE);
         let mut chunk = splits.next().unwrap_or_default().to_owned();
@@ -250,18 +250,18 @@ impl Input {
                 Some(Slot::Paste(paste)) => chunk.push_str(&paste.text),
                 Some(Slot::Image(image)) => {
                     if !chunk.is_empty() {
-                        parts.push(Part::text(std::mem::take(&mut chunk)));
+                        parts.push(UserPart::text(std::mem::take(&mut chunk)));
                     }
-                    parts.push(Part::Attachment((*image.attachment).clone()));
+                    parts.push(UserPart::Attachment((*image.attachment).clone()));
                 }
                 None => {}
             }
             chunk.push_str(part);
         }
         if !chunk.is_empty() || parts.is_empty() {
-            parts.push(Part::text(chunk));
+            parts.push(UserPart::text(chunk));
         }
-        Message::new(Role::User, parts)
+        parts
     }
 
     pub(crate) fn attachments(&self) -> impl Iterator<Item = &Attachment> + '_ {
@@ -390,9 +390,9 @@ impl Input {
         let text = &self.draft.text;
         let prefix = (start + 1 + name.len()).min(text.len());
         let first = text[..prefix].matches(PASTE).count();
-        let mut message = Self::compose(&text[prefix..], &self.draft.slots[first..]);
-        trim_message_parts(&mut message.parts);
-        message
+        let mut parts = Self::compose(&text[prefix..], &self.draft.slots[first..]);
+        trim_message_parts(&mut parts);
+        Message::user_parts(parts)
     }
 
     pub(crate) fn slash_token(&self, set: &commands::CommandSet) -> Option<Range<usize>> {
@@ -757,17 +757,17 @@ impl Input {
     }
 }
 
-fn trim_message_parts(parts: &mut Vec<Part>) {
-    if let Some(Part::Text { text }) = parts.first_mut() {
+fn trim_message_parts(parts: &mut Vec<UserPart>) {
+    if let Some(UserPart::Text { text }) = parts.first_mut() {
         *text = text.trim_start_matches([' ', '\t']).to_owned();
     }
-    if matches!(parts.first(), Some(Part::Text { text }) if text.is_empty()) {
+    if matches!(parts.first(), Some(UserPart::Text { text }) if text.is_empty()) {
         parts.remove(0);
     }
-    if let Some(Part::Text { text }) = parts.last_mut() {
+    if let Some(UserPart::Text { text }) = parts.last_mut() {
         *text = text.trim_end_matches([' ', '\t']).to_owned();
     }
-    if matches!(parts.last(), Some(Part::Text { text }) if text.is_empty()) {
+    if matches!(parts.last(), Some(UserPart::Text { text }) if text.is_empty()) {
         parts.pop();
     }
 }
@@ -1299,8 +1299,15 @@ mod tests {
         Attachment::new(path, "image/png", vec![byte])
     }
 
-    fn message_parts(input: &Input) -> Vec<Part> {
-        input.message(chat()).parts
+    fn user_parts(message: Message) -> Vec<UserPart> {
+        match message {
+            Message::User { parts } => parts,
+            other => panic!("expected a user message, got {other:?}"),
+        }
+    }
+
+    fn message_parts(input: &Input) -> Vec<UserPart> {
+        user_parts(input.message(chat()))
     }
 
     #[test]
@@ -1315,15 +1322,15 @@ mod tests {
         input.insert_attachment(two.clone());
         input.insert(" after");
         let message = input.message(chat());
-        assert_eq!(message.role, Role::User);
+        assert!(matches!(&message, Message::User { .. }));
         assert_eq!(
-            message.parts,
+            message_parts(&input),
             vec![
-                Part::text("before a\nb\nc\nd"),
-                Part::Attachment(one.clone()),
-                Part::text("middle"),
-                Part::Attachment(two.clone()),
-                Part::text(" after"),
+                UserPart::text("before a\nb\nc\nd"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("middle"),
+                UserPart::Attachment(two.clone()),
+                UserPart::text(" after"),
             ]
         );
         // `.text()` only joins text parts; attachment order lives in `parts`.
@@ -1333,7 +1340,7 @@ mod tests {
         let mut only_image = Input::default();
         let solo = image("solo.png", 3);
         only_image.insert_attachment(solo.clone());
-        assert_eq!(message_parts(&only_image), vec![Part::Attachment(solo)]);
+        assert_eq!(message_parts(&only_image), vec![UserPart::Attachment(solo)]);
     }
 
     #[test]
@@ -1371,14 +1378,14 @@ mod tests {
         press(&mut bare, Left, NONE);
         press(&mut bare, Delete, NONE);
         assert_eq!(bare.draft.text, "xy");
-        assert_eq!(message_parts(&bare), vec![Part::text("xy")]);
+        assert_eq!(message_parts(&bare), vec![UserPart::text("xy")]);
         press(&mut bare, Char('z'), CTRL);
         assert_eq!(
             message_parts(&bare),
             vec![
-                Part::text("x"),
-                Part::Attachment(pic.clone()),
-                Part::text("y"),
+                UserPart::text("x"),
+                UserPart::Attachment(pic.clone()),
+                UserPart::text("y"),
             ]
         );
         bare.move_to("x".len() + PASTE.len(), false);
@@ -1425,11 +1432,11 @@ mod tests {
         assert_eq!(
             message_parts(&input),
             vec![
-                Part::text("a"),
-                Part::Attachment(one.clone()),
-                Part::text("b"),
-                Part::Attachment(two.clone()),
-                Part::text("c"),
+                UserPart::text("a"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("b"),
+                UserPart::Attachment(two.clone()),
+                UserPart::text("c"),
             ]
         );
 
@@ -1437,25 +1444,25 @@ mod tests {
         assert_eq!(
             message_parts(&input),
             vec![
-                Part::text("a"),
-                Part::Attachment(one.clone()),
-                Part::text("b"),
-                Part::Attachment(two.clone()),
+                UserPart::text("a"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("b"),
+                UserPart::Attachment(two.clone()),
             ]
         );
         press(&mut input, Char('z'), CTRL);
         assert_eq!(
             message_parts(&input),
             vec![
-                Part::text("a"),
-                Part::Attachment(one.clone()),
-                Part::text("b"),
+                UserPart::text("a"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("b"),
             ]
         );
         press(&mut input, Char('z'), CTRL);
         assert_eq!(
             message_parts(&input),
-            vec![Part::text("a"), Part::Attachment(one.clone())]
+            vec![UserPart::text("a"), UserPart::Attachment(one.clone())]
         );
         for _ in 0..3 {
             press(&mut input, Char('y'), CTRL);
@@ -1463,11 +1470,11 @@ mod tests {
         assert_eq!(
             message_parts(&input),
             vec![
-                Part::text("a"),
-                Part::Attachment(one.clone()),
-                Part::text("b"),
-                Part::Attachment(two.clone()),
-                Part::text("c"),
+                UserPart::text("a"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("b"),
+                UserPart::Attachment(two.clone()),
+                UserPart::text("c"),
             ]
         );
 
@@ -1478,9 +1485,9 @@ mod tests {
         assert_eq!(
             message_parts(&input),
             vec![
-                Part::text("a"),
-                Part::Attachment(one.clone()),
-                Part::text("bc"),
+                UserPart::text("a"),
+                UserPart::Attachment(one.clone()),
+                UserPart::text("bc"),
             ]
         );
         press(&mut input, Char('z'), CTRL);
@@ -1551,11 +1558,11 @@ mod tests {
         input.insert(" last ");
         assert!(input.command_has_image(start));
         assert_eq!(
-            input.command_message(start, "queue").parts,
+            user_parts(input.command_message(start, "queue")),
             vec![
-                Part::text("first "),
-                Part::Attachment(two.clone()),
-                Part::text(" last"),
+                UserPart::text("first "),
+                UserPart::Attachment(two.clone()),
+                UserPart::text(" last"),
             ]
         );
         // A command with only an image carries no empty text chunks.
@@ -1565,8 +1572,8 @@ mod tests {
         only.insert_attachment(two.clone());
         assert!(only.command_has_image(start));
         assert_eq!(
-            only.command_message(start, "steer").parts,
-            vec![Part::Attachment(two)]
+            user_parts(only.command_message(start, "steer")),
+            vec![UserPart::Attachment(two)]
         );
     }
 }

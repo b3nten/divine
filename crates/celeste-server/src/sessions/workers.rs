@@ -228,7 +228,7 @@ async fn delegated_work_survives_reattach_but_not_a_fork() {
     .await
     .unwrap();
     let saved = sessions.store.load(id).unwrap().messages();
-    assert_eq!(saved.iter().filter(|m| m.subagent_report).count(), 1);
+    assert_eq!(saved.iter().filter(|m| m.is_notice()).count(), 1);
     assert!(saved.last().unwrap().text().contains("Final"));
     assert_eq!(
         sessions.store.thread(id).unwrap().title,

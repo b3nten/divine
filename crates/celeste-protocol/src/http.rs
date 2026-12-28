@@ -1,5 +1,5 @@
 use crate::{PendingMessage, SessionOptions, ThreadId, TurnStatus, VERSION};
-use celeste_core::{CompletionRequest, Delta, Message};
+use celeste_core::{AssistantMessage, CompletionRequest, Delta};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -107,7 +107,7 @@ impl Completion {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum CompletionEvent {
     Delta(Delta),
-    Completed(Message),
+    Completed(AssistantMessage),
     Error(String),
 }
 

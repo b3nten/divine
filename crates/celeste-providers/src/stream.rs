@@ -1,7 +1,7 @@
 //! Pull-based SSE decoding. Dropping CompletionStream drops the HTTP response too.
 use celeste_core::{
-    CompletionStream, Delta, Message, ModelError, Part, Result, Role, StopReason, StreamItem,
-    ToolCall, Usage,
+    AssistantMessage, AssistantPart, CompletionStream, Delta, ModelError, Result, StopReason,
+    StreamItem, ToolCall, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ pub trait StreamDecoder: Send {
     fn complete(&self) -> bool {
         false
     }
-    fn finish(self: Box<Self>) -> Result<Message>;
+    fn finish(self: Box<Self>) -> Result<AssistantMessage>;
 }
 
 pub(super) fn decode(
@@ -97,14 +97,14 @@ struct Call {
 
 pub(crate) struct Assembly {
     pub provider: String,
-    pub message: Message,
+    pub message: AssistantMessage,
     calls: BTreeMap<u64, Call>,
     deltas: Vec<Delta>,
 }
 
 impl Assembly {
     pub fn new(model: &ModelSpec) -> Self {
-        let mut message = Message::new(Role::Assistant, vec![]);
+        let mut message = AssistantMessage::default();
         message.echo.insert("source", json!(model.provider));
         message.echo.insert("model", json!(model.name));
         Self {
@@ -144,11 +144,10 @@ impl Assembly {
         }
         let parts = &mut self.message.parts;
         match (reasoning, parts.last_mut()) {
-            (true, Some(Part::Reasoning { text: s })) | (false, Some(Part::Text { text: s })) => {
-                s.push_str(text)
-            }
-            (true, _) => parts.push(Part::reasoning(text)),
-            (false, _) => parts.push(Part::text(text)),
+            (true, Some(AssistantPart::Reasoning { text: s }))
+            | (false, Some(AssistantPart::Text { text: s })) => s.push_str(text),
+            (true, _) => parts.push(AssistantPart::reasoning(text)),
+            (false, _) => parts.push(AssistantPart::text(text)),
         }
         self.deltas.push(if reasoning {
             Delta::Reasoning { text: text.into() }
@@ -242,7 +241,7 @@ impl Assembly {
             .or(usage.reasoning_tokens);
     }
 
-    pub fn finish(mut self) -> Result<Message> {
+    pub fn finish(mut self) -> Result<AssistantMessage> {
         if self.message.stop.is_none() {
             return Err(self.error("stream ended without a completion event"));
         }
@@ -261,7 +260,7 @@ impl Assembly {
                 }
                 self.message
                     .parts
-                    .push(Part::ToolCall(ToolCall::new(&call.id, &call.name, args)));
+                    .push(AssistantPart::ToolCall(ToolCall::new(&call.id, &call.name, args)));
             }
             if !self.calls.is_empty() {
                 self.message.stop = Some(StopReason::ToolUse);

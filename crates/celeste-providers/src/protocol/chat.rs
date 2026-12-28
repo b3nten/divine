@@ -5,14 +5,14 @@ use crate::{
     stream::{Assembly, StreamDecoder},
 };
 use celeste_core::{
-    Attachment, CompletionRequest, Delta, Message, ModelSpec, Part, Result, Role, StopReason,
-    ToolResult,
+    AssistantMessage, AssistantPart, Attachment, CompletionRequest, Delta, Message, ModelSpec,
+    Result, StopReason, ToolResult, UserPart,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) trait Dialect: Send + Sync + 'static {
-    fn replay(&self, _message: &Message, _wire: &mut Value) {}
+    fn replay(&self, _assistant: &AssistantMessage, _wire: &mut Value) {}
 
     fn thinking(&self, _text: &str) -> Option<Value> {
         None
@@ -67,7 +67,6 @@ pub(crate) fn request(
 }
 
 fn append(d: &dyn Dialect, model: &ModelSpec, m: &Message, out: &mut Vec<Value>) {
-    let replay = m.role == Role::Assistant && same_origin(m, model);
     let attachment = |file: &Attachment| {
         if !model.input.supports(file) {
             return json!({"type":"text","text":format!("[{} omitted: unsupported by this model]",file.media_type)});
@@ -78,33 +77,62 @@ fn append(d: &dyn Dialect, model: &ModelSpec, m: &Message, out: &mut Vec<Value>)
             json!({"type":"image_url","image_url":{"url":data_url(file)}})
         }
     };
-    let mut chunks = vec![];
-    let mut calls = vec![];
-    for part in &m.parts {
-        match part {
-            Part::ToolResult(r) => {
-                let files = r.output.attachments.iter().map(attachment).collect();
+    match m {
+        Message::System { text } => out.push(json!({"role":"system","content":text})),
+        Message::User { parts } => {
+            let chunks = parts
+                .iter()
+                .map(|part| match part {
+                    UserPart::Text { text } => json!({"type": "text", "text": text}),
+                    UserPart::Attachment(file) => attachment(file),
+                })
+                .collect();
+            out.push(wire_message("user", chunks, vec![]));
+        }
+        Message::Notice(notice) => {
+            out.push(json!({"role":"user","content":notice.wire_text()}));
+        }
+        Message::Tool { results } => {
+            let mut chunks = vec![];
+            for r in results {
+                let files = r.output.attachments.iter().map(&attachment).collect();
                 let content = d.tool_output(r, files, &mut chunks);
                 out.push(json!({"role":"tool","tool_call_id":r.id,"content":content}));
             }
-            Part::ToolCall(c) => calls.push(json!({
-                "type": "function", "id": c.id,
-                "function": {"name": c.name, "arguments": arguments(&c.arguments)},
-            })),
-            Part::Attachment(file) => chunks.push(attachment(file)),
-            Part::Text { text } => chunks.push(json!({"type": "text", "text": text})),
-            Part::Reasoning { text } if replay => chunks.extend(d.thinking(text)),
-            _ => {}
+            // Legacy tool images are siblings, not associated with individual call IDs.
+            // Send them only after all the parallel tool responses have been answered.
+            if !chunks.is_empty() {
+                out.push(wire_message("user", chunks, vec![]));
+            }
+        }
+        Message::Assistant(assistant) => {
+            let replay = same_origin(assistant, model);
+            let mut chunks = vec![];
+            let mut calls = vec![];
+            for part in &assistant.parts {
+                match part {
+                    AssistantPart::Text { text } => {
+                        chunks.push(json!({"type": "text", "text": text}));
+                    }
+                    AssistantPart::Reasoning { text } if replay => chunks.extend(d.thinking(text)),
+                    AssistantPart::Reasoning { .. } => {}
+                    AssistantPart::ToolCall(c) => calls.push(json!({
+                        "type": "function", "id": c.id,
+                        "function": {"name": c.name, "arguments": arguments(&c.arguments)},
+                    })),
+                    AssistantPart::Signature { .. } => {}
+                }
+            }
+            let mut message = wire_message("assistant", chunks, calls);
+            if replay {
+                d.replay(assistant, &mut message);
+            }
+            out.push(message);
         }
     }
-    // Legacy tool images are siblings, not associated with individual call IDs.
-    // Send them only after all the parallel tool responses have been answered.
-    let role = match m.role {
-        Role::Tool if chunks.is_empty() => return,
-        Role::Tool | Role::User => "user",
-        Role::System => "system",
-        Role::Assistant => "assistant",
-    };
+}
+
+fn wire_message(role: &str, chunks: Vec<Value>, calls: Vec<Value>) -> Value {
     let content = match chunks.as_slice() {
         [one] if one["type"] == "text" => one["text"].clone(),
         [] => json!(""),
@@ -114,10 +142,7 @@ fn append(d: &dyn Dialect, model: &ModelSpec, m: &Message, out: &mut Vec<Value>)
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
     }
-    if replay {
-        d.replay(m, &mut message);
-    }
-    out.push(message);
+    message
 }
 
 pub(crate) fn repeats_stop(choice: &Value, stop: &StopReason) -> bool {
@@ -159,7 +184,7 @@ impl<D: Dialect> Decoder<D> {
 }
 
 impl<D: Dialect> StreamDecoder for Decoder<D> {
-    fn finish(self: Box<Self>) -> Result<Message> {
+    fn finish(self: Box<Self>) -> Result<AssistantMessage> {
         self.state.finish()
     }
 

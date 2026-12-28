@@ -6,7 +6,7 @@
 
 use std::{collections::VecDeque, sync::Mutex};
 
-use crate::{Delta, Message};
+use crate::{AssistantMessage, Delta};
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 
@@ -18,7 +18,7 @@ pub struct Script {
     pub deltas: Vec<Delta>,
     /// The message the provider says the turn was. `None` is a stream that
     /// stops without ever saying: what arrived is all there is.
-    pub message: Option<Message>,
+    pub message: Option<AssistantMessage>,
     /// Never ends. A test uses this to act while a turn is in flight — to
     /// cancel it, to type into it — without racing the provider.
     pub hangs: bool,
@@ -30,7 +30,7 @@ impl Script {
         let text = text.into();
         Self {
             deltas: vec![Delta::Text { text: text.clone() }],
-            message: Some(Message::assistant(text)),
+            message: Some(AssistantMessage::text_message(text)),
             hangs: false,
         }
     }
@@ -45,7 +45,7 @@ impl Script {
                     name: call.name.clone(),
                 })
                 .collect(),
-            message: Some(Message::tool_use(calls)),
+            message: Some(AssistantMessage::tool_use(calls)),
             hangs: false,
         }
     }

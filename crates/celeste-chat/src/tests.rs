@@ -48,7 +48,7 @@ async fn finish_paste(app: &mut App) {
 
 #[tokio::test]
 async fn drops_add_local_images_in_order_and_preserve_draft_on_failure() {
-    use celeste_core::Part;
+    use celeste_core::UserPart;
     let mut app = fixture();
     start_chat(&mut app);
     let dir = tempfile::tempdir().unwrap();
@@ -66,8 +66,11 @@ async fn drops_add_local_images_in_order_and_preserve_draft_on_failure() {
         .unwrap();
     finish_paste(&mut app).await;
     let draft = app.input.message(&crate::commands::chat::COMMANDS);
+    let Message::User { parts } = &draft else {
+        panic!("draft should be a user message");
+    };
     assert!(
-        matches!(draft.parts.as_slice(), [Part::Text { text }, Part::Attachment(a), Part::Text { text: middle }, Part::Attachment(b)] if text == "compare " && middle == " with " && a == b && a.data == png.data)
+        matches!(parts.as_slice(), [UserPart::Text { text }, UserPart::Attachment(a), UserPart::Text { text: middle }, UserPart::Attachment(b)] if text == "compare " && middle == " with " && a == b && a.data == png.data)
     );
     assert!(render(&mut app, 100, 20).contains("a picture.png"));
     std::fs::write(&path, b"invalid image").unwrap();
@@ -1059,7 +1062,7 @@ async fn literal_slashes_are_sent_as_messages_without_executing_commands() {
         let mut messages = Vec::new();
         loop {
             match live.next().await.unwrap().kind {
-                EventKind::Committed { content } if content.role == celeste_core::Role::User => {
+                EventKind::Committed { content } if matches!(content, Message::User { .. }) => {
                     messages.push(content.text());
                 }
                 EventKind::Idle { .. } => break,
@@ -1735,7 +1738,7 @@ async fn computing_without_a_summary_disappears_on_commit_and_replay() {
 #[tokio::test]
 async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
     use MouseEventKind::{ScrollDown, ScrollUp};
-    use celeste_core::{Part, Role};
+    use celeste_core::AssistantPart;
 
     let mut app = fixture();
     start_chat(&mut app);
@@ -1765,10 +1768,10 @@ async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
     assert_eq!(app.transcript.max_top, outer_top);
     assert_eq!(app.transcript.top, None);
     app.receive(event(EventKind::Committed {
-        content: Message::new(
-            Role::Assistant,
-            vec![Part::reasoning(text), Part::text("answer")],
-        ),
+        content: Message::assistant_parts(vec![
+            AssistantPart::reasoning(text),
+            AssistantPart::text("answer"),
+        ]),
     }));
     let screen = render(&mut app, 64, 24);
     assert_eq!(screen.matches("✦ computing ▾").count(), 1);
@@ -1791,18 +1794,16 @@ async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
 
 #[tokio::test]
 async fn reasoning_entries_toggle_independently_and_reflow_on_resize() {
-    use celeste_core::{Part, Role};
+    use celeste_core::AssistantPart;
 
     let mut app = fixture();
     start_chat(&mut app);
-    app.transcript.reset(History::from_messages([Message::new(
-        Role::Assistant,
-        vec![
-            Part::reasoning(" \n"),
-            Part::reasoning("first"),
-            Part::reasoning("second\n".repeat(14)),
-        ],
-    )]));
+    app.transcript
+        .reset(History::from_messages([Message::assistant_parts(vec![
+            AssistantPart::reasoning(" \n"),
+            AssistantPart::reasoning("first"),
+            AssistantPart::reasoning("second\n".repeat(14)),
+        ])]));
     let screen = render(&mut app, 64, 24);
     assert_eq!(screen.matches("✦ computing").count(), 2);
     app.handle(click(&screen, "✦ computing")).await.unwrap();
@@ -2048,10 +2049,7 @@ fn live_events_replace_deltas_and_update_authoritative_settings() {
     }));
     assert!(render(&mut app, 96, 25).contains("preview"));
     app.receive(event(EventKind::Committed {
-        content: Message::new(
-            celeste_core::Role::Assistant,
-            vec![celeste_core::Part::text("answer")],
-        ),
+        content: Message::assistant("answer"),
     }));
     app.receive(event(EventKind::Configured {
         provider: "other".into(),
@@ -2303,7 +2301,6 @@ async fn queued_messages_render_above_the_notice_and_clear_from_a_button() {
 
 #[tokio::test]
 async fn mid_turn_messages_steer_by_default_and_the_steer_command_still_works() {
-    use celeste_core::Role;
     use celeste_core::Script;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2333,7 +2330,7 @@ async fn mid_turn_messages_steer_by_default_and_the_steer_command_still_works() 
         let mut idle = false;
         if let ServerEvent::Agent(agent) = &event {
             match &agent.kind {
-                EventKind::Committed { content } if content.role == Role::User => {
+                EventKind::Committed { content } if matches!(content, Message::User { .. }) => {
                     user_commits.push(content.text());
                 }
                 EventKind::Idle { .. } => idle = true,
@@ -2365,7 +2362,7 @@ async fn mid_turn_messages_steer_by_default_and_the_steer_command_still_works() 
         let mut idle = false;
         if let ServerEvent::Agent(agent) = &event {
             match &agent.kind {
-                EventKind::Committed { content } if content.role == Role::User => {
+                EventKind::Committed { content } if matches!(content, Message::User { .. }) => {
                     user_commits.push(content.text());
                 }
                 EventKind::Idle { .. } => idle = true,
@@ -2389,7 +2386,6 @@ async fn mid_turn_messages_steer_by_default_and_the_steer_command_still_works() 
 
 #[tokio::test]
 async fn steer_commands_interject_into_the_running_turn() {
-    use celeste_core::Role;
     use celeste_core::Script;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2414,7 +2410,7 @@ async fn steer_commands_interject_into_the_running_turn() {
         let mut idle = false;
         if let ServerEvent::Agent(agent) = &event {
             match &agent.kind {
-                EventKind::Committed { content } if content.role == Role::User => {
+                EventKind::Committed { content } if matches!(content, Message::User { .. }) => {
                     user_commits.push(content.text());
                 }
                 EventKind::Idle { .. } => idle = true,
@@ -2438,7 +2434,6 @@ async fn steer_commands_interject_into_the_running_turn() {
 
 #[tokio::test]
 async fn ctrl_c_cancels_once_then_quits_and_retry_resumes_the_turn() {
-    use celeste_core::Role;
     use celeste_core::Script;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2472,10 +2467,10 @@ async fn ctrl_c_cancels_once_then_quits_and_retry_resumes_the_turn() {
         let mut idle = false;
         if let ServerEvent::Agent(agent) = &event {
             match &agent.kind {
-                EventKind::Committed { content } if content.role == Role::User => {
+                EventKind::Committed { content } if matches!(content, Message::User { .. }) => {
                     user_commits += 1;
                 }
-                EventKind::Committed { content } if content.role == Role::Assistant => {
+                EventKind::Committed { content } if matches!(content, Message::Assistant(_)) => {
                     assistant_commits.push(content.text());
                 }
                 EventKind::Idle { .. } => idle = true,

@@ -187,11 +187,11 @@ async fn raw_children_accept_text_and_structured_messages() {
             break;
         }
     }
-    let message = Message::user("look").with_part(Part::Attachment(Attachment::new(
+    let message = Message::user("look").with_attachment(Attachment::new(
         "shots/pic.png",
         "image/png",
         vec![1, 2, 3],
-    )));
+    ));
     assert!(supervisor.say_message(child, message.clone()));
     loop {
         if matches!(receive(&mut inbox).await, EventKind::ChildSaid { .. }) {

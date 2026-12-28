@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use celeste_client::{Client, VoiceEvent, VoiceReceiver, VoiceSender};
-use celeste_core::{CompletionRequest, Role, Script, ScriptedModel};
+use celeste_core::{CompletionRequest, Message, Script, ScriptedModel};
 use celeste_protocol::voice::{Command, Event, INPUT_SAMPLES};
 use celeste_server::{Config, Server, config::TitleModel};
 use tokio::{sync::mpsc, time::timeout};
@@ -385,7 +385,7 @@ async fn voice_turn_transcribes_answers_plays_audio_and_keeps_history() {
             requests[5]
                 .messages
                 .iter()
-                .any(|message| message.role == Role::Assistant && message.text() == SECOND_ANSWER),
+                .any(|message| message.is_model_output() && message.text() == SECOND_ANSWER),
             "fully acknowledged answer should remain intact"
         );
 
@@ -600,7 +600,8 @@ fn assert_interrupted(request: &CompletionRequest, confirmed: &str, unplayed: &s
         .iter()
         .rev()
         .find(|message| {
-            message.role == Role::User && message.text().contains("Voice playback interrupted")
+            matches!(message.as_ref(), Message::User { .. })
+                && message.text().contains("Voice playback interrupted")
         })
         .map(|message| message.text())
         .expect("request has no interrupted playback user message");
@@ -627,7 +628,7 @@ fn last_user_message(request: &CompletionRequest) -> String {
         .messages
         .iter()
         .rev()
-        .find(|message| message.role == Role::User)
+        .find(|message| matches!(message.as_ref(), Message::User { .. }))
         .map(|message| message.text())
         .expect("request has no user message")
 }
@@ -637,7 +638,8 @@ fn metadata_count(request: &CompletionRequest) -> usize {
         .messages
         .iter()
         .filter(|message| {
-            message.role == Role::User && message.text().contains("Voice playback interrupted")
+            matches!(message.as_ref(), Message::User { .. })
+                && message.text().contains("Voice playback interrupted")
         })
         .count()
 }

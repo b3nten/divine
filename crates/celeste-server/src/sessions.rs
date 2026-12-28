@@ -12,7 +12,7 @@ use crate::{
 use celeste_agent::{
     Agent, Event, EventKind, HistoryItem, IdleReason, ThreadHandle, ThreadId, TurnLimits,
 };
-use celeste_core::{Delta, Model, ModelSource, Role, repair};
+use celeste_core::{Delta, Message, Model, ModelSource, repair};
 use celeste_protocol::{
     Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ModelConfig,
     PreferenceChange, Preferences, ServerEvent, ServerExtension, ServerHistory, ServerItem,
@@ -816,7 +816,7 @@ impl Titles {
         let generate = model != crate::config::TitleModel::Disabled
             && !history
                 .iter()
-                .any(|message| message.role == Role::User && !message.subagent_report);
+                .any(|message| matches!(message, Message::User { .. }));
         Some(Self {
             fork_point,
             generator: generate.then(|| title::Generator {
@@ -1006,7 +1006,7 @@ async fn run(
                         error: format!("session save failed: {error}"),
                     }));
                 }
-                let user = matches!(&event.kind, EventKind::Committed { content } if content.role == Role::User && !content.subagent_report);
+                let user = matches!(&event.kind, EventKind::Committed { content } if matches!(content, Message::User { .. }));
                 let update_title = {
                     let mut state = state.lock().unwrap();
                     state.publish(event);

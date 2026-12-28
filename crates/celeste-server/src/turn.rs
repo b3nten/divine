@@ -5,7 +5,7 @@ use crate::{
     review::{ModelReviewer, REVIEW_TIMEOUT, ReviewSetup, ReviewThread},
 };
 use celeste_agent::{Agent, TurnLimits};
-use celeste_core::{Message, Role, Usage};
+use celeste_core::{Message, Usage};
 use celeste_protocol::{TurnEvent, TurnRequest};
 use futures_util::Stream;
 use std::{io, sync::Arc, time::Duration};
@@ -95,7 +95,11 @@ fn events(agent: Agent, input: Message, start: usize) -> impl Stream<Item = Turn
             Err(error) => TurnEvent::Error(error.to_string()),
             Ok(run) => {
                 let mut usage = Usage::default();
-                for item in run.messages[start..].iter().filter(|m| m.role == Role::Assistant).filter_map(|m| m.usage) {
+                for item in run.messages[start..]
+                    .iter()
+                    .filter(|m| m.is_model_output())
+                    .filter_map(|m| m.usage())
+                {
                     usage.input_tokens = usage.input_tokens.saturating_add(item.input_tokens);
                     usage.output_tokens = usage.output_tokens.saturating_add(item.output_tokens);
                     add(&mut usage.cached_input_tokens, item.cached_input_tokens);

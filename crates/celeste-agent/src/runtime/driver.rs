@@ -1,5 +1,7 @@
 use super::*;
-use celeste_core::{Part, Role, ToolCall, ToolContext, ToolError, ToolOutput, ToolResult};
+use celeste_core::{
+    AssistantMessage, Notice, ToolCall, ToolContext, ToolError, ToolOutput, ToolResult, UserPart,
+};
 use futures_util::StreamExt;
 use std::{collections::VecDeque, future::pending};
 use supervisor::{News, Question};
@@ -60,29 +62,35 @@ struct Steering {
     message: Message,
 }
 
-fn report(text: &str) -> Message {
-    let mut message = Message::user(text);
-    message.subagent_report = true;
-    message
-}
-
 /// Pending snapshots are small text-only summaries. Attachments contribute
 /// their label, never their payload.
 fn summary(message: &Message) -> String {
     let mut text = message.text();
-    for part in &message.parts {
-        if let Part::Attachment(file) = part {
-            if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-                text.push(' ');
+    if let Message::User { parts } = message {
+        for part in parts {
+            if let UserPart::Attachment(file) = part {
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                    text.push(' ');
+                }
+                text.push_str(&format!(
+                    "[{}: {}]",
+                    file.media_type,
+                    file.name.as_deref().unwrap_or("attachment")
+                ));
             }
-            text.push_str(&format!(
-                "[{}: {}]",
-                file.media_type,
-                file.name.as_deref().unwrap_or("attachment")
-            ));
         }
     }
     text
+}
+
+/// The child identifier stored in a notice's metadata. Named instances use the
+/// alias the model already knows; raw children fall back to the numeric thread
+/// id their heading shows.
+fn child_id_value(child: ThreadId, summary: Option<&instance::Summary>) -> serde_json::Value {
+    summary
+        .map(|summary| summary.id.clone())
+        .unwrap_or_else(|| child.to_string())
+        .into()
 }
 
 pub(super) enum Stop {
@@ -252,10 +260,13 @@ impl Driver {
         for q in &mut self.questions {
             if !q.delivered {
                 let id = instance::alias(q.child);
-                messages.push(report(&format!(
-                    "Subagent {id} asks (reply with send_worker to {id})\n{}",
-                    q.text
-                )));
+                messages.push(Message::notice(
+                    Notice::new("subagent.question", q.text.clone())
+                        .with_title(format!(
+                            "Subagent {id} asks (reply with send_worker to {id})"
+                        ))
+                        .with_meta("child", serde_json::Value::from(id.clone())),
+                ));
                 q.delivered = true;
             }
         }
@@ -368,20 +379,24 @@ impl Driver {
                     .as_ref()
                     .map(instance::Summary::heading)
                     .unwrap_or_else(|| format!("Subagent {child}"));
-                Some((*child, report(&format!("{heading}\n{text}"))))
+                let mut notice = Notice::new("subagent.report", text.as_str())
+                    .with_title(heading)
+                    .with_meta("child", child_id_value(*child, summary.as_ref()));
+                if let Some(summary) = &summary {
+                    notice =
+                        notice.with_meta("role", serde_json::Value::from(summary.name.clone()));
+                }
+                Some((*child, Message::notice(notice)))
             }
             EventKind::ChildStopped { child, error } if summary.is_some() || error.is_some() => {
                 let heading = summary
                     .as_ref()
                     .map(instance::Summary::heading)
                     .unwrap_or_else(|| format!("Subagent {child} failed"));
-                Some((
-                    *child,
-                    report(&format!(
-                        "{heading}\n{}",
-                        error.as_deref().unwrap_or("Stopped")
-                    )),
-                ))
+                let notice = Notice::new("subagent.error", error.as_deref().unwrap_or("Stopped"))
+                    .with_title(heading)
+                    .with_meta("child", child_id_value(*child, summary.as_ref()));
+                Some((*child, Message::notice(notice)))
             }
             _ => None,
         };
@@ -616,10 +631,14 @@ impl Driver {
                         self.steering.push(Steering {
                             child: Some(q.child),
                             id: None,
-                            message: report(&format!(
-                                "Subagent {id} stopped at the round limit\nUnanswered question: {}",
-                                q.text
-                            )),
+                            message: Message::notice(
+                                Notice::new(
+                                    "subagent.error",
+                                    format!("Unanswered question: {}", q.text),
+                                )
+                                .with_title(format!("Subagent {id} stopped at the round limit"))
+                                .with_meta("child", serde_json::Value::from(id.clone())),
+                            ),
                         });
                         self.emit(EventKind::ChildStopped {
                             child: q.child,
@@ -811,7 +830,10 @@ impl Driver {
                 {
                     let status = self.wait_children(deadline, None, false).await?;
                     if self.questions.first().is_some_and(|q| q.delivered) {
-                        self.commit(report(&format!("Subagent awaiting answer\n{status}")));
+                        self.commit(Message::notice(
+                            Notice::new("subagent.waiting", status)
+                                .with_title("Subagent awaiting answer"),
+                        ));
                     }
                 }
                 Ok(step) if step.is_finished() && self.steering.is_empty() => {
@@ -819,7 +841,7 @@ impl Driver {
                         messages: self.agent.history.clone(),
                         history: self.agent.history_items.clone(),
                         checkpoint: self.agent.checkpoint.clone(),
-                        answer: step.assistant,
+                        answer: step.assistant.into(),
                         rounds,
                     });
                 }
@@ -1024,7 +1046,7 @@ impl Driver {
                 .agent
                 .history
                 .last()
-                .is_some_and(|message| message.role == Role::Assistant)
+                .is_some_and(|message| message.is_model_output())
         {
             request.messages.push(Arc::new(Message::user(
                 "Continue the interrupted turn from the saved history. Do not repeat completed \
@@ -1081,7 +1103,7 @@ impl Driver {
                 Ok(None) => break,
                 Err(stop) => {
                     if !stream.partial().is_blank() {
-                        self.commit(stream.partial().clone());
+                        self.commit(stream.partial().clone().into());
                     }
                     return Err(stop);
                 }
@@ -1097,18 +1119,18 @@ impl Driver {
             } else {
                 text
             };
-            assistant = Message {
+            assistant = AssistantMessage {
                 usage: assistant.usage,
-                ..Message::assistant(answer)
+                ..AssistantMessage::text_message(answer)
             };
         }
         if let Some(usage) = assistant.usage {
-            let answer_tokens = compaction::message_tokens(&assistant) as u32;
+            let answer_tokens = compaction::assistant_tokens(&assistant) as u32;
             let measured = usage.input_tokens.saturating_add(usage.output_tokens);
             let estimated = compaction::estimate(&request).saturating_add(answer_tokens);
             self.token_correction = measured.saturating_sub(estimated);
         }
-        self.commit(assistant.clone());
+        self.commit(assistant.clone().into());
         let history = assistant
             .tool_calls()
             .next()

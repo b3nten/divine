@@ -233,10 +233,8 @@ async fn turn_rejects_invalid_and_oversized_input_before_connecting() {
         "image/png",
         vec![0; celeste_protocol::MAX_INPUT + 1],
     );
-    let message = celeste_core::Message::new(
-        celeste_core::Role::User,
-        vec![celeste_core::Part::Attachment(attachment)],
-    );
+    let message =
+        celeste_core::Message::user_parts(vec![celeste_core::UserPart::Attachment(attachment)]);
     let error = client.turn(request(message)).await.err().unwrap();
     assert!(
         matches!(error, Error::Server(ref message) if message.contains("8 MiB") && message.contains("budget")),

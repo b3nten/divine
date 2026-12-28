@@ -1,7 +1,7 @@
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
 use celeste_client::{Client, VoiceEvent, VoiceReceiver};
-use celeste_core::{CompletionRequest, Role, Script, ScriptedModel, ToolCall, ToolSpec};
+use celeste_core::{CompletionRequest, Message, Script, ScriptedModel, ToolCall, ToolSpec};
 use celeste_protocol::{
     ModelConfig,
     voice::{Event, RealtimeOptions},
@@ -174,7 +174,7 @@ fn last_user_text(request: &CompletionRequest) -> String {
         .messages
         .iter()
         .rev()
-        .find(|message| message.role == Role::User)
+        .find(|message| matches!(message.as_ref(), Message::User { .. }))
         .map(|message| message.text())
         .unwrap_or_default()
 }
@@ -221,7 +221,7 @@ async fn custom_instructions_are_used_and_no_workspace_is_created() {
         );
         assert!(request.tools.is_empty());
         assert_eq!(request.messages.len(), 1);
-        assert_eq!(request.messages[0].role, Role::User);
+        assert!(matches!(request.messages[0].as_ref(), Message::User { .. }));
         assert_eq!(request.messages[0].text(), "hi");
 
         assert_eq!(client.workspaces().await.unwrap(), before);
@@ -350,7 +350,7 @@ async fn client_tool_callback_triggers_second_round_and_preserves_history() {
             third
                 .messages
                 .iter()
-                .filter(|message| message.role == Role::User)
+                .filter(|message| matches!(message.as_ref(), Message::User { .. }))
                 .count(),
             2
         );
@@ -508,7 +508,7 @@ async fn interrupting_a_pending_tool_cancels_it_and_stale_results_do_not_replay(
             second
                 .messages
                 .iter()
-                .filter(|message| message.role == Role::User)
+                .filter(|message| matches!(message.as_ref(), Message::User { .. }))
                 .count(),
             2
         );
@@ -623,7 +623,10 @@ async fn disconnect_during_tool_tears_down_and_server_remains_usable() {
             "a new connection must start with empty history: {:?}",
             requests[1].messages
         );
-        assert_eq!(requests[1].messages[0].role, Role::User);
+        assert!(matches!(
+            requests[1].messages[0].as_ref(),
+            Message::User { .. }
+        ));
         assert_eq!(requests[1].messages[0].text(), "fresh turn");
         for workspace in client.workspaces().await.unwrap() {
             assert!(client.sessions(workspace.id).await.unwrap().is_empty());

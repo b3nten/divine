@@ -3,8 +3,8 @@ pub(crate) mod chat;
 pub(crate) mod responses;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use celeste_core::{
-    Attachment, CompletionRequest, Message, ModelError, ModelSpec, Part, Reasoning, ResponseFormat,
-    Result, Role, ToolChoice,
+    AssistantMessage, Attachment, CompletionRequest, Message, ModelError, ModelSpec, Reasoning,
+    ResponseFormat, Result, ToolChoice, UserPart,
 };
 use serde_json::{Value, json};
 
@@ -12,45 +12,52 @@ use serde_json::{Value, json};
 /// messages are replayed history and stay omitted by the wire builders.
 pub(crate) fn validate_input(model: &ModelSpec, req: &CompletionRequest) -> Result<()> {
     for message in req.messages.iter().rev() {
-        if message.role == Role::Assistant {
-            break;
-        }
-        if !message.is_user_input() {
-            continue;
-        }
-        for part in &message.parts {
-            let Part::Attachment(file) = part else {
-                continue;
-            };
-            if model.input.supports(file) {
-                continue;
+        match message.as_ref() {
+            Message::Assistant(_) => break,
+            Message::User { parts } => {
+                for part in parts {
+                    let UserPart::Attachment(file) = part else {
+                        continue;
+                    };
+                    if model.input.supports(file) {
+                        continue;
+                    }
+                    let described =
+                        match file.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                            Some(name) => format!("{name:?} ({})", file.media_type),
+                            None => format!("({})", file.media_type),
+                        };
+                    let reason = if file.is_pdf() && !model.input.pdf {
+                        "this model does not accept PDF input"
+                    } else if file.media_type.starts_with("image/") && !model.input.image {
+                        "this model does not accept image input"
+                    } else {
+                        "this media type is not supported"
+                    };
+                    return Err(ModelError::BadModel {
+                        model: model.name.clone(),
+                        message: format!(
+                            "latest user input contains an unsupported attachment {described}: {reason}; \
+                             switch to a model that supports it or remove the attachment"
+                        ),
+                    });
+                }
             }
-            let described = match file.name.as_deref().filter(|name| !name.trim().is_empty()) {
-                Some(name) => format!("{name:?} ({})", file.media_type),
-                None => format!("({})", file.media_type),
-            };
-            let reason = if file.is_pdf() && !model.input.pdf {
-                "this model does not accept PDF input"
-            } else if file.media_type.starts_with("image/") && !model.input.image {
-                "this model does not accept image input"
-            } else {
-                "this media type is not supported"
-            };
-            return Err(ModelError::BadModel {
-                model: model.name.clone(),
-                message: format!(
-                    "latest user input contains an unsupported attachment {described}: {reason}; \
-                     switch to a model that supports it or remove the attachment"
-                ),
-            });
+            Message::System { .. } | Message::Tool { .. } | Message::Notice(_) => {}
         }
     }
     Ok(())
 }
 
-fn same_origin(m: &Message, model: &ModelSpec) -> bool {
-    m.echo.get("source").is_some_and(|v| v == &model.provider)
-        && m.echo.get("model").is_some_and(|v| v == &model.name)
+fn same_origin(assistant: &AssistantMessage, model: &ModelSpec) -> bool {
+    assistant
+        .echo
+        .get("source")
+        .is_some_and(|v| v == &model.provider)
+        && assistant
+            .echo
+            .get("model")
+            .is_some_and(|v| v == &model.name)
 }
 
 pub(crate) fn options(

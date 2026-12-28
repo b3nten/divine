@@ -1,7 +1,7 @@
 use super::{ProviderId::*, *};
 use celeste_core::{
-    Attachment, CompletionRequest, InputCapabilities, Message, Model, ModelError, ModelSpec, Part,
-    Reasoning, ResponseFormat, Role, ToolChoice,
+    Attachment, CompletionRequest, InputCapabilities, Message, Model, ModelError, ModelSpec,
+    Notice, Reasoning, ResponseFormat, ToolChoice,
 };
 use celeste_core::{Delta, Sampling, StopReason, ToolCall, ToolOutput, ToolResult, ToolSpec};
 use serde_json::{Value, json};
@@ -172,7 +172,7 @@ fn interleaved_calls_are_announced_once_and_keep_late_usage() {
     assert_eq!(usage.cached_input_tokens, Some(5));
     assert_eq!(usage.reasoning_tokens, Some(3));
     assert_eq!(answer.tool_calls().next().unwrap().id, "a");
-    let req = CompletionRequest::default().with_messages([answer]);
+    let req = CompletionRequest::default().with_messages([Message::from(answer)]);
     assert_eq!(
         encode(DeepSeek, "test", &req)["messages"][0]["reasoning_content"],
         "plan"
@@ -196,7 +196,7 @@ fn responses_snapshots_do_not_duplicate_arguments_or_replay_across_backends() {
     let answer = state.finish().unwrap();
     assert_eq!(answer.tool_calls().next().unwrap().arguments, json!({}));
     assert_eq!(answer.usage.as_ref().unwrap().cached_input_tokens, Some(90));
-    let req = CompletionRequest::default().with_messages([answer]);
+    let req = CompletionRequest::default().with_messages([Message::from(answer)]);
     assert_eq!(encode(Codex, "test", &req)["input"][0], reasoning);
     assert!(!encode(OpenAi, "test", &req).to_string().contains("opaque"));
 }
@@ -208,7 +208,7 @@ fn mistral_thinking_chunks_and_router_details_round_trip() {
     state
         .event(&json!({"choices":[{"delta":{"content":chunks},"finish_reason":"stop"}]}))
         .unwrap();
-    let req = CompletionRequest::default().with_messages([state.finish().unwrap()]);
+    let req = CompletionRequest::default().with_messages([Message::from(state.finish().unwrap())]);
     assert_eq!(
         encode(Mistral, "test", &req)["messages"][0]["content"],
         chunks
@@ -220,7 +220,7 @@ fn mistral_thinking_chunks_and_router_details_round_trip() {
     state
         .event(&json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
         .unwrap();
-    let req = CompletionRequest::default().with_messages([state.finish().unwrap()]);
+    let req = CompletionRequest::default().with_messages([Message::from(state.finish().unwrap())]);
     assert_eq!(
         encode(OpenRouter, "test", &req)["messages"][0]["reasoning_details"][0]["text"],
         "hello"
@@ -324,7 +324,7 @@ fn responses_replay_interleaves_reasoning_and_calls_only_on_the_original_model()
         state
             .event(&json!({"type":"response.completed","response":{"output":output}}))
             .unwrap();
-        let message = state.finish().unwrap();
+        let message = Message::from(state.finish().unwrap());
         let reloaded =
             serde_json::from_slice::<Message>(&serde_json::to_vec(&message).unwrap()).unwrap();
         let req = CompletionRequest::default().with_messages([reloaded]);
@@ -410,7 +410,7 @@ fn router_usage_can_repeat_a_terminal_choice_but_not_add_output() {
 fn router_details_are_scoped_to_one_model_even_on_the_same_provider() {
     let mut state = decoder(OpenRouter);
     state.event(&json!({"choices":[{"delta":{"content":"ok","reasoning_details":[{"type":"reasoning.encrypted","data":"private"}]},"finish_reason":"stop"}]})).unwrap();
-    let req = CompletionRequest::default().with_messages([state.finish().unwrap()]);
+    let req = CompletionRequest::default().with_messages([Message::from(state.finish().unwrap())]);
     assert!(
         !encode(OpenRouter, "other", &req)
             .to_string()
@@ -464,13 +464,34 @@ fn attachment(name: &str, media_type: &str) -> Attachment {
 }
 
 fn user_with(name: &str, media_type: &str) -> Message {
-    Message::new(
-        Role::User,
-        vec![
-            Part::text("look at this"),
-            Part::Attachment(attachment(name, media_type)),
-        ],
-    )
+    Message::user("look at this").with_attachment(attachment(name, media_type))
+}
+
+#[test]
+fn notices_project_to_user_messages_with_their_wire_text() {
+    let notices = [
+        Notice::new("subagent.report", "the child finished").with_title("Subagent Ada"),
+        Notice::new("subagent.waiting", "waiting for an answer"),
+    ];
+    for notice in notices {
+        let expected = notice.wire_text();
+        let req = CompletionRequest::default().with_messages([Message::notice(notice)]);
+        for kind in ProviderId::ALL {
+            let wire = encode(kind, "test", &req);
+            match kind {
+                OpenAi | Codex => {
+                    assert_eq!(wire["input"].as_array().unwrap().len(), 1, "{kind:?}");
+                    assert_eq!(wire["input"][0]["role"], "user", "{kind:?}");
+                    assert_eq!(wire["input"][0]["content"], expected, "{kind:?}");
+                }
+                _ => {
+                    assert_eq!(wire["messages"].as_array().unwrap().len(), 1, "{kind:?}");
+                    assert_eq!(wire["messages"][0]["role"], "user", "{kind:?}");
+                    assert_eq!(wire["messages"][0]["content"], expected, "{kind:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

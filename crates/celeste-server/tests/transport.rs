@@ -3,8 +3,8 @@ use celeste_client::{
     TurnRequest, TurnTool, WorkspaceConfig,
 };
 use celeste_core::{
-    Attachment, CompletionRequest, Delta, Message, Model, Part, Reasoning, Role, Script,
-    ScriptedModel, ToolCall, ToolStatus, Usage,
+    AssistantMessage, Attachment, CompletionRequest, Delta, Message, Model, Reasoning, Script,
+    ScriptedModel, ToolCall, ToolStatus, Usage, UserPart,
 };
 use celeste_server::{Config, Server, config::TitleModel};
 use futures_util::StreamExt;
@@ -34,7 +34,7 @@ async fn completion_preserves_request_stream_and_authoritative_message() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(ScriptedModel::new(vec![Script {
         deltas: vec![Delta::reasoning("think"), Delta::text("draft")],
-        message: Some(Message::assistant("final")),
+        message: Some(AssistantMessage::text_message("final")),
         hangs: false,
     }]));
     let (client, task) = start(dir.path(), model.clone()).await;
@@ -49,7 +49,10 @@ async fn completion_preserves_request_stream_and_authoritative_message() {
         Delta::reasoning("think")
     );
     assert_eq!(stream.next().await.unwrap().unwrap(), Delta::text("draft"));
-    assert_eq!(stream.finish().await.unwrap(), Message::assistant("final"));
+    assert_eq!(
+        stream.finish().await.unwrap(),
+        AssistantMessage::text_message("final")
+    );
     assert_eq!(model.requests(), vec![request.clone()]);
     assert!(remote.complete(&request).await.is_err());
     task.abort();
@@ -338,10 +341,7 @@ async fn live_say_and_interject_accept_messages_and_validate_input() {
             );
         }
         let attachment = Attachment::new("note.bin", "application/x-unknown", vec![1, 2, 3]);
-        let input = Message::new(
-            Role::User,
-            vec![Part::text("look"), Part::Attachment(attachment.clone())],
-        );
+        let input = Message::user("look").with_attachment(attachment.clone());
         thread.say(input).await.unwrap();
         loop {
             match thread.next().await.unwrap().kind {
@@ -354,18 +354,17 @@ async fn live_say_and_interject_accept_messages_and_validate_input() {
         }
         let requests = model.requests();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].messages.last().unwrap().parts.iter().any(
-            |part| matches!(part, Part::Attachment(file) if file == &attachment)
+        assert!(matches!(
+            requests[0].messages.last().unwrap().as_ref(),
+            Message::User { parts }
+                if parts.iter().any(|part| matches!(part, UserPart::Attachment(file) if file == &attachment))
         ));
 
-        let big = Message::new(
-            Role::User,
-            vec![Part::Attachment(Attachment::new(
-                "big.png",
-                "image/png",
-                vec![0; celeste_protocol::MAX_INPUT + 1],
-            ))],
-        );
+        let big = Message::user_parts(vec![UserPart::Attachment(Attachment::new(
+            "big.png",
+            "image/png",
+            vec![0; celeste_protocol::MAX_INPUT + 1],
+        ))]);
         let error = thread.say(big).await.unwrap_err();
         assert!(
             matches!(error, Error::Server(ref message) if message.contains("8 MiB") && message.contains("budget")),
@@ -411,29 +410,25 @@ async fn turn_input_budget_and_frame_are_bounded_without_capability_validation()
 
     let attachment = Attachment::new("file.bin", "application/x-unknown", vec![1, 2, 3]);
     let mut request = ephemeral_request("unused");
-    request.input = Message::new(Role::User, vec![Part::Attachment(attachment.clone())]);
+    request.input = Message::user_parts(vec![UserPart::Attachment(attachment.clone())]);
     let result = timeout(Duration::from_secs(5), async {
         client.turn(request).await.unwrap().finish().await.unwrap()
     })
     .await
     .unwrap();
     assert_eq!(result.answer.text(), "ok");
-    assert!(
-        result.messages[0]
-            .parts
-            .iter()
-            .any(|part| matches!(part, Part::Attachment(file) if file == &attachment))
-    );
+    assert!(matches!(
+        &result.messages[0],
+        Message::User { parts }
+            if parts.iter().any(|part| matches!(part, UserPart::Attachment(file) if file == &attachment))
+    ));
 
     let mut request = ephemeral_request("unused");
-    request.input = Message::new(
-        Role::User,
-        vec![Part::Attachment(Attachment::new(
-            "big.png",
-            "image/png",
-            vec![0; celeste_protocol::MAX_INPUT + 1],
-        ))],
-    );
+    request.input = Message::user_parts(vec![UserPart::Attachment(Attachment::new(
+        "big.png",
+        "image/png",
+        vec![0; celeste_protocol::MAX_INPUT + 1],
+    ))]);
     let error = client.turn(request).await.err().unwrap();
     assert!(
         matches!(error, Error::Server(ref message) if message.contains("8 MiB") && message.contains("budget")),
@@ -443,22 +438,18 @@ async fn turn_input_budget_and_frame_are_bounded_without_capability_validation()
     // The budget applies to the current input only; a large historical
     // attachment must not reject a fresh turn.
     let mut request = ephemeral_request("unused");
-    request.input = Message::new(
-        Role::User,
-        vec![Part::Attachment(Attachment::new(
-            "input.png",
-            "image/png",
-            vec![0; 1],
-        ))],
-    );
-    request.history = vec![Message::new(
-        Role::User,
-        vec![Part::Attachment(Attachment::new(
+    request.input = Message::user_parts(vec![UserPart::Attachment(Attachment::new(
+        "input.png",
+        "image/png",
+        vec![0; 1],
+    ))]);
+    request.history = vec![Message::user_parts(vec![UserPart::Attachment(
+        Attachment::new(
             "history.png",
             "image/png",
             vec![0; celeste_protocol::MAX_INPUT],
-        ))],
-    )];
+        ),
+    )])];
     let result = timeout(Duration::from_secs(5), async {
         client.turn(request).await.unwrap().finish().await.unwrap()
     })
@@ -733,7 +724,7 @@ async fn large_records_survive_live_delivery_and_snapshot_replay() {
     let length = celeste_protocol::MAX_FRAME + 1;
     let model = Arc::new(ScriptedModel::new(vec![Script {
         deltas: vec![],
-        message: Some(Message::assistant("x".repeat(length))),
+        message: Some(AssistantMessage::text_message("x".repeat(length))),
         hangs: false,
     }]));
     let (client, task) = start(dir.path(), model).await;
@@ -746,7 +737,7 @@ async fn large_records_survive_live_delivery_and_snapshot_replay() {
         let mut delivered = false;
         loop {
             match thread.next().await.unwrap().kind {
-                EventKind::Committed { content } if content.role == celeste_core::Role::Assistant => {
+                EventKind::Committed { content } if content.is_model_output() => {
                     assert_eq!(content.text().len(), length);
                     delivered = true;
                 }
@@ -1003,7 +994,7 @@ async fn turn_runs_a_real_read_tool_loop_with_history_and_aggregated_usage() {
     );
     assert_eq!(committed[3].text(), "The secret word is orchid");
     assert_eq!(result.answer.text(), "The secret word is orchid");
-    assert_eq!(result.answer.usage, Some(final_usage));
+    assert_eq!(result.answer.usage(), Some(final_usage));
 
     assert!(events.iter().any(
         |event| matches!(event, EventKind::ToolRequested { call: requested } if requested == &call)

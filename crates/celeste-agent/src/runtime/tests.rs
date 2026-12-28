@@ -2,8 +2,8 @@ mod subagents;
 
 use super::*;
 use celeste_core::{
-    Attachment, Part, Script, ScriptedModel, ToolCall, ToolContext, ToolOutput, ToolResult,
-    ToolSpec, check,
+    AssistantMessage, Attachment, Script, ScriptedModel, ToolCall, ToolContext, ToolOutput,
+    ToolResult, ToolSpec, check,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::time::timeout;
@@ -54,7 +54,7 @@ async fn next(thread: &mut ThreadHandle) -> EventKind {
 #[tokio::test]
 async fn step_commits_authoritative_message_and_run_pairs_tools() {
     let mut script = Script::says("draft");
-    script.message = Some(Message::assistant("final"));
+    script.message = Some(AssistantMessage::text_message("final"));
     let model = Arc::new(ScriptedModel::new(vec![
         script,
         Script::calls(vec![call("1", "echo")]),
@@ -592,11 +592,11 @@ async fn retry_resumes_a_cancelled_turn_without_duplicating_the_prompt() {
 }
 
 fn attached_message(text: &str) -> Message {
-    Message::user(text).with_part(Part::Attachment(Attachment::new(
+    Message::user(text).with_attachment(Attachment::new(
         "shots/pic.png",
         "image/png",
         vec![1, 2, 3],
-    )))
+    ))
 }
 
 #[test]

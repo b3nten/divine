@@ -4,8 +4,8 @@ use crate::{
     stream::{Assembly, StreamDecoder},
 };
 use celeste_core::{
-    Attachment, CompletionRequest, Delta, InputCapabilities, Message, ModelSpec, Part, Result,
-    Role, StopReason,
+    AssistantMessage, AssistantPart, Attachment, CompletionRequest, Delta, InputCapabilities,
+    Message, ModelSpec, Result, StopReason, UserPart,
 };
 use serde_json::{Value, json};
 
@@ -14,23 +14,25 @@ pub(crate) fn request(model: &ModelSpec, req: &CompletionRequest) -> Result<Prov
     let inputs = model.input;
     let mut input = vec![];
     for m in &req.messages {
-        let role = match m.role {
-            Role::Assistant => "assistant",
-            Role::System => "system",
-            Role::Tool | Role::User => "user",
-        };
-        let mut chunks = vec![];
-        // Interleave encrypted reasoning items with the visible output in their
-        // original order. The echo contains indices and opaque items, not text copies.
-        let start = input.len();
-        for part in &m.parts {
-            match part {
-                Part::Text { text } if m.role == Role::User => {
-                    chunks.push(json!({"type": "input_text", "text": text}));
-                }
-                Part::Text { text } => input.push(json!({"role": role, "content": text})),
-                Part::Attachment(file) => chunks.push(attachment(inputs, file)),
-                Part::ToolResult(r) => {
+        match m.as_ref() {
+            Message::System { text } => {
+                input.push(json!({"role": "system", "content": text}));
+            }
+            Message::User { parts } => {
+                let chunks: Vec<Value> = parts
+                    .iter()
+                    .map(|part| match part {
+                        UserPart::Text { text } => json!({"type": "input_text", "text": text}),
+                        UserPart::Attachment(file) => attachment(inputs, file),
+                    })
+                    .collect();
+                push_chunks(&mut input, chunks);
+            }
+            Message::Notice(notice) => {
+                input.push(json!({"role": "user", "content": notice.wire_text()}));
+            }
+            Message::Tool { results } => {
+                for r in results {
                     let output = if r.output.attachments.is_empty() {
                         json!(r.text())
                     } else {
@@ -47,38 +49,44 @@ pub(crate) fn request(model: &ModelSpec, req: &CompletionRequest) -> Result<Prov
                         json!({"type":"function_call_output", "call_id": r.id, "output":output}),
                     );
                 }
-                Part::ToolCall(c) => input.push(json!({
-                    "type": "function_call", "call_id": c.id,
-                    "name": c.name, "arguments": arguments(&c.arguments),
-                })),
-                Part::Signature { .. } | Part::Reasoning { .. } => {}
             }
-        }
-        if m.role == Role::Assistant
-            && same_origin(m, model)
-            && let Some(items) = m.echo.get("responses.reasoning").and_then(Value::as_object)
-        {
-            let mut ordered = items
-                .iter()
-                .filter_map(|(k, v)| Some((k.parse::<usize>().ok()?, v)))
-                .collect::<Vec<_>>();
-            ordered.sort_by_key(|(i, _)| *i);
-            for (position, item) in ordered {
-                if item["type"] == "reasoning" {
-                    input.insert(
-                        start.saturating_add(position).min(input.len()),
-                        item.clone(),
-                    );
+            Message::Assistant(assistant) => {
+                // Interleave encrypted reasoning items with the visible output in their
+                // original order. The echo contains indices and opaque items, not text copies.
+                let start = input.len();
+                for part in &assistant.parts {
+                    match part {
+                        AssistantPart::Text { text } => {
+                            input.push(json!({"role": "assistant", "content": text}));
+                        }
+                        AssistantPart::ToolCall(c) => input.push(json!({
+                            "type": "function_call", "call_id": c.id,
+                            "name": c.name, "arguments": arguments(&c.arguments),
+                        })),
+                        AssistantPart::Reasoning { .. } | AssistantPart::Signature { .. } => {}
+                    }
+                }
+                if same_origin(assistant, model)
+                    && let Some(items) = assistant
+                        .echo
+                        .get("responses.reasoning")
+                        .and_then(Value::as_object)
+                {
+                    let mut ordered = items
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.parse::<usize>().ok()?, v)))
+                        .collect::<Vec<_>>();
+                    ordered.sort_by_key(|(i, _)| *i);
+                    for (position, item) in ordered {
+                        if item["type"] == "reasoning" {
+                            input.insert(
+                                start.saturating_add(position).min(input.len()),
+                                item.clone(),
+                            );
+                        }
+                    }
                 }
             }
-        }
-        if !chunks.is_empty() {
-            let content = if chunks.len() == 1 && chunks[0]["type"] == "input_text" {
-                chunks[0]["text"].take()
-            } else {
-                Value::Array(chunks)
-            };
-            input.push(json!({"role":"user","content":content}));
         }
     }
     let mut body = json!({"input":input,"store":false,"include":["reasoning.encrypted_content"]});
@@ -96,6 +104,18 @@ pub(crate) fn request(model: &ModelSpec, req: &CompletionRequest) -> Result<Prov
         headers: &[],
         body,
     })
+}
+
+fn push_chunks(input: &mut Vec<Value>, mut chunks: Vec<Value>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let content = if chunks.len() == 1 && chunks[0]["type"] == "input_text" {
+        chunks[0]["text"].take()
+    } else {
+        Value::Array(chunks)
+    };
+    input.push(json!({"role":"user","content":content}));
 }
 
 fn attachment(inputs: InputCapabilities, file: &Attachment) -> Value {
@@ -127,7 +147,7 @@ impl Decoder {
     }
 }
 impl StreamDecoder for Decoder {
-    fn finish(self: Box<Self>) -> Result<Message> {
+    fn finish(self: Box<Self>) -> Result<AssistantMessage> {
         let mut message = self.state.finish()?;
         if !self.order.is_empty()
             && matches!(
@@ -138,7 +158,7 @@ impl StreamDecoder for Decoder {
             let mut ordered: Vec<_> = message
                 .parts
                 .iter()
-                .filter(|p| matches!(p, Part::Reasoning { .. }))
+                .filter(|p| matches!(p, AssistantPart::Reasoning { .. }))
                 .cloned()
                 .collect();
             let mut calls = message
@@ -147,7 +167,7 @@ impl StreamDecoder for Decoder {
                 .collect::<std::collections::BTreeMap<_, _>>();
             for part in self.order {
                 match part {
-                    Output::Text(text) => ordered.push(Part::text(text)),
+                    Output::Text(text) => ordered.push(AssistantPart::text(text)),
                     Output::Call(id) => {
                         let call = calls.remove(&id).ok_or_else(|| {
                             celeste_core::ModelError::provider(
@@ -155,7 +175,7 @@ impl StreamDecoder for Decoder {
                                 "inconsistent completed call",
                             )
                         })?;
-                        ordered.push(Part::ToolCall(call));
+                        ordered.push(AssistantPart::ToolCall(call));
                     }
                 }
             }

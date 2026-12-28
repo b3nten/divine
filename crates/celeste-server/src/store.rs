@@ -186,7 +186,7 @@ impl Store {
             2 => tx
                 .execute_batch("ALTER TABLE sessions DROP COLUMN mode;")
                 .map_err(sql_error)?,
-            3..=12 => (),
+            3..=13 => (),
             _ => {
                 return Err(io::Error::other(format!(
                     "unsupported storage version {version}"
@@ -263,6 +263,11 @@ impl Store {
         }
         if version < 12 {
             tx.execute_batch("CREATE TABLE preferences (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL); PRAGMA user_version = 12;").map_err(sql_error)?;
+        }
+        if version < 13 {
+            migrate_messages(&tx)?;
+            tx.execute_batch("PRAGMA user_version = 13;")
+                .map_err(sql_error)?;
         }
         tx.commit().map_err(sql_error)?;
         Ok(Self {
@@ -982,6 +987,34 @@ enum LegacyTurnState {
     Finished { outcome: TurnOutcome },
 }
 
+/// Rewrite stored history items in the canonical role-typed message format.
+/// `Message`'s deserializer still reads the old flat shape, so decoding and
+/// re-encoding every item upgrades existing transcripts in place.
+fn migrate_messages(db: &Connection) -> io::Result<()> {
+    let items: Vec<(i64, String, ServerItem)> =
+        query(db, "SELECT id, content FROM items ORDER BY id", [], |row| {
+            let raw: String = row.get(1)?;
+            let item: ServerItem = serde_json::from_str(&raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            Ok((row.get(0)?, raw, item))
+        })?;
+    let mut update = db
+        .prepare_cached("UPDATE items SET content = ? WHERE id = ?")
+        .map_err(sql_error)?;
+    for (id, raw, item) in items {
+        let encoded = serde_json::to_string(&item)?;
+        if encoded != raw {
+            update.execute(params![encoded, id]).map_err(sql_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_items(db: &Connection) -> io::Result<()> {
     let threads: Vec<(ThreadId, Option<Checkpoint>)> = query(
         db,
@@ -1171,7 +1204,7 @@ fn migrate(db: &Connection, dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_core::ToolCall;
+    use celeste_core::{ToolCall, UserPart};
     use std::{sync::Barrier, thread};
 
     fn options() -> SessionOptions {
@@ -1900,6 +1933,144 @@ mod tests {
         let snapshot = store.load(id)?;
         assert_eq!(snapshot.history.items.len(), 2);
         assert_eq!(snapshot.history.items[1], added);
+        Ok(())
+    }
+
+    fn v12_database(dir: &Path) -> io::Result<Connection> {
+        let storage = dir.join("storage");
+        fs::create_dir(&storage)?;
+        let db = Connection::open(storage.join("celeste.sqlite3")).map_err(sql_error)?;
+        for schema in [
+            SCHEMA,
+            WORKSPACE_DIRECTORIES,
+            SCHEMA_V3,
+            SCHEMA_V4,
+            SCHEMA_V5,
+            SCHEMA_V6,
+            SCHEMA_V7,
+            SCHEMA_V8,
+            SCHEMA_V9,
+        ] {
+            db.execute_batch(schema).map_err(sql_error)?;
+        }
+        db.execute_batch(
+            "DROP TABLE entries;
+             DROP TABLE messages;
+             ALTER TABLE threads DROP COLUMN checkpoint;
+             ALTER TABLE sessions ADD COLUMN web_backend TEXT CHECK(web_backend IN ('generic','deepseek'));
+             CREATE TABLE providers (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 registration TEXT NOT NULL
+             );
+             CREATE TABLE preferences (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
+             PRAGMA user_version = 12;",
+        )
+        .map_err(sql_error)?;
+        Ok(db)
+    }
+
+    #[test]
+    fn v13_migration_rewrites_legacy_messages_in_place() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = v12_database(dir.path())?;
+        let id = ThreadId(1);
+        db.execute(
+            "INSERT INTO sessions(id, workspace_id, title, auto_approve, title_locked)
+             VALUES (42, 1, 'Legacy', 0, 0)",
+            [],
+        )
+        .map_err(sql_error)?;
+        old_thread(&db, id, 42)?;
+        let legacy = [
+            serde_json::json!({
+                "kind": "message",
+                "data": {
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "Subagent Ada #1\nDone"}],
+                    "subagent_report": true
+                }
+            }),
+            serde_json::json!({
+                "kind": "message",
+                "data": {
+                    "role": "tool",
+                    "parts": [{
+                        "kind": "tool_result",
+                        "id": "call-1",
+                        "tool": "read",
+                        "status": "ok",
+                        "output": {"text": "file contents"}
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "kind": "message",
+                "data": {
+                    "role": "system",
+                    "parts": [{"kind": "text", "text": "You are helpful."}]
+                }
+            }),
+            serde_json::json!({
+                "kind": "message",
+                "data": {
+                    "role": "user",
+                    "parts": [
+                        {"kind": "text", "text": "look at this"},
+                        {"kind": "image", "media_type": "image/png", "data": "AQID"}
+                    ]
+                }
+            }),
+        ];
+        for item in &legacy {
+            db.execute(
+                "INSERT INTO items(thread_id, content) VALUES (?, ?)",
+                params![id.get().to_be_bytes(), serde_json::to_string(item)?],
+            )
+            .map_err(sql_error)?;
+        }
+        drop(db);
+
+        let store = Store::open(dir.path())?;
+        let version: u32 = store
+            .db()?
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sql_error)?;
+        assert_eq!(version, 13);
+
+        let messages = store.load(id)?.messages();
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(
+            &messages[0],
+            Message::Notice(notice)
+                if notice.kind == "subagent.report"
+                    && notice.title.as_deref() == Some("Subagent Ada #1")
+                    && notice.body == "Done"
+        ));
+        assert!(matches!(
+            &messages[1],
+            Message::Tool { results } if results.len() == 1 && results[0].id == "call-1"
+        ));
+        assert!(matches!(&messages[2], Message::System { text } if text == "You are helpful."));
+        assert!(matches!(
+            &messages[3],
+            Message::User { parts }
+                if parts.iter().any(|part| matches!(part, UserPart::Attachment(file) if file.data == [1, 2, 3]))
+        ));
+
+        let stored: Vec<String> = query(
+            &*store.db()?,
+            "SELECT content FROM items ORDER BY id",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(stored.iter().all(|raw| !raw.contains("subagent_report")));
+        assert!(stored[0].contains("\"role\":\"notice\""));
+        assert!(stored[1].contains("\"results\""));
+        assert!(stored[2].contains("\"role\":\"system\"") && stored[2].contains("\"text\""));
+        assert!(!stored[2].contains("\"parts\""));
+        assert!(stored[3].contains("\"role\":\"user\""));
+        assert!(stored[3].contains("\"kind\":\"attachment\""));
+        assert!(!stored[3].contains("\"kind\":\"image\""));
         Ok(())
     }
 

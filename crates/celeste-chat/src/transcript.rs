@@ -4,7 +4,7 @@ use celeste_client::{
     CompactionId, CompactionOutcome, CompactionRecord, HistoryItem, ServerExtension, ServerHistory,
     ServerItem, StatusId, StatusRecord, StatusReport,
 };
-use celeste_core::{Message, Part, Role, ToolResult, ToolStatus, Usage};
+use celeste_core::{AssistantPart, Message, Notice, ToolResult, ToolStatus, Usage, UserPart};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     buffer::Buffer,
@@ -95,10 +95,17 @@ pub fn wrap_line(text: &str, width: usize, mut emit: impl FnMut(&str)) {
     emit(&text[start..]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeakerKind {
+    User,
+    Assistant,
+    System,
+}
+
 enum Entry {
     Speaker(&'static str),
     Subagent(WorkerReport),
-    Text(Role, String),
+    Text(SpeakerKind, String),
     MessageEnd,
     Reasoning(ReasoningRow),
     Tool(ToolRow),
@@ -414,16 +421,72 @@ struct WorkerReport {
 }
 
 impl WorkerReport {
-    fn new(text: &str) -> Self {
-        let (label, body) = report_parts(text);
+    fn from_notice(notice: &Notice) -> Self {
+        let raw_title = notice
+            .title
+            .as_deref()
+            .map(|title| title.strip_prefix("Subagent ").unwrap_or(title));
+        let child = notice
+            .meta
+            .get("child")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let title = raw_title?;
+                if title == "awaiting answer" {
+                    return None;
+                }
+                title
+                    .split_once(" · ")
+                    .or_else(|| title.split_once(" asks"))
+                    .or_else(|| title.split_once(" stopped"))
+                    .or_else(|| title.split_once(" failed"))
+                    .map(|(name, _)| name)
+                    .filter(|name| !name.is_empty())
+            });
+        let role = notice
+            .meta
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .filter(|role| !role.is_empty() && *role != "worker");
+        let label = match notice.kind.as_str() {
+            "subagent.question" => match child {
+                Some(child) => format!("{child} asks"),
+                None => "Worker asks".into(),
+            },
+            "subagent.waiting" => match child {
+                Some(child) => format!("{child} awaiting answer"),
+                None => "Awaiting answer".into(),
+            },
+            "subagent.error" => {
+                let stopped = raw_title.is_some_and(|t| t.contains("stopped"));
+                match (child, stopped) {
+                    (Some(child), true) => format!("{child} stopped"),
+                    (Some(child), false) => format!("{child} failed"),
+                    (None, true) => "Worker stopped".into(),
+                    (None, false) => "Worker failed".into(),
+                }
+            }
+            "subagent.report" => match (child, role) {
+                (Some(child), Some(role)) => format!("{child} · {role}"),
+                (Some(child), None) => child.to_owned(),
+                (None, _) => raw_title.unwrap_or("Worker").to_owned(),
+            },
+            _ => raw_title.unwrap_or("Notice").to_owned(),
+        };
         // Never fold a request for input or an error into routine activity.
-        let expanded = label.contains(" asks (")
-            || label == "awaiting answer"
-            || label.ends_with(" failed")
-            || label.ends_with("stopped at the round limit");
+        let expanded = matches!(
+            notice.kind.as_str(),
+            "subagent.question" | "subagent.error" | "subagent.waiting"
+        ) || raw_title.is_some_and(|title| {
+            title.contains(" asks (")
+                || title == "awaiting answer"
+                || title.ends_with(" failed")
+                || title.ends_with("stopped at the round limit")
+        });
         Self {
             label,
-            body: body.trim().to_owned(),
+            body: notice.body.trim().to_owned(),
             expanded,
         }
     }
@@ -431,10 +494,7 @@ impl WorkerReport {
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
         let mark = if self.expanded { "▾ " } else { "▸ " };
         let mut header = Line::from(clip(mark, width).fg(accent()));
-        // Only shorten ordinary runtime headings. Keep failures and legacy labels intact.
-        let label = if !self.expanded
-            && (self.label.contains(" · idle") || self.label.contains(" · running"))
-        {
+        let label = if !self.expanded && self.label.contains(" · ") {
             self.label.split(" · ").next().unwrap_or(&self.label)
         } else {
             &self.label
@@ -476,26 +536,6 @@ impl WorkerReport {
             }
         }
     }
-}
-
-// Only called for runtime-marked reports. Do not interpret a user's pasted
-// XML (or code in the body of a report) as an agent identity.
-fn report_parts(text: &str) -> (String, &str) {
-    if let Some((heading, body)) = text.split_once('\n') {
-        if let Some(label) = heading.strip_prefix("Subagent ") {
-            return (label.to_owned(), body);
-        }
-        // Pre-name transcripts used an XML wrapper.
-        if heading.starts_with("<subagent ")
-            && let Some(body) = body.strip_suffix("\n</subagent>")
-        {
-            let attr = |name: &str| heading.split_once(name)?.1.split_once('"').map(|(v, _)| v);
-            let role = attr("name=\"").unwrap_or("Subagent");
-            let id = attr("id=\"").unwrap_or("?");
-            return (format!("{role} #{id}"), body);
-        }
-    }
-    ("Subagent".into(), text)
 }
 
 fn agent_id(value: &serde_json::Value) -> Option<String> {
@@ -813,88 +853,110 @@ impl Transcript {
     pub fn commit(&mut self, message: Message) {
         self.messages += 1;
         let mut live = self.take_stream();
-        if let Some(usage) = message.usage {
-            self.context = Context::Reported(usage);
-        }
-        if message.role == Role::Assistant
-            && !message
-                .parts
-                .iter()
-                .any(|part| matches!(part, Part::Reasoning { text } if !text.trim().is_empty()))
-        {
-            // Some streams supply a summary only in deltas, not the final message.
-            let mut row = live.take().unwrap_or_default();
-            if !row.text.trim().is_empty() {
-                row.done = true;
-                self.history.push(Entry::Reasoning(row));
+        match message {
+            Message::System { .. } => {}
+            Message::Notice(notice) => {
+                self.history
+                    .push(Entry::Subagent(WorkerReport::from_notice(&notice)));
             }
-        }
-        if message.subagent_report {
-            self.history
-                .push(Entry::Subagent(WorkerReport::new(&message.text())));
-            return;
-        }
-        let speaker = match message.role {
-            Role::User => Some("You"),
-            Role::Assistant => Some("Celeste"),
-            _ => None,
-        };
-        let mut in_message = false;
-        for part in message.parts {
-            if in_message && matches!(part, Part::ToolCall(_) | Part::ToolResult(_)) {
-                self.history.push(Entry::MessageEnd);
-                in_message = false;
+            Message::Assistant(assistant) => {
+                if let Some(usage) = assistant.usage {
+                    self.context = Context::Reported(usage);
+                }
+                if !assistant.parts.iter().any(
+                    |part| matches!(part, AssistantPart::Reasoning { text } if !text.trim().is_empty()),
+                ) {
+                    // Some streams supply a summary only in deltas, not the final message.
+                    let mut row = live.take().unwrap_or_default();
+                    if !row.text.trim().is_empty() {
+                        row.done = true;
+                        self.history.push(Entry::Reasoning(row));
+                    }
+                }
+                let mut in_message = false;
+                for part in assistant.parts {
+                    if in_message && matches!(part, AssistantPart::ToolCall(_)) {
+                        self.history.push(Entry::MessageEnd);
+                        in_message = false;
+                    }
+                    match part {
+                        AssistantPart::Text { text } => {
+                            let body = text.trim_matches(['\r', '\n']);
+                            if body.is_empty() {
+                                continue;
+                            }
+                            if !in_message {
+                                self.history.push(Entry::Speaker("Celeste"));
+                                in_message = true;
+                            }
+                            self.history
+                                .push(Entry::Text(SpeakerKind::Assistant, body.to_owned()));
+                        }
+                        AssistantPart::Reasoning { text } => {
+                            if !text.trim().is_empty() {
+                                self.history.push(Entry::Reasoning(ReasoningRow {
+                                    text,
+                                    done: true,
+                                    ..live.take().unwrap_or_default()
+                                }));
+                            }
+                        }
+                        AssistantPart::Signature { .. } => (),
+                        AssistantPart::ToolCall(call) => {
+                            let reviewing = self.reviewing.contains(&call.id);
+                            self.pending.insert(call.id, self.history.len());
+                            self.history.push(Entry::Tool(ToolRow {
+                                name: call.name,
+                                arguments: Some(call.arguments),
+                                result: None,
+                                expanded: false,
+                                reviewing,
+                            }));
+                        }
+                    }
+                }
+                if in_message {
+                    self.history.push(Entry::MessageEnd);
+                }
             }
-            match part {
-                Part::Text { text } => {
-                    let body = text.trim_matches(['\r', '\n']);
-                    if body.is_empty() {
-                        continue;
+            Message::User { parts } => {
+                let mut in_message = false;
+                for part in parts {
+                    match part {
+                        UserPart::Text { text } => {
+                            let body = text.trim_matches(['\r', '\n']);
+                            if body.is_empty() {
+                                continue;
+                            }
+                            if !in_message {
+                                self.history.push(Entry::Speaker("You"));
+                                in_message = true;
+                            }
+                            self.history
+                                .push(Entry::Text(SpeakerKind::User, body.to_owned()));
+                        }
+                        UserPart::Attachment(file) => {
+                            if !in_message {
+                                self.history.push(Entry::Speaker("You"));
+                                in_message = true;
+                            }
+                            self.history.push(Entry::Text(
+                                SpeakerKind::System,
+                                format!(
+                                    "{} · {}",
+                                    file.name.as_deref().unwrap_or("Attachment"),
+                                    file.media_type
+                                ),
+                            ));
+                        }
                     }
-                    if !in_message && let Some(label) = speaker {
-                        self.history.push(Entry::Speaker(label));
-                        in_message = true;
-                    }
-                    self.history
-                        .push(Entry::Text(message.role, body.to_owned()));
                 }
-                Part::Reasoning { text } => {
-                    if !text.trim().is_empty() {
-                        self.history.push(Entry::Reasoning(ReasoningRow {
-                            text,
-                            done: true,
-                            ..live.take().unwrap_or_default()
-                        }));
-                    }
+                if in_message {
+                    self.history.push(Entry::MessageEnd);
                 }
-                Part::Signature { .. } => (),
-                Part::Attachment(_) if message.role == Role::Tool => (),
-                Part::Attachment(file) => {
-                    if !in_message && let Some(label) = speaker {
-                        self.history.push(Entry::Speaker(label));
-                        in_message = true;
-                    }
-                    self.history.push(Entry::Text(
-                        Role::System,
-                        format!(
-                            "{} · {}",
-                            file.name.as_deref().unwrap_or("Attachment"),
-                            file.media_type
-                        ),
-                    ));
-                }
-                Part::ToolCall(call) => {
-                    let reviewing = self.reviewing.contains(&call.id);
-                    self.pending.insert(call.id, self.history.len());
-                    self.history.push(Entry::Tool(ToolRow {
-                        name: call.name,
-                        arguments: Some(call.arguments),
-                        result: None,
-                        expanded: false,
-                        reviewing,
-                    }));
-                }
-                Part::ToolResult(result) => {
+            }
+            Message::Tool { results } => {
+                for result in results {
                     if let Some(index) = self.pending.remove(&result.id) {
                         self.set_result(index, result);
                     } else {
@@ -908,9 +970,6 @@ impl Transcript {
                     }
                 }
             }
-        }
-        if in_message {
-            self.history.push(Entry::MessageEnd);
         }
     }
 
@@ -1074,10 +1133,10 @@ impl Transcript {
 
     fn start_drag(&self, anchor: Cell) -> Option<Drag> {
         let (y, x) = anchor;
-        let (start, role, body) = if y >= self.lines.len() {
+        let (start, kind, body) = if y >= self.lines.len() {
             (
                 self.stream_start?,
-                Role::Assistant,
+                SpeakerKind::Assistant,
                 self.streaming.trim_matches(['\r', '\n']),
             )
         } else {
@@ -1087,16 +1146,16 @@ impl Transcript {
                 .checked_sub(1)?;
             let start = self.offsets[index];
             match &self.history[index] {
-                Entry::Text(role, body) => (start, *role, body.as_str()),
+                Entry::Text(kind, body) => (start, *kind, body.as_str()),
                 Entry::Subagent(row) if row.expanded => {
-                    (start + 1, Role::Assistant, row.body.as_str())
+                    (start + 1, SpeakerKind::Assistant, row.body.as_str())
                 }
                 _ => return None,
             }
         };
         let mut rows = Vec::new();
-        match role {
-            Role::User => {
+        match kind {
+            SpeakerKind::User => {
                 wrap_plain(body, self.width, |part, continuation| {
                     rows.push(DragRow {
                         x: 0,
@@ -1105,7 +1164,7 @@ impl Transcript {
                     });
                 });
             }
-            Role::Assistant => {
+            SpeakerKind::Assistant => {
                 for (mut line, info) in markdown::selection_rows(body, self.width) {
                     let x = line
                         .spans
@@ -1119,7 +1178,7 @@ impl Transcript {
                     });
                 }
             }
-            _ => return None,
+            SpeakerKind::System => return None,
         }
         let row = rows.get(y.checked_sub(start)?)?;
         if x < row.x || x >= row.x + row.text.width() {
@@ -1211,11 +1270,15 @@ impl Transcript {
                 Entry::Speaker(label) => speaker(&mut self.lines, label),
                 Entry::Subagent(row) => row.render(&mut self.lines, width),
                 Entry::MessageEnd => self.lines.push(Line::default()),
-                Entry::Text(Role::Assistant, text) => {
+                Entry::Text(SpeakerKind::Assistant, text) => {
                     markdown::render(&mut self.lines, text, width)
                 }
-                Entry::Text(role, text) => {
-                    let color = if *role == Role::User { ink() } else { dim() };
+                Entry::Text(kind, text) => {
+                    let color = if *kind == SpeakerKind::User {
+                        ink()
+                    } else {
+                        dim()
+                    };
                     plain(&mut self.lines, text, width, color);
                 }
                 Entry::Reasoning(row) => row.render(&mut self.lines, width, reasoning_height),
@@ -1622,13 +1685,12 @@ mod tests {
             ToolResult::ok("s", "spawn_agent", spawned),
             ToolResult::ok("l", "list_agents", ToolOutput::text(r#"[{"id":"Ada","name":"reviewer","status":"running","queued":1,"task":"Check tests"}]"#)),
         ]));
-        for text in [
-            "Subagent Ada · reviewer · task 1 · idle\n**Passed**",
-            "<subagent id=\"2\" name=\"legacy\">\nOld report\n</subagent>",
+        for notice in [
+            Notice::new("subagent.report", "**Passed**")
+                .with_title("Subagent Ada · reviewer · task 1 · idle"),
+            Notice::new("subagent.report", "Old report").with_title("Subagent legacy #2"),
         ] {
-            let mut message = Message::user(text);
-            message.subagent_report = true;
-            transcript.commit(message);
+            transcript.commit(Message::notice(notice));
         }
         let output = transcript
             .visible(100, 30)
@@ -1655,11 +1717,10 @@ mod tests {
         let mut chat = Transcript::default();
         chat.area = Rect::new(0, 0, 40, 20);
         for name in ["Ada", "Basil"] {
-            let mut message = Message::user(format!(
-                "Subagent {name} · worker · task 1 · idle\n**Passed**\n\nMore details"
+            chat.commit(Message::notice(
+                Notice::new("subagent.report", "**Passed**\n\nMore details")
+                    .with_title(format!("Subagent {name} · worker · task 1 · idle")),
             ));
-            message.subagent_report = true;
-            chat.commit(message);
         }
         let folded = chat.visible(40, 20);
         assert_eq!(folded.len(), 2);
@@ -1696,14 +1757,41 @@ mod tests {
 
     #[test]
     fn worker_questions_and_errors_start_open() {
-        for heading in [
-            "Ada asks (reply with send_worker to Ada)",
-            "Ada · worker · task 1 · failed",
-            "awaiting answer",
-            "Ada stopped at the round limit",
+        for (kind, heading, expected_label) in [
+            (
+                "subagent.question",
+                "Subagent Ada asks (reply with send_worker to Ada)",
+                "Ada asks",
+            ),
+            (
+                "subagent.error",
+                "Subagent Ada · worker · task 1 · failed",
+                "Ada failed",
+            ),
+            (
+                "subagent.waiting",
+                "Subagent awaiting answer",
+                "Awaiting answer",
+            ),
+            (
+                "subagent.error",
+                "Subagent Ada stopped at the round limit",
+                "Ada stopped",
+            ),
         ] {
-            assert!(WorkerReport::new(&format!("Subagent {heading}\nDetails")).expanded);
+            let notice = Notice::new(kind, "Details").with_title(heading);
+            let report = WorkerReport::from_notice(&notice);
+            assert!(report.expanded, "{kind}: {heading}");
+            assert_eq!(report.label, expected_label);
         }
+        let unnamed = Notice::new("subagent.question", "Details");
+        let report = WorkerReport::from_notice(&unnamed);
+        assert!(report.expanded);
+        assert_eq!(report.label, "Worker asks");
+        // Custom notice kinds still open when their heading asks for input or reports failure.
+        let custom = Notice::new("custom", "Details")
+            .with_title("Subagent Ada asks (reply with send_worker to Ada)");
+        assert!(WorkerReport::from_notice(&custom).expanded);
     }
 
     #[test]
@@ -1989,14 +2077,11 @@ mod tests {
                 .iter()
                 .any(|line| line.to_string() == "draft")
         );
-        transcript.commit(Message::new(
-            Role::Assistant,
-            vec![
-                Part::signature("secret"),
-                Part::reasoning("thought"),
-                Part::text("final"),
-            ],
-        ));
+        transcript.commit(Message::assistant_parts(vec![
+            AssistantPart::signature("secret"),
+            AssistantPart::reasoning("thought"),
+            AssistantPart::text("final"),
+        ]));
         assert_eq!(
             transcript
                 .visible(40, 10)

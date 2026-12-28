@@ -20,7 +20,8 @@ pub use supervisor::{SpawnSpec, Supervisor};
 pub use thread::{Thread, ThreadHandle};
 
 use celeste_core::{
-    CancelToken, CompletionRequest, Message, Model, ModelSource, Reasoning, ToolExecutor, Toolbox,
+    AssistantMessage, CancelToken, CompletionRequest, Message, Model, ModelSource, Reasoning,
+    ToolExecutor, Toolbox,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -142,7 +143,7 @@ impl AgentBuilder {
 
 #[derive(Debug)]
 pub struct Step {
-    pub assistant: Message,
+    pub assistant: AssistantMessage,
     pub answers: Option<Message>,
 }
 impl Step {

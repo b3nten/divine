@@ -20,7 +20,7 @@
 
 use std::{collections::BTreeMap, pin::Pin, sync::Arc, task::Poll};
 
-use crate::{Delta, Message, Part, Role, ToolSpec};
+use crate::{AssistantMessage, AssistantPart, Delta, Message, ToolSpec};
 use async_trait::async_trait;
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -43,7 +43,7 @@ pub trait Model: Send + Sync {
     fn spec(&self) -> &ModelSpec;
 
     /// Asks, and waits for the whole answer.
-    async fn complete(&self, request: &CompletionRequest) -> Result<Message> {
+    async fn complete(&self, request: &CompletionRequest) -> Result<AssistantMessage> {
         self.stream(request).await?.finish().await
     }
 
@@ -433,7 +433,7 @@ pub type Result<T> = std::result::Result<T, ModelError>;
 #[derive(Debug, Clone)]
 pub enum StreamItem {
     Delta(Delta),
-    End(Message),
+    End(AssistantMessage),
 }
 
 /// A completion as it arrives.
@@ -446,33 +446,33 @@ pub struct CompletionStream {
     /// What has arrived so far, as a message. Its text is whatever the deltas
     /// have said; tool calls only appear when the stream ends, because a call
     /// is not a call until its arguments are complete.
-    partial: Message,
+    partial: AssistantMessage,
     /// The message the provider said the turn was, once it says so.
-    done: Option<Message>,
+    done: Option<AssistantMessage>,
 }
 
 impl CompletionStream {
     pub fn new(inner: impl Stream<Item = Result<StreamItem>> + Send + 'static) -> Self {
         Self {
             inner: Box::pin(inner),
-            partial: Message::new(Role::Assistant, Vec::new()),
+            partial: AssistantMessage::default(),
             done: None,
         }
     }
 
     /// The message as it stands. Useful for a provider that dies mid-stream:
     /// what arrived is still worth showing.
-    pub fn partial(&self) -> &Message {
+    pub fn partial(&self) -> &AssistantMessage {
         &self.partial
     }
 
     /// Drives the stream to its end and returns the message it assembled.
-    pub async fn finish(mut self) -> Result<Message> {
+    pub async fn finish(mut self) -> Result<AssistantMessage> {
         self.drain().await?;
         Ok(self.done.unwrap_or(self.partial))
     }
 
-    pub async fn finish_confirmed(mut self) -> Result<Option<Message>> {
+    pub async fn finish_confirmed(mut self) -> Result<Option<AssistantMessage>> {
         self.drain().await?;
         Ok(self.done)
     }
@@ -486,10 +486,13 @@ impl CompletionStream {
 
     fn apply(&mut self, delta: &Delta) {
         match delta {
-            Delta::Text { text } => append(&mut self.partial.parts, Part::text(text.clone())),
-            Delta::Reasoning { text } => {
-                append(&mut self.partial.parts, Part::reasoning(text.clone()))
+            Delta::Text { text } => {
+                append(&mut self.partial.parts, AssistantPart::text(text.clone()))
             }
+            Delta::Reasoning { text } => append(
+                &mut self.partial.parts,
+                AssistantPart::reasoning(text.clone()),
+            ),
             Delta::ToolCallStarted { .. } | Delta::ToolCallArguments { .. } => {}
         }
     }
@@ -497,10 +500,14 @@ impl CompletionStream {
 
 /// Appends to the last part of the same kind, so a streamed answer is one text
 /// part rather than one per token.
-fn append(parts: &mut Vec<Part>, part: Part) {
+fn append(parts: &mut Vec<AssistantPart>, part: AssistantPart) {
     match (parts.last_mut(), part) {
-        (Some(Part::Text { text: last }), Part::Text { text }) => last.push_str(&text),
-        (Some(Part::Reasoning { text: last }), Part::Reasoning { text }) => last.push_str(&text),
+        (Some(AssistantPart::Text { text: last }), AssistantPart::Text { text }) => {
+            last.push_str(&text)
+        }
+        (Some(AssistantPart::Reasoning { text: last }), AssistantPart::Reasoning { text }) => {
+            last.push_str(&text)
+        }
         (_, part) => parts.push(part),
     }
 }
@@ -540,14 +547,14 @@ impl Stream for CompletionStream {
 /// let answer = ask(model.as_ref(), "what is a monad, in one line?").await?;
 /// println!("{}", answer.text());
 /// ```
-pub async fn ask(model: &dyn Model, prompt: impl Into<String>) -> Result<Message> {
+pub async fn ask(model: &dyn Model, prompt: impl Into<String>) -> Result<AssistantMessage> {
     model.complete(&CompletionRequest::user(prompt)).await
 }
 
 /// Whether a reply is a finished turn: something said, and nothing asked for.
 /// A blank reply is not finished, it is broken, which is why this is not just
 /// "no tool calls".
-pub fn is_finished(message: &Message) -> bool {
+pub fn is_finished(message: &AssistantMessage) -> bool {
     !message.is_tool_use() && !message.is_blank()
 }
 
@@ -566,7 +573,7 @@ mod tests {
                 },
                 Delta::text("llo"),
             ],
-            message: Some(Message::assistant("hello")),
+            message: Some(AssistantMessage::text_message("hello")),
             hangs: false,
         }]);
 

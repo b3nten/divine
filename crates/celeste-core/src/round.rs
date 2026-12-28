@@ -115,7 +115,7 @@ mod tests {
 
     use crate::tools::{ToolOutput, ToolResult};
 
-    use crate::message::Message;
+    use crate::message::{Message, Notice};
 
     use super::*;
 
@@ -226,5 +226,16 @@ mod tests {
         let borrowed: Vec<&Message> = shared.iter().map(|m| m.as_ref()).collect();
         assert_eq!(check(&borrowed), Ok(()));
         assert!(unanswered(&shared).is_empty());
+    }
+
+    #[test]
+    fn notices_are_not_tool_traffic() {
+        let messages = vec![
+            Message::user("go"),
+            Message::notice(Notice::new("subagent.report", "done")),
+        ];
+        assert_eq!(check(&messages), Ok(()));
+        assert!(unanswered(&messages).is_empty());
+        assert!(repair(&messages).is_empty());
     }
 }

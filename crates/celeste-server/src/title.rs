@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use celeste_core::{CompletionRequest, Message, Part, Reasoning, Role};
+use celeste_core::{CompletionRequest, Message, Reasoning};
 use celeste_protocol::SessionOptions;
 use tokio::{task::spawn_blocking, time::timeout};
 
@@ -48,16 +48,7 @@ impl Generator {
 }
 
 pub(crate) fn prompt(message: &Message) -> Option<String> {
-    let text: String = message
-        .parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .flat_map(str::chars)
-        .take(2048)
-        .collect();
+    let text: String = message.text().chars().take(2048).collect();
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -106,7 +97,7 @@ fn shorten(text: &str, limit: usize) -> String {
 pub(crate) fn generate(history: &[Message]) -> Option<String> {
     let mut prompts = history
         .iter()
-        .filter(|message| message.role == Role::User && !message.subagent_report)
+        .filter(|message| matches!(*message, Message::User { .. }))
         .filter_map(topic);
     let first = prompts.next()?;
     let latest = prompts.rev().find(|text| {
@@ -160,10 +151,11 @@ mod tests {
 
     #[test]
     fn prompt_only_includes_bounded_text() {
-        let message = Message::new(
-            Role::User,
-            vec![Part::reasoning("hidden"), Part::text("界".repeat(3000))],
-        );
+        use celeste_core::AssistantPart;
+        let message = Message::assistant_parts(vec![
+            AssistantPart::reasoning("hidden"),
+            AssistantPart::text("界".repeat(3000)),
+        ]);
         assert_eq!(prompt(&message).unwrap(), "界".repeat(2048));
         assert_eq!(prompt(&Message::user("  ")), None);
     }

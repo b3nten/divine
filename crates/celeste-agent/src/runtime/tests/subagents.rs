@@ -509,12 +509,28 @@ async fn named_children_report_ordered_tasks_and_allow_read_only_inspection() {
     assert_eq!(worker.requests().len(), 3);
     let reports = history
         .iter()
-        .filter(|m| m.subagent_report)
-        .map(|m| m.text())
+        .filter_map(|m| m.as_notice())
         .collect::<Vec<_>>();
     assert_eq!(reports.len(), 2);
-    assert!(reports[0].contains("Ada · reviewer · task 1 · running · pending: 1"));
-    assert!(reports[1].contains("Ada · reviewer · task 2 · idle"));
+    assert_eq!(reports[0].kind, "subagent.report");
+    assert_eq!(
+        reports[0].meta.get("child").and_then(|v| v.as_str()),
+        Some("Ada")
+    );
+    assert_eq!(
+        reports[0].meta.get("role").and_then(|v| v.as_str()),
+        Some("reviewer")
+    );
+    assert!(
+        reports[0]
+            .wire_text()
+            .contains("Ada · reviewer · task 1 · running · pending: 1")
+    );
+    assert!(
+        reports[1]
+            .wire_text()
+            .contains("Ada · reviewer · task 2 · idle")
+    );
 }
 
 #[tokio::test]
@@ -534,12 +550,7 @@ async fn close_discards_an_acknowledged_but_uncommitted_report() {
         .spawn();
     thread.say(Message::user("start"));
     finished(&mut thread).await;
-    assert!(
-        !parent.requests()[1]
-            .messages
-            .iter()
-            .any(|m| m.subagent_report)
-    );
+    assert!(!parent.requests()[1].messages.iter().any(|m| m.is_notice()));
 }
 
 #[tokio::test]
@@ -626,8 +637,22 @@ async fn worker_question_interrupts_wait_and_answer_resumes_the_same_task() {
             .unwrap()
             .contains("no conversation history")
     );
-    let question = p[1].messages.last().unwrap();
-    assert!(question.subagent_report && question.text().contains("Global or local?"));
+    let question = p[1]
+        .messages
+        .last()
+        .unwrap()
+        .as_notice()
+        .expect("question notice");
+    assert_eq!(question.kind, "subagent.question");
+    assert_eq!(
+        question.title.as_deref(),
+        Some("Subagent Ada asks (reply with send_worker to Ada)")
+    );
+    assert_eq!(question.body, "Global or local?");
+    assert_eq!(
+        question.meta.get("child").and_then(|v| v.as_str()),
+        Some("Ada")
+    );
     assert!(p[2].messages.last().unwrap().text().contains("send_worker"));
     assert!(
         p[3].messages
@@ -702,7 +727,13 @@ async fn worker_question_at_round_limit_reports_blocker_without_hanging() {
         requests[1]
             .messages
             .iter()
-            .any(|m| m.text().contains("Unanswered question: Global or local?"))
+            .filter_map(|m| m.as_notice())
+            .any(|notice| {
+                notice.kind == "subagent.error"
+                    && notice.title.as_deref() == Some("Subagent Ada stopped at the round limit")
+                    && notice.body == "Unanswered question: Global or local?"
+                    && notice.meta.get("child").and_then(|v| v.as_str()) == Some("Ada")
+            })
     );
     assert!(thread.supervisor().running().is_empty());
 }
@@ -730,7 +761,7 @@ async fn cancelling_while_worker_needs_an_answer_releases_the_slot() {
         Script::hanging("thinking"),
     ]));
     let (mut thread, _) = clarification_thread(parent, None);
-    while !matches!(next(&mut thread).await, EventKind::Committed { content } if content.subagent_report)
+    while !matches!(next(&mut thread).await, EventKind::Committed { content } if content.is_notice())
     {
     }
     thread.cancel(CancelScope::Turn);

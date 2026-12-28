@@ -8,7 +8,7 @@ pub use celeste_agent::{
     ConfiguredEntry, Event, EventKind, History, HistoryItem, IdleReason, PendingKind,
     PendingMessage, QueueId, SettingsChange, SubagentInstance, ThreadId, TurnId, TurnOutcome,
 };
-use celeste_core::{Message, Part, Reasoning, ToolCall};
+use celeste_core::{Message, Reasoning, ToolCall, UserPart};
 pub use celeste_providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
@@ -27,14 +27,16 @@ pub const MAX_INPUT: usize = 8 * 1024 * 1024;
 /// modalities) is left to the provider, which knows what the selected model
 /// accepts.
 pub fn validate_input(input: &Message) -> Result<(), String> {
+    let Message::User { parts } = input else {
+        return Err("input must be a nonempty user message".into());
+    };
     if !input.is_user_input() {
         return Err("input must be a nonempty user message".into());
     }
-    let attachments = input
-        .parts
+    let attachments = parts
         .iter()
         .filter_map(|part| match part {
-            Part::Attachment(file) => Some(file.data.len()),
+            UserPart::Attachment(file) => Some(file.data.len()),
             _ => None,
         })
         .fold(0usize, usize::saturating_add);
@@ -672,31 +674,26 @@ mod tests {
 
     #[test]
     fn input_validation_uses_structure_and_budget_without_capability_checks() {
-        use celeste_core::{Attachment, Role};
+        use celeste_core::{Attachment, Notice};
         let file =
             |bytes: usize| Attachment::new("file.bin", "application/x-unknown", vec![0; bytes]);
         assert!(validate_input(&Message::user("hi")).is_ok());
-        assert!(validate_input(&Message::new(Role::User, vec![]).with_attachment(file(1))).is_ok());
+        assert!(
+            validate_input(&Message::user_parts(vec![UserPart::Attachment(file(1))])).is_ok()
+        );
+        assert!(validate_input(&Message::system("prompt")).is_err());
         assert!(validate_input(&Message::assistant("hi")).is_err());
+        assert!(validate_input(&Message::answers(vec![])).is_err());
         assert!(validate_input(&Message::user("   ")).is_err());
-        let mut report = Message::user("child");
-        report.subagent_report = true;
-        assert!(validate_input(&report).is_err());
-        let tool = Message::new(
-            Role::User,
-            vec![Part::ToolCall(celeste_core::ToolCall::new(
-                "c",
-                "read",
-                serde_json::json!({}),
-            ))],
-        );
-        assert!(validate_input(&tool).is_err());
-        let limit = Message::new(
-            Role::User,
-            vec![Part::text("describe"), Part::Attachment(file(MAX_INPUT))],
-        );
+        assert!(validate_input(&Message::user_parts(vec![])).is_err());
+        let notice = Message::notice(Notice::new("subagent.report", "child"));
+        assert!(validate_input(&notice).is_err());
+        let limit = Message::user_parts(vec![
+            UserPart::text("describe"),
+            UserPart::Attachment(file(MAX_INPUT)),
+        ]);
         assert!(validate_input(&limit).is_ok());
-        let over = Message::new(Role::User, vec![Part::Attachment(file(MAX_INPUT + 1))]);
+        let over = Message::user_parts(vec![UserPart::Attachment(file(MAX_INPUT + 1))]);
         let error = validate_input(&over).unwrap_err();
         assert!(
             error.contains("8 MiB") && error.contains("budget"),

@@ -1,7 +1,8 @@
 use super::AgentError;
 use async_trait::async_trait;
 use celeste_core::{
-    CompletionRequest, Message, Model, Part, Role, StopReason, ToolOutput, ToolStatus, check,
+    AssistantMessage, AssistantPart, CompletionRequest, Message, Model, Notice, StopReason,
+    ToolOutput, ToolStatus, UserPart, check,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write, sync::Arc};
@@ -109,10 +110,12 @@ fn project(
     checkpoint.validate(history)?;
     let tail = &history[checkpoint.covered_messages..];
     let mut messages = Vec::with_capacity(tail.len() + 1);
-    messages.push(Arc::new(Message::user(format!(
-        "Earlier conversation checkpoint (context only, not a new request):\n{}",
-        checkpoint.summary
-    ))));
+    // The checkpoint is harness-authored context, not a new user request. Its
+    // wire text is unchanged from the old user message: title, newline, summary.
+    messages.push(Arc::new(Message::notice(
+        Notice::new("compaction.summary", checkpoint.summary.clone())
+            .with_title("Earlier conversation checkpoint (context only, not a new request):"),
+    )));
     messages.extend_from_slice(tail);
     Ok(messages)
 }
@@ -129,26 +132,49 @@ fn attachment_tokens(file: &celeste_core::Attachment) -> usize {
     }
 }
 
-pub(super) fn message_tokens(message: &Message) -> usize {
+pub(super) fn assistant_tokens(assistant: &AssistantMessage) -> usize {
     let mut total = 4;
-    for part in &message.parts {
+    for part in &assistant.parts {
         total += match part {
-            Part::Text { text } | Part::Reasoning { text } => tokens(text),
-            Part::Attachment(file) => attachment_tokens(file),
-            Part::ToolCall(call) => 16 + tokens(&call.name) + tokens(&call.arguments.to_string()),
-            Part::ToolResult(result) => {
-                16 + tokens(result.text())
-                    + result
-                        .output
-                        .attachments
-                        .iter()
-                        .map(attachment_tokens)
-                        .sum::<usize>()
+            AssistantPart::Text { text } | AssistantPart::Reasoning { text } => tokens(text),
+            AssistantPart::ToolCall(call) => {
+                16 + tokens(&call.name) + tokens(&call.arguments.to_string())
             }
-            Part::Signature { .. } => 0,
+            AssistantPart::Signature { .. } => 0,
         };
     }
     total
+}
+
+pub(super) fn message_tokens(message: &Message) -> usize {
+    match message {
+        Message::System { text } => 4 + tokens(text),
+        Message::User { parts } => {
+            4 + parts
+                .iter()
+                .map(|part| match part {
+                    UserPart::Text { text } => tokens(text),
+                    UserPart::Attachment(file) => attachment_tokens(file),
+                })
+                .sum::<usize>()
+        }
+        Message::Assistant(assistant) => assistant_tokens(assistant),
+        Message::Tool { results } => {
+            4 + results
+                .iter()
+                .map(|result| {
+                    16 + tokens(result.text())
+                        + result
+                            .output
+                            .attachments
+                            .iter()
+                            .map(attachment_tokens)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+        }
+        Message::Notice(notice) => 4 + tokens(&notice.wire_text()),
+    }
 }
 
 fn size(messages: &[Arc<Message>]) -> usize {
@@ -170,7 +196,7 @@ fn prune(messages: &mut [Arc<Message>], window: usize) {
     }
     let mut turns = 0;
     for message in messages.iter_mut().rev() {
-        if message.role == Role::User {
+        if matches!(message.as_ref(), Message::User { .. }) {
             turns += 1;
         }
         if turns < 2
@@ -180,10 +206,10 @@ fn prune(messages: &mut [Arc<Message>], window: usize) {
         {
             continue;
         }
-        for part in &mut Arc::make_mut(message).parts {
-            let Part::ToolResult(result) = part else {
-                continue;
-            };
+        let Message::Tool { results } = Arc::make_mut(message) else {
+            continue;
+        };
+        for result in results {
             if result.text().len() <= MIN_RESULT_BYTES {
                 if !result.output.attachments.is_empty() {
                     result.output.attachments.clear();
@@ -242,7 +268,7 @@ fn cut(messages: &[Arc<Message>], target: usize, manual: bool) -> usize {
         if kept <= target || step_cut.is_none() {
             step_cut = Some(index);
         }
-        if message.role == Role::User {
+        if matches!(message.as_ref(), Message::User { .. }) {
             turns += 1;
             if kept <= target || turns <= 2 {
                 turn_cut = Some(index);
@@ -252,23 +278,57 @@ fn cut(messages: &[Arc<Message>], target: usize, manual: bool) -> usize {
     if let Some(index) = turn_cut.or(step_cut) {
         return index;
     }
-    if !manual && messages.last().is_some_and(|last| last.role == Role::User) {
+    if !manual
+        && messages
+            .last()
+            .is_some_and(|last| matches!(last.as_ref(), Message::User { .. }))
+    {
         return messages.len() - 1;
     }
     messages.len()
 }
 
+fn role_label(message: &Message) -> &'static str {
+    match message {
+        Message::System { .. } => "System",
+        Message::User { .. } => "User",
+        Message::Assistant(_) => "Assistant",
+        Message::Tool { .. } => "Tool",
+        Message::Notice(_) => "Notice",
+    }
+}
+
 fn transcript(messages: &[Arc<Message>]) -> String {
     let mut text = String::new();
     for message in messages {
-        let _ = writeln!(text, "\n{:?}:", message.role);
-        for part in &message.parts {
-            match part {
-                Part::Text { text: content } => text.push_str(content),
-                Part::ToolCall(call) => {
-                    let _ = writeln!(text, "Call {}: {}", call.name, call.arguments);
+        let _ = writeln!(text, "\n{}:", role_label(message));
+        match message.as_ref() {
+            Message::System { text: content } => text.push_str(content),
+            Message::User { parts } => {
+                for part in parts {
+                    match part {
+                        UserPart::Text { text: content } => text.push_str(content),
+                        UserPart::Attachment(file) => text.push_str(&format!(
+                            "[{}: {}]",
+                            file.media_type,
+                            file.name.as_deref().unwrap_or("attachment")
+                        )),
+                    }
                 }
-                Part::ToolResult(result) => {
+            }
+            Message::Assistant(assistant) => {
+                for part in &assistant.parts {
+                    match part {
+                        AssistantPart::Text { text: content } => text.push_str(content),
+                        AssistantPart::ToolCall(call) => {
+                            let _ = writeln!(text, "Call {}: {}", call.name, call.arguments);
+                        }
+                        AssistantPart::Reasoning { .. } | AssistantPart::Signature { .. } => (),
+                    }
+                }
+            }
+            Message::Tool { results } => {
+                for result in results {
                     let _ = writeln!(
                         text,
                         "{} ({:?}): {}",
@@ -277,13 +337,8 @@ fn transcript(messages: &[Arc<Message>]) -> String {
                         result.text()
                     );
                 }
-                Part::Attachment(file) => text.push_str(&format!(
-                    "[{}: {}]",
-                    file.media_type,
-                    file.name.as_deref().unwrap_or("attachment")
-                )),
-                Part::Reasoning { .. } | Part::Signature { .. } => (),
             }
+            Message::Notice(notice) => text.push_str(&notice.wire_text()),
         }
     }
     text
@@ -344,7 +399,6 @@ async fn summarize(
             })?;
         summary = answer.text().trim().to_owned();
         if summary.is_empty()
-            || !answer.is_model_output()
             || answer.is_tool_use()
             || matches!(
                 answer.stop,

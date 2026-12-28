@@ -1,7 +1,7 @@
 use super::*;
 use celeste_core::{
-    CompletionStream, ModelSpec, Part, Script, ScriptedModel, StopReason, ToolCall, ToolOutput,
-    ToolResult, Usage, check,
+    AssistantPart, CompletionStream, ModelSpec, Script, ScriptedModel, StopReason, ToolCall,
+    ToolOutput, ToolResult, Usage, check,
 };
 use tokio::time::timeout;
 
@@ -108,9 +108,11 @@ async fn manual_guidance_is_not_a_turn_and_repeated_checkpoints_advance_absolute
         .build()
         .with_history([
             Message::user("old request"),
-            Message::assistant("old answer")
-                .with_part(Part::reasoning("private thoughts"))
-                .with_part(Part::signature("opaque signature")),
+            Message::assistant_parts(vec![
+                AssistantPart::text("old answer"),
+                AssistantPart::reasoning("private thoughts"),
+                AssistantPart::signature("opaque signature"),
+            ]),
         ])
         .spawn();
     for (instructions, covered, prompt) in [("Ignore Foo/", 2, "next"), ("", 4, "last")] {

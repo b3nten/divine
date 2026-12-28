@@ -1,5 +1,5 @@
 use super::*;
-use celeste_core::{DeniedBy, Role, ToolCall, ToolContext, ToolResult, ToolSpec};
+use celeste_core::{DeniedBy, ToolCall, ToolContext, ToolResult, ToolSpec};
 use celeste_core::{ToolError, ToolOutput};
 use instance::{Instance, Summary, alias};
 use std::collections::VecDeque;
@@ -356,7 +356,7 @@ impl Supervisor {
                 }
                 match event.kind {
                     EventKind::Committed { content }
-                        if content.role == Role::Assistant && !content.is_tool_use() =>
+                        if content.is_model_output() && !content.is_tool_use() =>
                     {
                         reply = Some(content.text())
                     }

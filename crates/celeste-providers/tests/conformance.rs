@@ -36,7 +36,7 @@ async fn tool_continuation_after_reload() {
         assert_eq!(call.name, "lookup");
         assert_eq!(call.arguments["key"], key);
         let result = ToolResult::ok(&call.id, &call.name, ToolOutput::text(text));
-        req = req.with_messages([answer, Message::answers(vec![result])]);
+        req = req.with_messages([Message::from(answer), Message::answers(vec![result])]);
         req = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
     }
     let answer = model.complete(&req).await.unwrap();

@@ -1,6 +1,6 @@
 //! One socket's speech delivery ledger. It outlives ResponseAudio: sending the
 //! final PCM frame does not mean the device has rendered it yet.
-use celeste_core::{Message, Part};
+use celeste_core::{Message, UserPart};
 use std::{collections::VecDeque, io};
 
 #[derive(Default)]
@@ -112,7 +112,9 @@ impl Playback {
             return message;
         };
         let prefix = serde_json::to_string(&prefix).expect("string is JSON serializable");
-        message.parts.insert(0,Part::text(format!("[Voice playback interrupted. Confirmed complete segments of the preceding reply, as quoted data: {prefix}. Do not assume the rest was heard. Completed actions still stand.]\n{label}: ")));
+        if let Message::User { parts } = &mut message {
+            parts.insert(0, UserPart::text(format!("[Voice playback interrupted. Confirmed complete segments of the preceding reply, as quoted data: {prefix}. Do not assume the rest was heard. Completed actions still stand.]\n{label}: ")));
+        }
         message
     }
 }

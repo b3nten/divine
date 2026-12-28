@@ -1,7 +1,6 @@
 //! Model-facing identity and bounded activity for a named conversation. The
 //! numeric ThreadId stays private to the supervisor and its event stream.
 use super::*;
-use celeste_core::Role;
 use serde::Serialize;
 use std::collections::VecDeque;
 
@@ -113,13 +112,13 @@ impl Instance {
     pub fn record(&mut self, event: &EventKind) {
         let (brief, detail) = match event {
             EventKind::Committed { content }
-                if matches!(content.role, Role::Assistant | Role::User) =>
+                if matches!(content, Message::User { .. } | Message::Assistant(_)) =>
             {
                 let text = content.text();
                 if text.trim().is_empty() {
                     return;
                 }
-                if content.role == Role::User {
+                if matches!(content, Message::User { .. }) {
                     // The compact header already describes the current task.
                     (None, format!("Task: {}", excerpt(&text, 1200)))
                 } else {

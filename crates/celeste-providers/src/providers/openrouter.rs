@@ -1,13 +1,13 @@
 use super::*;
 use crate::protocol::chat;
 use crate::stream::Assembly;
-use celeste_core::{Message, StopReason};
+use celeste_core::{AssistantMessage, StopReason};
 use serde_json::{Value, json};
 
 pub struct OpenRouter;
 
 impl chat::Dialect for OpenRouter {
-    fn replay(&self, m: &Message, message: &mut Value) {
+    fn replay(&self, m: &AssistantMessage, message: &mut Value) {
         if let Some(details) = m.echo.get("openrouter.reasoning_details") {
             message["reasoning_details"] = details.clone();
         }

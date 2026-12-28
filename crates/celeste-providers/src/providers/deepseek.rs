@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 pub struct DeepSeek;
 
 impl chat::Dialect for DeepSeek {
-    fn replay(&self, message: &celeste_core::Message, wire: &mut Value) {
-        if let Some(text) = message.reasoning() {
+    fn replay(&self, assistant: &celeste_core::AssistantMessage, wire: &mut Value) {
+        if let Some(text) = assistant.reasoning() {
             wire["reasoning_content"] = json!(text);
         }
     }
