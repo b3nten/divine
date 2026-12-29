@@ -19,14 +19,16 @@ pub use celeste_core::Reasoning;
 use celeste_core::{CompletionRequest, CompletionStream, Model, ModelError, ModelSpec, StreamItem};
 pub use celeste_protocol::voice::{RealtimeOptions, ServerTool};
 pub use celeste_protocol::{
-    Approval, CancelScope, Checkpoint, ClientCommand, Command, CompactionId, CompactionOutcome,
-    CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History, HistoryItem,
-    IdleReason, MAX_INPUT, ModelConfig, PendingKind, PendingMessage, PreferenceChange, Preferences,
-    ProviderId, ProviderInfo, ProviderRegistration, QueueId, ReviewDecision, ReviewEvent,
-    SandboxMode, ServerEvent, ServerExtension, ServerHistory, ServerItem, SessionInfo,
-    SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord, StatusReport,
-    SubagentInstance, ThreadId, ThreadInfo, TurnId, TurnLimits, TurnOutcome, TurnRequest,
-    TurnResult, TurnStatus, TurnTool, WorkspaceConfig, WorkspaceInfo, http::Completion,
+    Approval, ApprovalMode, CancelScope, Checkpoint, ClientCommand, Command, CompactionId,
+    CompactionOutcome, CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History,
+    HistoryItem, IdleReason, MAX_INPUT, ModelConfig, PendingKind, PendingMessage,
+    PreferenceChange, Preferences, ProviderId, ProviderInfo, ProviderRegistration, QueueId,
+    ReviewDecision, ReviewEvent, SandboxMode, ServerEvent, ServerExtension, ServerHistory,
+    ServerItem, SessionInfo, SessionOptions, SessionSnapshot, SettingsChange, StatusId,
+    StatusRecord, StatusReport, SubagentInstance, ThreadId, ThreadInfo, ThreadPermission, TurnId,
+    TurnLimits, TurnOutcome, TurnRequest, TurnResult, TurnStatus, TurnTool, WorkspaceConfig,
+    WorkspaceInfo,
+    http::{Completion, UpdateThread},
 };
 use celeste_protocol::{ENDPOINT_FILE, http::*};
 use futures_util::{StreamExt, TryStreamExt};
@@ -144,12 +146,36 @@ impl Client {
             .await
     }
 
-    pub async fn set_auto_approve(&self, session_id: u64, enabled: bool) -> Result<SessionInfo> {
-        self.json(
-            Method::PATCH,
-            &format!("{SESSIONS}/{session_id}"),
-            UpdateSession {
-                auto_approve: enabled,
+    pub async fn update_thread(&self, id: ThreadId, update: UpdateThread) -> Result<ThreadInfo> {
+        self.json(Method::PATCH, &format!("{THREADS}/{id}"), update)
+            .await
+    }
+
+    pub async fn set_thread_permission(
+        &self,
+        id: ThreadId,
+        permission: ThreadPermission,
+    ) -> Result<ThreadInfo> {
+        self.update_thread(
+            id,
+            UpdateThread {
+                permission: Some(permission),
+                approval: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_thread_approval(
+        &self,
+        id: ThreadId,
+        approval: ApprovalMode,
+    ) -> Result<ThreadInfo> {
+        self.update_thread(
+            id,
+            UpdateThread {
+                permission: None,
+                approval: Some(approval),
             },
         )
         .await
@@ -256,6 +282,8 @@ impl Client {
         self.open_session(Open::Create {
             session_id: None,
             options: options.into(),
+            permission: None,
+            approval: None,
         })
         .await
     }
@@ -266,9 +294,22 @@ impl Client {
     }
 
     pub async fn create_thread(&self, session_id: u64, options: SessionOptions) -> Result<Session> {
+        self.create_thread_with(session_id, options, None, None)
+            .await
+    }
+
+    pub async fn create_thread_with(
+        &self,
+        session_id: u64,
+        options: SessionOptions,
+        permission: Option<ThreadPermission>,
+        approval: Option<ApprovalMode>,
+    ) -> Result<Session> {
         self.open_session(Open::Create {
             session_id: Some(session_id),
             options,
+            permission,
+            approval,
         })
         .await
     }

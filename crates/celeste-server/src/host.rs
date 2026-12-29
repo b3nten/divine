@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, io, process::Stdio, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use celeste_core::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -93,9 +93,10 @@ impl Tool for HostInfo {
 }
 
 /// Runs an explicit unsandboxed Bash command at the pinned workspace root.
+#[derive(Clone)]
 pub(crate) struct Unsandboxed {
     #[cfg(unix)]
-    directory: std::fs::File,
+    directory: Arc<std::fs::File>,
 }
 
 impl Unsandboxed {
@@ -105,7 +106,9 @@ impl Unsandboxed {
         if !workspace.matches_root(&directory.metadata()?)? {
             return Err(io::Error::other("workspace directory was replaced"));
         }
-        Ok(Self { directory })
+        Ok(Self {
+            directory: Arc::new(directory),
+        })
     }
 
     #[cfg(unix)]

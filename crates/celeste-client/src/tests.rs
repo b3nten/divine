@@ -140,14 +140,22 @@ async fn thread_actions_return_metadata_without_attaching() {
         let fork = thread.to_string();
         thread["title"] = "Revised".into();
         let session = serde_json::json!({
-            "id": 7, "workspace_id": 1, "title": "Revised", "main_thread_id": 42, "auto_approve": false
+            "id": 7, "workspace_id": 1, "title": "Revised", "main_thread_id": 42
         }).to_string();
+        let mut updated_thread = thread.clone();
+        updated_thread["permission"] = "read_only".into();
+        updated_thread["approval"] = "auto_review".into();
         for (action, expected_body, response) in [
             ("POST /v3/threads/31/fork", "", fork),
             (
                 "PUT /v3/threads/42/title",
                 r#"{"title":"Revised"}"#,
                 thread.to_string(),
+            ),
+            (
+                "PATCH /v3/threads/42",
+                r#"{"permission":"read_only","approval":"auto_review"}"#,
+                updated_thread.to_string(),
             ),
             ("POST /v3/threads/42/promote", "", session.clone()),
             ("DELETE /v3/threads/31", "", session),
@@ -168,6 +176,18 @@ async fn thread_actions_return_metadata_without_attaching() {
     assert_eq!(fork.fork_point, 4);
     let renamed = client.set_thread_title(fork.id, "Revised").await.unwrap();
     assert_eq!(renamed.title, "Revised");
+    let patched = client
+        .update_thread(
+            fork.id,
+            UpdateThread {
+                permission: Some(ThreadPermission::ReadOnly),
+                approval: Some(ApprovalMode::AutoReview),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.permission, ThreadPermission::ReadOnly);
+    assert_eq!(patched.approval, ApprovalMode::AutoReview);
     let session = client.promote_thread(renamed.id).await.unwrap();
     assert_eq!(session.main_thread_id, Some(fork.id));
     assert_eq!(client.delete_thread(parent).await.unwrap(), session);

@@ -1,5 +1,6 @@
 use std::{num::NonZeroU16, time::Duration};
 
+use celeste_client::{ApprovalMode, ThreadPermission};
 use ratatui::{
     Frame,
     buffer::{CellDiffOption, CellWidth},
@@ -476,40 +477,70 @@ impl App {
             .unwrap_or_else(|| "off".into());
         lines[1].push((format!("Model: {model}"), neutral, Some(Page::Model)));
         lines[1].push((format!("Worker: {worker}"), neutral, Some(Page::Worker)));
-        if let Some(session) = &self.session {
-            let approval = if session.auto_approve {
-                "Auto-approve ON"
-            } else {
-                "Auto-approve OFF"
-            };
+        let permission_style = |permission| match permission {
+            ThreadPermission::Write => muted,
+            ThreadPermission::ReadOnly | ThreadPermission::Chat => Style::new().fg(lavender()),
+        };
+        let approval_style = |approval| match approval {
+            ApprovalMode::Ask => muted,
+            ApprovalMode::AutoReview => gold,
+            ApprovalMode::Yolo => Style::new().fg(rose()).bold(),
+        };
+        if self.session.is_some() {
+            let permission = self.permission();
+            let approval = self.approval();
             lines[1].push((
-                approval.into(),
-                if session.auto_approve { gold } else { muted },
-                Some(Page::AutoApprove),
+                permission.label().into(),
+                permission_style(permission),
+                Some(Page::Permission),
             ));
-        } else if self.auto_approve() {
             lines[1].push((
-                "Next session: auto-approve ON".into(),
-                gold,
-                Some(Page::AutoApprove),
+                approval.label().into(),
+                approval_style(approval),
+                Some(Page::Approval),
             ));
+        } else {
+            if let Some(permission) = self.next_permission {
+                lines[1].push((
+                    format!("Next: {}", permission.label()),
+                    permission_style(permission),
+                    Some(Page::Permission),
+                ));
+            }
+            if self.next_approval != ApprovalMode::Ask {
+                lines[1].push((
+                    format!("Next: {}", self.next_approval.label()),
+                    approval_style(self.next_approval),
+                    Some(Page::Approval),
+                ));
+            }
         }
 
         const SEP: &str = " ⋆ ";
         if list {
-            // Keep the list header on one row. Preserve the approval toggle
+            // Keep the list header on one row. Preserve non-default policy fields
             // before dropping the worker field or shortening the model name.
             let fields = &mut lines[1];
             let available = usize::from(area.width);
-            let required: usize = fields
-                .iter()
-                .map(|(text, _, _)| SEP.width() + text.width())
-                .sum();
-            if required > available {
+            let required = |fields: &[(String, Style, Option<Page>)]| -> usize {
+                fields
+                    .iter()
+                    .map(|(text, _, _)| SEP.width() + text.width())
+                    .sum()
+            };
+            if required(fields) > available && fields.len() > 1 {
                 fields.remove(1);
-                if let Some((approval, _, _)) = fields.get_mut(1) {
-                    *approval = "Auto-approve ON".into();
-                    let reserved = approval.width() + 2 * SEP.width();
+                for (text, _, _) in fields.iter_mut().skip(1) {
+                    if let Some(short) = text.strip_prefix("Next: ") {
+                        *text = short.to_owned();
+                    }
+                }
+                if fields.len() > 1 && required(fields) > available {
+                    let reserved: usize = fields[1..]
+                        .iter()
+                        .map(|(text, _, _)| SEP.width() + text.width())
+                        .sum::<usize>()
+                        + SEP.width();
                     if available <= reserved + 7 {
                         fields.remove(0);
                     } else {
@@ -1077,7 +1108,6 @@ mod tests {
             workspace_id: 1,
             main_thread_id: None,
             title: title.into(),
-            auto_approve: false,
         });
         app
     }
@@ -1135,7 +1165,7 @@ mod tests {
         assert_eq!(line(0).trim_end(), "✦ Celeste ⋆ Notes ⋆ 49 tokens");
         assert_eq!(
             line(1).trim_end(),
-            "Model: provider model default ⋆ Worker: off ⋆ Auto-approve OFF"
+            "Model: provider model default ⋆ Worker: off ⋆ Write ⋆ Ask"
         );
         assert_eq!(line(2).trim_end(), "");
         assert_eq!(line(3).trim_end(), "");
@@ -1152,7 +1182,8 @@ mod tests {
         for (page, color) in [
             (Page::Model, ink()),
             (Page::Worker, ink()),
-            (Page::AutoApprove, dim()),
+            (Page::Permission, dim()),
+            (Page::Approval, dim()),
             (Page::Workspaces, accent()),
         ] {
             let (rect, _) = app.hits.iter().find(|(_, p)| *p == page).unwrap();
@@ -1179,7 +1210,7 @@ mod tests {
         assert_eq!(screen[0].trim_end(), "✦ Celeste ⋆ Notes");
         assert_eq!(
             screen[1].trim_end(),
-            "Model: provider model high ⋆ Worker: off ⋆ Auto-approve OFF"
+            "Model: provider model high ⋆ Worker: off ⋆ Write ⋆ Ask"
         );
         assert!(screen[2].trim().is_empty());
         assert!(
@@ -1203,11 +1234,15 @@ mod tests {
         assert_eq!(screen[0].trim_end(), "✦ Celeste ⋆ Notes ⋆ ~49 tokens");
         assert_eq!(screen[1].trim_end(), "offline");
         assert_eq!(screen[2].trim_end(), "Model: provider model default");
-        assert_eq!(screen[3].trim_end(), "Worker: off ⋆ Auto-approve OFF");
+        assert_eq!(screen[3].trim_end(), "Worker: off ⋆ Write ⋆ Ask");
         assert!(screen[4].trim().is_empty());
         assert!(
             app.hits
-                .contains(&(Rect::new(14, 3, 16, 1), Page::AutoApprove))
+                .contains(&(Rect::new(14, 3, 5, 1), Page::Permission))
+        );
+        assert!(
+            app.hits
+                .contains(&(Rect::new(22, 3, 3, 1), Page::Approval))
         );
         assert!(
             app.hits
@@ -1230,7 +1265,7 @@ mod tests {
             screen[1].trim_end(),
             "Model: provider model default ⋆ Worker: off"
         );
-        assert_eq!(screen[2].trim_end(), "Auto-approve OFF");
+        assert_eq!(screen[2].trim_end(), "Write ⋆ Ask");
         assert!(screen[3].trim().is_empty());
         assert!(!screen[4].trim().is_empty());
         assert!(!screen[8].trim().is_empty());

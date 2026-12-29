@@ -213,13 +213,13 @@ fn api() -> Router<App> {
             &format!("{WORKSPACES}/{{id}}/sessions"),
             get(sessions).post(create_session),
         )
-        .route(
-            &format!("{SESSIONS}/{{id}}"),
-            patch(update_session).delete(delete_session),
-        )
+        .route(&format!("{SESSIONS}/{{id}}"), delete(delete_session))
         .route(&format!("{SESSIONS}/{{id}}/title"), put(set_title))
         .route(&format!("{SESSIONS}/{{id}}/threads"), get(threads))
-        .route(&format!("{THREADS}/{{id}}"), delete(delete_thread))
+        .route(
+            &format!("{THREADS}/{{id}}"),
+            patch(update_thread).delete(delete_thread),
+        )
         .route(&format!("{THREADS}/{{id}}/worker"), put(set_worker))
         .route(&format!("{THREADS}/{{id}}/workers/stop"), post(stop_worker))
         .route(&format!("{THREADS}/{{id}}/title"), put(set_thread_title))
@@ -266,12 +266,12 @@ async fn delete_session(State(s): State<App>, Path(id): Path<u64>) -> Response {
     json(move || s.delete_session(id)).await
 }
 
-async fn update_session(
+async fn update_thread(
     State(s): State<App>,
-    Path(id): Path<u64>,
-    Json(body): Json<UpdateSession>,
+    Path(id): Path<ThreadId>,
+    Json(body): Json<UpdateThread>,
 ) -> Response {
-    json(move || s.set_auto_approve(id, body.auto_approve)).await
+    json(move || s.update_thread(id, body)).await
 }
 
 async fn set_title(
@@ -512,8 +512,10 @@ async fn interact(socket: &mut WebSocket, sessions: App) -> io::Result<()> {
         Open::Create {
             session_id,
             options,
-        } => sessions.open(None, session_id, Some(options)),
-        Open::Attach { id } => sessions.open(Some(id), None, None),
+            permission,
+            approval,
+        } => sessions.open_with_policy(None, session_id, Some(options), permission, approval),
+        Open::Attach { id } => sessions.open_with_policy(Some(id), None, None, None, None),
     })
     .await;
     let Attachment {
@@ -542,6 +544,8 @@ async fn interact(socket: &mut WebSocket, sessions: App) -> io::Result<()> {
         &Snapshot::Start {
             id: snapshot.id,
             options: snapshot.options,
+            permission: snapshot.permission,
+            approval: snapshot.approval,
             count,
             active,
             turn,

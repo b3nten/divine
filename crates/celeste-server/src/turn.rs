@@ -6,7 +6,7 @@ use crate::{
 };
 use celeste_agent::{Agent, TurnLimits};
 use celeste_core::{Message, Usage};
-use celeste_protocol::{TurnEvent, TurnRequest};
+use celeste_protocol::{SandboxMode, ThreadPermission, TurnEvent, TurnRequest};
 use futures_util::Stream;
 use std::{io, sync::Arc, time::Duration};
 
@@ -32,6 +32,11 @@ impl Server {
             .map(|w| w.sandbox)
             .unwrap_or_default();
         let workspace = req.workspace.map(|w| w.directory);
+        let permission = match (&workspace, sandbox) {
+            (None, _) => ThreadPermission::Chat,
+            (Some(_), SandboxMode::ReadOnly) => ThreadPermission::ReadOnly,
+            (Some(_), _) => ThreadPermission::Write,
+        };
         let review = ReviewSetup {
             reviewer: Arc::new(ModelReviewer::new(
                 self.resolve.clone(),
@@ -42,6 +47,7 @@ impl Server {
                 provider: review_config.provider.clone(),
                 model: review_config.model.clone(),
                 workspace: workspace.clone(),
+                permission,
             }),
         };
         let tools = Reviewed::for_turn(tools, sandbox, review);

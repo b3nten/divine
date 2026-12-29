@@ -218,20 +218,44 @@ async fn directory_workspaces_and_session_auto_approval_round_trip() {
     ));
 
     let session = client.create_session(workspace.id, "test").await.unwrap();
-    assert!(!session.auto_approve);
     let mut live = client
         .create_thread(session.id, SessionOptions::new("scripted", "scripted"))
         .await
         .unwrap();
-    for enabled in [true, false] {
-        let updated = client.set_auto_approve(session.id, enabled).await.unwrap();
-        assert_eq!(updated.auto_approve, enabled);
+    assert_eq!(live.snapshot().permission, celeste_client::ThreadPermission::Write);
+    assert_eq!(live.snapshot().approval, celeste_client::ApprovalMode::Ask);
+    for (permission, approval) in [
+        (
+            celeste_client::ThreadPermission::ReadOnly,
+            celeste_client::ApprovalMode::AutoReview,
+        ),
+        (
+            celeste_client::ThreadPermission::Chat,
+            celeste_client::ApprovalMode::Yolo,
+        ),
+        (
+            celeste_client::ThreadPermission::Write,
+            celeste_client::ApprovalMode::Ask,
+        ),
+    ] {
+        let updated = client
+            .update_thread(
+                live.id(),
+                celeste_client::UpdateThread {
+                    permission: Some(permission),
+                    approval: Some(approval),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.permission, permission);
+        assert_eq!(updated.approval, approval);
         let event = timeout(Duration::from_secs(5), live.next_event())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event, ServerEvent::SessionUpdated(updated.clone()));
-        assert_eq!(client.sessions(workspace.id).await.unwrap(), [updated]);
+        assert_eq!(event, ServerEvent::ThreadUpdated(updated.clone()));
+        assert_eq!(client.threads(session.id).await.unwrap(), [updated]);
     }
     task.abort();
 }
@@ -244,19 +268,18 @@ async fn renaming_a_session_notifies_live_threads_and_rejects_invalid_titles() {
     let dir = tempfile::tempdir().unwrap();
     let (client, task) = start(config.path(), Arc::new(ScriptedModel::new(vec![]))).await;
     let workspace = client.create_workspace(dir.path()).await.unwrap();
-    let session = client
+    let mut expected = client
         .create_session(workspace.id, "Original")
         .await
         .unwrap();
-    let mut expected = client.set_auto_approve(session.id, true).await.unwrap();
     let mut live = client
-        .create_thread(session.id, SessionOptions::new("scripted", "scripted"))
+        .create_thread(expected.id, SessionOptions::new("scripted", "scripted"))
         .await
         .unwrap();
 
     expected.main_thread_id = Some(live.id());
     expected.title = "Review workspace".into();
-    let updated = client.set_title(session.id, &expected.title).await.unwrap();
+    let updated = client.set_title(expected.id, &expected.title).await.unwrap();
     assert_eq!(updated, expected);
     let event = timeout(Duration::from_secs(5), live.next_event())
         .await
@@ -266,7 +289,7 @@ async fn renaming_a_session_notifies_live_threads_and_rejects_invalid_titles() {
 
     for title in ["", "   ", "bad\ntitle", "bad\0title"] {
         assert!(matches!(
-            client.set_title(session.id, title).await,
+            client.set_title(expected.id, title).await,
             Err(Error::Server(_))
         ));
     }

@@ -13,7 +13,7 @@ pub use celeste_providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 pub const ENDPOINT_FILE: &str = "storage/server.ron";
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Aggregate raw attachment bytes in a single user input, before base64
@@ -71,13 +71,114 @@ pub struct WorkspaceInfo {
     pub directory: Option<PathBuf>,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadPermission {
+    Chat,
+    ReadOnly,
+    #[default]
+    Write,
+}
+
+impl ThreadPermission {
+    pub const ALL: [Self; 3] = [Self::Chat, Self::ReadOnly, Self::Write];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ReadOnly => "read_only",
+            Self::Write => "write",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::ReadOnly => "Read-only",
+            Self::Write => "Write",
+        }
+    }
+}
+
+impl fmt::Display for ThreadPermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThreadPermission {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chat" => Ok(Self::Chat),
+            "readonly" | "read_only" | "read-only" => Ok(Self::ReadOnly),
+            "write" => Ok(Self::Write),
+            other => Err(format!(
+                "unknown permission {other:?}; expected chat, readonly, or write"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    #[default]
+    Ask,
+    AutoReview,
+    Yolo,
+}
+
+impl ApprovalMode {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::AutoReview, Self::Yolo];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoReview => "auto_review",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::AutoReview => "Auto-review",
+            Self::Yolo => "YOLO",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ApprovalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok(Self::Ask),
+            "review" | "auto" | "auto_review" | "auto-review" => Ok(Self::AutoReview),
+            "yolo" => Ok(Self::Yolo),
+            other => Err(format!(
+                "unknown approval mode {other:?}; expected ask, review, or yolo"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: u64,
     pub workspace_id: u64,
     pub main_thread_id: Option<ThreadId>,
     pub title: String,
-    pub auto_approve: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +189,10 @@ pub struct ThreadInfo {
     pub parent_thread_id: Option<ThreadId>,
     pub fork_point: usize,
     pub options: SessionOptions,
+    #[serde(default)]
+    pub permission: ThreadPermission,
+    #[serde(default)]
+    pub approval: ApprovalMode,
 }
 
 /// A provider and model together with its own reasoning preference.
@@ -261,6 +366,10 @@ impl TurnStatus {
 pub struct SessionSnapshot {
     pub id: ThreadId,
     pub options: SessionOptions,
+    #[serde(default)]
+    pub permission: ThreadPermission,
+    #[serde(default)]
+    pub approval: ApprovalMode,
     #[serde(default)]
     pub history: ServerHistory,
     #[serde(default)]
@@ -538,6 +647,8 @@ mod tests {
         let snapshot = SessionSnapshot {
             id: ThreadId::FIRST,
             options: SessionOptions::new("scripted", "model"),
+            permission: ThreadPermission::Write,
+            approval: ApprovalMode::Ask,
             history: History::from_items(items.clone()),
             turn: TurnStatus {
                 active: None,
@@ -600,25 +711,36 @@ mod tests {
     }
 
     #[test]
-    fn session_updates_require_an_explicit_boolean() {
-        for enabled in [true, false] {
-            let update = http::UpdateSession {
-                auto_approve: enabled,
-            };
-            let json = serde_json::to_value(update).unwrap();
-            assert_eq!(json, serde_json::json!({"auto_approve": enabled}));
-            let decoded: http::UpdateSession = serde_json::from_value(json).unwrap();
-            assert_eq!(decoded.auto_approve, enabled);
+    fn thread_updates_round_trip_and_reject_unknown_fields() {
+        let cases = [
+            http::UpdateThread {
+                permission: Some(ThreadPermission::Chat),
+                approval: None,
+            },
+            http::UpdateThread {
+                permission: Some(ThreadPermission::ReadOnly),
+                approval: Some(ApprovalMode::AutoReview),
+            },
+            http::UpdateThread {
+                permission: None,
+                approval: Some(ApprovalMode::Yolo),
+            },
+        ];
+        for update in cases {
+            let json = serde_json::to_value(&update).unwrap();
+            let decoded: http::UpdateThread = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, update);
         }
         for invalid in [
-            r#"{}"#,
-            r#"{"mode":"auto-approve"}"#,
-            r#"{"mode":"readonly","auto_approve":true}"#,
-            r#"{"auto_approve":"true"}"#,
-            r#"{"auto_approve":1}"#,
+            r#"{"auto_approve":true}"#,
+            r#"{"permission":"admin"}"#,
+            r#"{"approval":"always"}"#,
+            r#"{"permission":"chat","extra":1}"#,
         ] {
-            assert!(serde_json::from_str::<http::UpdateSession>(invalid).is_err());
+            assert!(serde_json::from_str::<http::UpdateThread>(invalid).is_err());
         }
+        assert!(ThreadPermission::Chat < ThreadPermission::ReadOnly);
+        assert!(ThreadPermission::ReadOnly < ThreadPermission::Write);
     }
 
     #[test]

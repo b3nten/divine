@@ -1,4 +1,7 @@
-use celeste_client::{ProviderId, QueueId, SessionInfo, ThreadId, ThreadInfo, WorkspaceInfo};
+use celeste_client::{
+    ApprovalMode, ProviderId, QueueId, SessionInfo, ThreadId, ThreadInfo, ThreadPermission,
+    WorkspaceInfo,
+};
 
 use crate::commands::{Command, CommandSet};
 
@@ -11,7 +14,8 @@ pub enum Page {
     Fork,
     Model,
     Worker,
-    AutoApprove,
+    Permission,
+    Approval,
     Theme,
     Status,
     Reconnect,
@@ -44,6 +48,8 @@ pub enum Action {
     Model(String, String),
     AddProvider(ProviderId),
     WorkerOff,
+    Permission(ThreadPermission),
+    Approval(ApprovalMode),
     DropQueue(QueueId),
     Theme(crate::theme::Theme),
 }
@@ -119,6 +125,12 @@ impl Menu {
             }
             if let Some(parent) = thread.parent_thread_id {
                 hints.push(format!("fork of #{parent}"));
+            }
+            if thread.permission != ThreadPermission::Write {
+                hints.push(thread.permission.label().to_lowercase());
+            }
+            if thread.approval != ApprovalMode::Ask {
+                hints.push(thread.approval.label().to_owned());
             }
             hints.push(format!(
                 "{} / {}",
@@ -218,10 +230,15 @@ mod tests {
     fn slash_matches_only_command_prefixes() {
         let commands = &crate::commands::chat::COMMANDS;
         assert!(Menu::commands(commands, "not-a-command", true).is_none());
-        let menu = Menu::commands(commands, "Auto-A", true).unwrap();
+        let menu = Menu::commands(commands, "Appro", true).unwrap();
         assert!(matches!(
             menu.choice(),
-            Some(Action::Command(command)) if command.name == "auto-approve"
+            Some(Action::Command(command)) if command.name == "approval"
+        ));
+        let menu = Menu::commands(commands, "Perm", true).unwrap();
+        assert!(matches!(
+            menu.choice(),
+            Some(Action::Command(command)) if command.name == "permission"
         ));
         assert_eq!(
             Menu::commands(commands, "mode", true).unwrap().choices[0].label,

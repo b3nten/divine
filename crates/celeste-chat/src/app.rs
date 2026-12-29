@@ -4,10 +4,11 @@ use std::{
 };
 
 use celeste_client::{
-    Approval, CancelScope, Client, Command, CompactionOutcome, CompactionRecord, EventKind,
-    ModelConfig, PendingKind, PendingMessage, PreferenceChange, ProviderId, ProviderInfo, QueueId,
-    ReviewEvent, ServerEvent, Session, SessionInfo, SessionOptions, SettingsChange, StatusReport,
-    ThreadId, ThreadInfo, TurnOutcome, WorkspaceInfo,
+    Approval, ApprovalMode, CancelScope, Client, Command, CompactionOutcome, CompactionRecord,
+    EventKind, ModelConfig, PendingKind, PendingMessage, PreferenceChange, ProviderId,
+    ProviderInfo, QueueId, ReviewEvent, ServerEvent, Session, SessionInfo, SessionOptions,
+    SettingsChange, StatusReport, ThreadId, ThreadInfo, ThreadPermission, TurnOutcome,
+    WorkspaceInfo,
 };
 use celeste_core::{Delta, Message, Reasoning};
 mod attachments;
@@ -54,7 +55,8 @@ pub struct App {
     pub deletion_buttons: Vec<(Rect, bool)>,
     pub session_rows: Vec<(u16, usize)>,
     pub session: Option<SessionInfo>,
-    next_auto_approve: bool,
+    pub(super) next_permission: Option<ThreadPermission>,
+    pub(super) next_approval: ApprovalMode,
     pub status: Option<BoxFuture<'static, celeste_client::Result<StatusReport>>>,
     pub thread: Option<ThreadId>,
     threads: Vec<ThreadInfo>,
@@ -112,7 +114,8 @@ impl App {
             deletion_buttons: vec![],
             session_rows: vec![],
             session: None,
-            next_auto_approve: false,
+            next_permission: None,
+            next_approval: ApprovalMode::Ask,
             status: None,
             thread: None,
             threads: vec![],
@@ -176,23 +179,38 @@ impl App {
         }
     }
 
-    pub fn auto_approve(&self) -> bool {
-        self.session
-            .as_ref()
-            .map_or(self.next_auto_approve, |s| s.auto_approve)
+    pub fn permission(&self) -> ThreadPermission {
+        self.current_thread()
+            .map(|t| t.permission)
+            .or(self.next_permission)
+            .unwrap_or(ThreadPermission::Write)
     }
 
-    async fn set_auto_approve(&mut self, enabled: bool) -> Result<()> {
-        if let Some(session) = &self.session {
-            self.session = Some(self.client.set_auto_approve(session.id, enabled).await?);
+    pub fn approval(&self) -> ApprovalMode {
+        self.current_thread()
+            .map(|t| t.approval)
+            .unwrap_or(self.next_approval)
+    }
+
+    pub(crate) async fn set_permission(&mut self, permission: ThreadPermission) -> Result<()> {
+        if let Some(id) = self.thread {
+            let updated = self.client.set_thread_permission(id, permission).await?;
+            self.update_thread(updated);
         } else {
-            self.next_auto_approve = enabled;
+            self.next_permission = (permission != ThreadPermission::Write).then_some(permission);
         }
-        self.note(if enabled {
-            "Auto-approve ON"
+        self.note(format!("Permission: {}", permission.label()));
+        Ok(())
+    }
+
+    pub(crate) async fn set_approval(&mut self, approval: ApprovalMode) -> Result<()> {
+        if let Some(id) = self.thread {
+            let updated = self.client.set_thread_approval(id, approval).await?;
+            self.update_thread(updated);
         } else {
-            "Auto-approve OFF"
-        });
+            self.next_approval = approval;
+        }
+        self.note(format!("Approval: {}", approval.label()));
         Ok(())
     }
 
@@ -248,6 +266,10 @@ impl App {
             }
             let snapshot = live.snapshot();
             self.options = snapshot.options.clone();
+            if let Some(row) = self.threads.iter_mut().find(|t| t.id == live.id()) {
+                row.permission = snapshot.permission;
+                row.approval = snapshot.approval;
+            }
             self.transcript.reset(snapshot.history.clone());
             self.pending = snapshot.pending.clone();
             self.retryable = snapshot.pending.is_empty() && snapshot.turn.retryable();
@@ -278,7 +300,12 @@ impl App {
             Some(id) => self.client.attach(id).await?,
             None => self
                 .client
-                .create_thread(session_id, self.options.clone())
+                .create_thread_with(
+                    session_id,
+                    self.options.clone(),
+                    self.next_permission,
+                    (self.next_approval != ApprovalMode::Ask).then_some(self.next_approval),
+                )
                 .await
                 .map_err(|error| {
                     format!(
@@ -598,11 +625,12 @@ impl App {
             // Lock the title before the main thread inherits it.
             session = self.client.set_title(session.id, title).await?;
         }
-        if std::mem::take(&mut self.next_auto_approve) {
-            session = self.client.set_auto_approve(session.id, true).await?;
-        }
+        let next_permission = self.next_permission.take();
+        let next_approval = std::mem::replace(&mut self.next_approval, ApprovalMode::Ask);
         self.options = self.defaults.clone();
         self.change_chat(Some(session), None);
+        self.next_permission = next_permission;
+        self.next_approval = next_approval;
         Ok(())
     }
 
@@ -612,7 +640,8 @@ impl App {
     }
 
     async fn deliver(&mut self, message: Message, steer: bool) -> Result<()> {
-        let was_enabled = self.auto_approve();
+        let was_permission = self.permission();
+        let was_approval = self.approval();
         if self.live.is_none() {
             if self.thread.is_some() {
                 return Err("Use /reconnect to resume this thread first".into());
@@ -625,13 +654,20 @@ impl App {
             if let Some(input) = pending.and_then(|key| self.drafts.remove(&key)) {
                 self.input = input;
             }
-        } else if self.transcript.is_empty() && !was_enabled {
+        } else if self.transcript.is_empty() {
             let session = self.session.as_ref().unwrap();
-            self.session =
-                Some(Self::session_info(&self.client, self.workspace.id, session.id).await?);
+            self.threads = self.client.threads(session.id).await?;
+            self.threads.sort_by_key(|t| std::cmp::Reverse(t.id));
         }
-        if !was_enabled && self.auto_approve() {
-            return Err("Auto-approve was turned on elsewhere. Use /auto-approve to turn it off or resend to continue.".into());
+        let approval_rank = |mode| match mode {
+            ApprovalMode::Ask => 0u8,
+            ApprovalMode::AutoReview => 1,
+            ApprovalMode::Yolo => 2,
+        };
+        if self.permission() > was_permission
+            || approval_rank(self.approval()) > approval_rank(was_approval)
+        {
+            return Err("Thread permission or approval was relaxed elsewhere. Check /permission and /approval or resend to continue.".into());
         }
         let live = self.live.as_mut().unwrap();
         if steer {
@@ -1043,7 +1079,8 @@ impl App {
         self.reset_review();
         self.toggle_rows.clear();
         self.transcript.reset(Default::default());
-        self.next_auto_approve = false;
+        self.next_permission = None;
+        self.next_approval = ApprovalMode::Ask;
     }
 
     pub async fn show_sessions(&mut self) -> Result<()> {
@@ -1242,9 +1279,57 @@ impl App {
                     prefs.favourites,
                 ));
             }
-            Page::AutoApprove => {
-                let enabled = !self.auto_approve();
-                self.set_auto_approve(enabled).await?;
+            Page::Permission => {
+                let current = self.permission();
+                let choices = ThreadPermission::ALL
+                    .into_iter()
+                    .map(|permission| {
+                        let desc = match permission {
+                            ThreadPermission::Chat => "Web tools only",
+                            ThreadPermission::ReadOnly => "Read files and read-only sandbox bash",
+                            ThreadPermission::Write => "Full workspace access",
+                        };
+                        let hint = if permission == current {
+                            format!("{desc} · current")
+                        } else {
+                            desc.into()
+                        };
+                        Choice::new(permission.label(), hint, Action::Permission(permission))
+                    })
+                    .collect();
+                let mut menu = Menu::fixed("Permission", choices);
+                menu.selected = ThreadPermission::ALL
+                    .iter()
+                    .position(|p| *p == current)
+                    .unwrap_or_default();
+                self.menus.push(menu);
+            }
+            Page::Approval => {
+                let current = self.approval();
+                let choices = ApprovalMode::ALL
+                    .into_iter()
+                    .map(|approval| {
+                        let desc = match approval {
+                            ApprovalMode::Ask => "Always ask for gated or unsandboxed tools",
+                            ApprovalMode::AutoReview => "Review gated calls with a model first",
+                            ApprovalMode::Yolo => {
+                                "Run bash on the host and allow gated tools without asking"
+                            }
+                        };
+                        let hint = if approval == current {
+                            format!("{desc} · current")
+                        } else {
+                            desc.into()
+                        };
+                        Choice::new(approval.label(), hint, Action::Approval(approval))
+                    })
+                    .collect();
+                let mut menu = Menu::fixed("Approval", choices);
+                menu.selected = ApprovalMode::ALL
+                    .iter()
+                    .position(|a| *a == current)
+                    .unwrap_or_default();
+                self.menus.push(menu);
             }
             Page::Theme => {
                 let current = crate::theme::current();
@@ -1357,6 +1442,8 @@ impl App {
                 self.note(format!("Theme: {}", theme.name()));
             }
             Action::WorkerOff => self.apply_worker(None).await?,
+            Action::Permission(permission) => self.set_permission(permission).await?,
+            Action::Approval(approval) => self.set_approval(approval).await?,
             Action::Model(ref provider, ref model) => {
                 let config = menu
                     .picker

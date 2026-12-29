@@ -211,14 +211,36 @@ command! {
 }
 
 command! {
-    auto_approve {
-        name: "auto-approve",
-        hint: "Toggle automatic approvals",
-        args: none,
+    permission {
+        name: "permission",
+        hint: "Set thread permission (chat, readonly, write)",
+        args: optional,
     }
 
-    async fn run(app, _args) {
-        app.open_page(Page::AutoApprove).await
+    async fn run(app, args) {
+        if args.is_empty() {
+            app.open_page(Page::Permission).await
+        } else {
+            let value = args.parse()?;
+            app.set_permission(value).await
+        }
+    }
+}
+
+command! {
+    approval {
+        name: "approval",
+        hint: "Set approval mode (ask, review, yolo)",
+        args: optional,
+    }
+
+    async fn run(app, args) {
+        if args.is_empty() {
+            app.open_page(Page::Approval).await
+        } else {
+            let value = args.parse()?;
+            app.set_approval(value).await
+        }
     }
 }
 
@@ -588,7 +610,8 @@ pub mod session_list {
     pub static COMMANDS: CommandSet = CommandSet::new(&[
         &super::model,
         &super::add_provider,
-        &super::auto_approve,
+        &super::permission,
+        &super::approval,
         &super::theme,
         &super::worker,
         &super::workspaces,
@@ -607,7 +630,8 @@ pub mod chat {
     pub static COMMANDS: CommandSet = CommandSet::new(&[
         &super::model,
         &super::add_provider,
-        &super::auto_approve,
+        &super::permission,
+        &super::approval,
         &super::theme,
         &super::worker,
         &super::workspaces,
@@ -714,7 +738,8 @@ mod tests {
         }
         for name in [
             "model",
-            "auto-approve",
+            "permission",
+            "approval",
             "worker",
             "workspaces",
             "back",

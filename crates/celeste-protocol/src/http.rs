@@ -65,10 +65,13 @@ pub struct CreateSession {
     pub title: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct UpdateSession {
-    pub auto_approve: bool,
+pub struct UpdateThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<crate::ThreadPermission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::ApprovalMode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +120,10 @@ pub enum Open {
     Create {
         session_id: Option<u64>,
         options: SessionOptions,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<crate::ThreadPermission>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<crate::ApprovalMode>,
     },
     Attach {
         id: ThreadId,
@@ -129,6 +136,10 @@ pub enum Snapshot {
     Start {
         id: ThreadId,
         options: SessionOptions,
+        #[serde(default)]
+        permission: crate::ThreadPermission,
+        #[serde(default)]
+        approval: crate::ApprovalMode,
         count: usize,
         #[serde(default)]
         active: bool,

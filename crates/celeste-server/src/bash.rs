@@ -13,10 +13,17 @@ use crate::host::Unsandboxed;
 const DEFAULT_SECONDS: u64 = 120;
 const MAX_SECONDS: u64 = 600;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Sandboxed,
+    ReadOnly,
+    HostOnly { requires_approval: bool },
+}
+
 pub(crate) struct Bash {
     sandboxed: celeste_tools::Bash,
     unsandboxed: Option<Unsandboxed>,
-    host_only: bool,
+    mode: Mode,
 }
 
 impl Bash {
@@ -24,7 +31,17 @@ impl Bash {
         Self {
             sandboxed,
             unsandboxed,
-            host_only: false,
+            mode: Mode::Sandboxed,
+        }
+    }
+
+    /// Confined read-only workspace sandbox; unsandboxed host execution is
+    /// never advertised or allowed.
+    pub(crate) fn read_only(sandboxed: celeste_tools::Bash) -> Self {
+        Self {
+            sandboxed,
+            unsandboxed: None,
+            mode: Mode::ReadOnly,
         }
     }
 
@@ -35,7 +52,20 @@ impl Bash {
         Self {
             sandboxed,
             unsandboxed: Some(unsandboxed),
-            host_only: true,
+            mode: Mode::HostOnly {
+                requires_approval: true,
+            },
+        }
+    }
+
+    /// Every call runs directly on the host without prompting (Write + YOLO).
+    pub(crate) fn host_direct(sandboxed: celeste_tools::Bash, unsandboxed: Unsandboxed) -> Self {
+        Self {
+            sandboxed,
+            unsandboxed: Some(unsandboxed),
+            mode: Mode::HostOnly {
+                requires_approval: false,
+            },
         }
     }
 }
@@ -86,18 +116,38 @@ impl Tool for Bash {
                 "default": DEFAULT_SECONDS
             }
         });
-        let description = if self.host_only {
-            "Run Bash directly on the host with the user's OS permissions and environment \
+        let description = match self.mode {
+            Mode::HostOnly {
+                requires_approval: true,
+            } => {
+                "Run Bash directly on the host with the user's OS permissions and environment \
                 (network, the full home directory, toolchains and caches). Output is bounded. \
                 Approval is still required and can \
                 be denied. Never retry a denied command or bypass a restriction."
-        } else if self.unsandboxed.is_some() {
-            properties["unsandboxed"] = json!({
-                "type": "boolean",
-                "description": "Request running the command outside the sandbox with the user's OS permissions and environment (network, the full home directory, toolchains and caches). Approval is still required and can be denied.",
-                "default": false
-            });
-            "Run Bash in the workspace sandbox without network access. Output is bounded. \
+            }
+            Mode::HostOnly {
+                requires_approval: false,
+            } => {
+                "Run Bash directly on the host with the user's OS permissions and environment \
+                (network, the full home directory, toolchains and caches). Output is bounded. \
+                The thread is in YOLO approval mode, so commands run directly without prompting."
+            }
+            Mode::ReadOnly => {
+                "Run Bash in a read-only workspace sandbox without network access. Output is bounded. \
+                Use read for file contents. The workspace cannot be modified; only the fresh scratch \
+                directory (HOME and TMPDIR) is writable and does not persist between calls. The sandbox \
+                exposes common toolchains (cargo and rustc, Homebrew, Xcode/CommandLineTools when \
+                present) and the Cargo registry cache read-only; credentials, the rest of the home \
+                directory, other caches and network remain hidden. Unsandboxed host execution is not \
+                available in read-only mode."
+            }
+            Mode::Sandboxed if self.unsandboxed.is_some() => {
+                properties["unsandboxed"] = json!({
+                    "type": "boolean",
+                    "description": "Request running the command outside the sandbox with the user's OS permissions and environment (network, the full home directory, toolchains and caches). Approval is still required and can be denied.",
+                    "default": false
+                });
+                "Run Bash in the workspace sandbox without network access. Output is bounded. \
                 Use read, write and edit for file contents. The sandbox exposes common toolchains \
                 (cargo and rustc, Homebrew, Xcode/CommandLineTools when present) and the Cargo \
                 registry cache read-only; credentials, the rest of the home directory, other \
@@ -105,15 +155,18 @@ impl Tool for Bash {
                 network access, package installs, writes outside the workspace or scratch, or a \
                 tool missing from the sandbox; it runs with the user's environment, still requires \
                 approval and can be denied. Never retry a denied command or bypass a restriction."
-        } else {
-            "Run Bash in the workspace sandbox without network access. Output is bounded. \
+            }
+            Mode::Sandboxed => {
+                "Run Bash in the workspace sandbox without network access. Output is bounded. \
                 Unsandboxed host execution is not \
                 available in this workspace."
+            }
         };
-        let persistence = if self.host_only {
-            ""
-        } else {
-            " Sandboxed HOME and TMPDIR are fresh for each call. Only workspace files persist between calls."
+        let persistence = match self.mode {
+            Mode::HostOnly { .. } | Mode::ReadOnly => "",
+            Mode::Sandboxed => {
+                " Sandboxed HOME and TMPDIR are fresh for each call. Only workspace files persist between calls."
+            }
         };
         ToolSpec {
             name: "bash".into(),
@@ -130,11 +183,15 @@ impl Tool for Bash {
     async fn execute(&self, value: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args = Args::parse(value)?;
         let seconds = args.timeout.unwrap_or(DEFAULT_SECONDS);
-        if self.host_only || args.unsandboxed == Some(true) {
+        let host_only = matches!(self.mode, Mode::HostOnly { .. });
+        if host_only || args.unsandboxed == Some(true) {
             let Some(unsandboxed) = &self.unsandboxed else {
-                return Err(ToolError::Denied(
-                    "unsandboxed execution is not available in this workspace".into(),
-                ));
+                let message = if self.mode == Mode::ReadOnly {
+                    "unsandboxed execution is not available in read-only mode"
+                } else {
+                    "unsandboxed execution is not available in this workspace"
+                };
+                return Err(ToolError::Denied(message.into()));
             };
             return unsandboxed
                 .run(&args.command, Duration::from_secs(seconds), ctx)
@@ -145,7 +202,7 @@ impl Tool for Bash {
             request["timeout"] = json!(timeout);
         }
         let mut output = self.sandboxed.execute(&request, ctx).await?;
-        if self.unsandboxed.is_some() && !self.host_only && output.exit_code == Some(127) {
+        if self.unsandboxed.is_some() && !host_only && output.exit_code == Some(127) {
             output.text.push_str(
                 "\n[command not found in the sandbox: PATH is /usr/bin:/bin plus exposed \
                  toolchain bin directories, and unexposed tools are not visible. If it exists \

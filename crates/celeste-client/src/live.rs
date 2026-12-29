@@ -91,18 +91,21 @@ impl Client {
             chunks: Vec::new(),
         };
         socket.send(&open).await?;
-        let (id, options, count, turn, pending, active) = match socket.snapshot_record().await? {
-            Snapshot::Start {
-                id,
-                options,
-                count,
-                turn,
-                pending,
-                active,
-            } => (id, options, count, turn, pending, active),
-            Snapshot::Error { error } => return Err(Error::Server(error)),
-            _ => return Err(Error::Protocol),
-        };
+        let (id, options, permission, approval, count, turn, pending, active) =
+            match socket.snapshot_record().await? {
+                Snapshot::Start {
+                    id,
+                    options,
+                    permission,
+                    approval,
+                    count,
+                    turn,
+                    pending,
+                    active,
+                } => (id, options, permission, approval, count, turn, pending, active),
+                Snapshot::Error { error } => return Err(Error::Server(error)),
+                _ => return Err(Error::Protocol),
+            };
         if let Open::Attach { id: expected } = open
             && expected != id
         {
@@ -120,6 +123,8 @@ impl Client {
             snapshot: SessionSnapshot {
                 id,
                 options,
+                permission,
+                approval,
                 history: History::from_items(items),
                 turn,
                 pending,

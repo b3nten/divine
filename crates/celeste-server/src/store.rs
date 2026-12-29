@@ -7,10 +7,10 @@ use std::{
 
 use celeste_core::{Message, Reasoning};
 use celeste_protocol::{
-    Checkpoint, CompactionId, CompactionOutcome, CompactionRecord, ConfiguredEntry, History,
-    HistoryItem, PreferenceChange, Preferences, ServerExtension, ServerItem, SessionInfo,
+    ApprovalMode, Checkpoint, CompactionId, CompactionOutcome, CompactionRecord, ConfiguredEntry,
+    History, HistoryItem, PreferenceChange, Preferences, ServerExtension, ServerItem, SessionInfo,
     SessionOptions, SessionSnapshot, StatusId, StatusRecord, StatusReport, ThreadId, ThreadInfo,
-    TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
+    ThreadPermission, TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params,
@@ -114,6 +114,21 @@ const SCHEMA_V9: &str = "
     ALTER TABLE threads ADD COLUMN turn TEXT;
 ";
 
+const SCHEMA_V14: &str = "
+    ALTER TABLE threads ADD COLUMN permission TEXT NOT NULL DEFAULT 'write'
+        CHECK (permission IN ('chat', 'read_only', 'write'));
+    ALTER TABLE threads ADD COLUMN approval TEXT NOT NULL DEFAULT 'ask'
+        CHECK (approval IN ('ask', 'auto_review', 'yolo'));
+    UPDATE threads SET approval = 'auto_review'
+        WHERE session_id IN (SELECT id FROM sessions WHERE auto_approve = 1);
+    DROP VIEW session_info;
+    ALTER TABLE sessions DROP COLUMN auto_approve;
+    CREATE VIEW session_info AS
+        SELECT s.id, s.workspace_id, coalesce(t.title, s.title) AS title, s.main_thread_id
+        FROM sessions s LEFT JOIN threads t ON t.id = s.main_thread_id;
+    PRAGMA user_version = 14;
+";
+
 pub(crate) struct Store {
     connection: Mutex<Connection>,
 }
@@ -186,7 +201,7 @@ impl Store {
             2 => tx
                 .execute_batch("ALTER TABLE sessions DROP COLUMN mode;")
                 .map_err(sql_error)?,
-            3..=13 => (),
+            3..=14 => (),
             _ => {
                 return Err(io::Error::other(format!(
                     "unsupported storage version {version}"
@@ -268,6 +283,9 @@ impl Store {
             migrate_messages(&tx)?;
             tx.execute_batch("PRAGMA user_version = 13;")
                 .map_err(sql_error)?;
+        }
+        if version < 14 {
+            tx.execute_batch(SCHEMA_V14).map_err(sql_error)?;
         }
         tx.commit().map_err(sql_error)?;
         Ok(Self {
@@ -449,14 +467,31 @@ impl Store {
         })
     }
 
-    pub fn set_auto_approve(&self, session_id: u64, enabled: bool) -> io::Result<SessionInfo> {
+    pub fn update_thread_policy(
+        &self,
+        id: ThreadId,
+        permission: Option<ThreadPermission>,
+        approval: Option<ApprovalMode>,
+    ) -> io::Result<ThreadInfo> {
+        if permission.is_none() && approval.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected permission or approval",
+            ));
+        }
         self.write(|db| {
-            db.execute(
-                "UPDATE sessions SET auto_approve = ? WHERE id = ?",
-                params![enabled, session_id],
+            let key = id.get().to_be_bytes();
+            let current = read_thread(db, id)?;
+            let next_permission = permission.unwrap_or(current.permission);
+            let next_approval = approval.unwrap_or(current.approval);
+            db.query_row(
+                "UPDATE threads SET permission = ?, approval = ? WHERE id = ?
+                 RETURNING id, session_id, options, title, parent_thread_id, fork_point,
+                           permission, approval",
+                params![next_permission.as_str(), next_approval.as_str(), key],
+                thread_row,
             )
-            .map_err(sql_error)?;
-            read_session(db, session_id)
+            .map_err(sql_error)
         })
     }
 
@@ -485,7 +520,8 @@ impl Store {
         self.db()?
             .query_row(
                 "UPDATE threads SET title = ?, title_locked = 1 WHERE id = ?
-                 RETURNING id, session_id, options, title, parent_thread_id, fork_point",
+                 RETURNING id, session_id, options, title, parent_thread_id, fork_point,
+                           permission, approval",
                 params![label(title)?, id.get().to_be_bytes()],
                 thread_row,
             )
@@ -512,7 +548,8 @@ impl Store {
             .query_row(
                 "UPDATE threads SET title = ?1, title_locked = ?2
                  WHERE id = ?3 AND NOT title_locked AND (title != ?1 OR ?2)
-                 RETURNING id, session_id, options, title, parent_thread_id, fork_point",
+                 RETURNING id, session_id, options, title, parent_thread_id, fork_point,
+                           permission, approval",
                 params![label(title)?, generated, id.get().to_be_bytes()],
                 thread_row,
             )
@@ -523,7 +560,8 @@ impl Store {
     pub fn threads(&self, session_id: u64) -> io::Result<Vec<ThreadInfo>> {
         query(
             &*self.db()?,
-            "SELECT id, session_id, options, title, parent_thread_id, fork_point
+            "SELECT id, session_id, options, title, parent_thread_id, fork_point,
+                    permission, approval
              FROM threads WHERE session_id = ? ORDER BY id",
             [session_id],
             thread_row,
@@ -536,16 +574,34 @@ impl Store {
         session_id: Option<u64>,
         options: SessionOptions,
     ) -> io::Result<ThreadInfo> {
-        self.create_thread_with_web(session_id, options, None)
+        self.create_thread_with_policy(
+            session_id,
+            options,
+            None,
+            ThreadPermission::Write,
+            ApprovalMode::Ask,
+        )
     }
 
-    pub fn create_thread_with_web(
+    pub fn create_thread_with_policy(
         &self,
         session_id: Option<u64>,
         options: SessionOptions,
         web: Option<&str>,
+        permission: ThreadPermission,
+        approval: ApprovalMode,
     ) -> io::Result<ThreadInfo> {
-        self.write(|db| insert_thread(db, next_thread_id(db)?, session_id, options, web))
+        self.write(|db| {
+            insert_thread(
+                db,
+                next_thread_id(db)?,
+                session_id,
+                options,
+                web,
+                permission,
+                approval,
+            )
+        })
     }
 
     pub fn fork_thread(&self, id: ThreadId) -> io::Result<ThreadInfo> {
@@ -577,10 +633,13 @@ impl Store {
             let fork = db
                 .query_row(
                     "INSERT INTO threads(id, session_id, options, title,
-                                         parent_thread_id, fork_point, turn)
-                     SELECT ?1, session_id, options, 'Fork of ' || title, id, ?2, ?3
+                                         parent_thread_id, fork_point, turn,
+                                         permission, approval)
+                     SELECT ?1, session_id, options, 'Fork of ' || title, id, ?2, ?3,
+                            permission, approval
                      FROM threads WHERE id = ?4
-                     RETURNING id, session_id, options, title, parent_thread_id, fork_point",
+                     RETURNING id, session_id, options, title, parent_thread_id, fork_point,
+                               permission, approval",
                     params![next_key, fork_point, serde_json::to_string(&turn)?, key],
                     thread_row,
                 )
@@ -657,11 +716,19 @@ impl Store {
     pub fn load(&self, id: ThreadId) -> io::Result<SessionSnapshot> {
         let db = self.db()?;
         let key = id.get().to_be_bytes();
-        let (options, turn) = db
+        let (options, turn, permission, approval) = db
             .query_row(
-                "SELECT options, coalesce(turn, '{}') FROM threads WHERE id = ?",
+                "SELECT options, coalesce(turn, '{}'), permission, approval
+                 FROM threads WHERE id = ?",
                 [key],
-                |row| Ok((decode(row, 0)?, decode::<TurnStatus>(row, 1)?)),
+                |row| {
+                    Ok((
+                        decode(row, 0)?,
+                        decode::<TurnStatus>(row, 1)?,
+                        decode_permission(row, 2)?,
+                        decode_approval(row, 3)?,
+                    ))
+                },
             )
             .map_err(sql_error)?;
         let items: Vec<ServerItem> = query(
@@ -673,6 +740,8 @@ impl Store {
         Ok(SessionSnapshot {
             id,
             options,
+            permission,
+            approval,
             history: History::from_items(items),
             turn,
             pending: vec![],
@@ -799,9 +868,42 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
         id: row.get(0)?,
         workspace_id: row.get(1)?,
         title: row.get(2)?,
-        auto_approve: row.get(3)?,
-        main_thread_id: optional_thread_id(row, 4)?,
+        main_thread_id: optional_thread_id(row, 3)?,
     })
+}
+
+fn decode_permission(row: &Row<'_>, index: usize) -> rusqlite::Result<ThreadPermission> {
+    let raw: String = row.get(index)?;
+    match raw.as_str() {
+        "chat" => Ok(ThreadPermission::Chat),
+        "read_only" => Ok(ThreadPermission::ReadOnly),
+        "write" => Ok(ThreadPermission::Write),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown thread permission {raw:?}"),
+            )),
+        )),
+    }
+}
+
+fn decode_approval(row: &Row<'_>, index: usize) -> rusqlite::Result<ApprovalMode> {
+    let raw: String = row.get(index)?;
+    match raw.as_str() {
+        "ask" => Ok(ApprovalMode::Ask),
+        "auto_review" => Ok(ApprovalMode::AutoReview),
+        "yolo" => Ok(ApprovalMode::Yolo),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown approval mode {raw:?}"),
+            )),
+        )),
+    }
 }
 
 fn read_preferences(db: &Connection) -> io::Result<Preferences> {
@@ -837,12 +939,15 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadInfo> {
         title: row.get(3)?,
         parent_thread_id: optional_thread_id(row, 4)?,
         fork_point: row.get(5)?,
+        permission: decode_permission(row, 6)?,
+        approval: decode_approval(row, 7)?,
     })
 }
 
 fn read_thread(db: &Connection, id: ThreadId) -> io::Result<ThreadInfo> {
     db.query_row(
-        "SELECT id, session_id, options, title, parent_thread_id, fork_point
+        "SELECT id, session_id, options, title, parent_thread_id, fork_point,
+                permission, approval
          FROM threads WHERE id = ?",
         [id.get().to_be_bytes()],
         thread_row,
@@ -860,7 +965,7 @@ fn insert_session(
         "INSERT INTO sessions(id, workspace_id, title, web_backend)
          SELECT coalesce(max(id), 0) + 1, ?, ?, ? FROM
              (SELECT max(id) AS id FROM sessions UNION ALL SELECT session_id FROM deleted_ids)
-         RETURNING id, workspace_id, title, auto_approve, main_thread_id",
+         RETURNING id, workspace_id, title, main_thread_id",
         params![workspace_id, title, web],
         session_row,
     )
@@ -892,6 +997,8 @@ fn insert_thread(
     session_id: Option<u64>,
     options: SessionOptions,
     web: Option<&str>,
+    permission: ThreadPermission,
+    approval: ApprovalMode,
 ) -> io::Result<ThreadInfo> {
     let session_id = match session_id {
         Some(id) => id,
@@ -899,15 +1006,18 @@ fn insert_thread(
     };
     let thread = db
         .query_row(
-            "INSERT INTO threads(id, session_id, options, title, title_locked)
+            "INSERT INTO threads(id, session_id, options, title, title_locked, permission, approval)
              SELECT ?, id, ?, CASE WHEN main_thread_id IS NULL THEN title ELSE ? END,
-                    main_thread_id IS NULL AND title_locked
+                    main_thread_id IS NULL AND title_locked, ?, ?
              FROM sessions WHERE id = ?
-             RETURNING id, session_id, options, title, parent_thread_id, fork_point",
+             RETURNING id, session_id, options, title, parent_thread_id, fork_point,
+                       permission, approval",
             params![
                 id.get().to_be_bytes(),
                 serde_json::to_string(&options)?,
                 format!("Thread {id}"),
+                permission.as_str(),
+                approval.as_str(),
                 session_id
             ],
             thread_row,
@@ -919,6 +1029,37 @@ fn insert_thread(
     )
     .map_err(sql_error)?;
     Ok(thread)
+}
+
+/// Inserts a legacy JSON session before SCHEMA_V14 adds thread permission/approval columns.
+fn insert_legacy_thread(db: &Connection, id: ThreadId, options: SessionOptions) -> io::Result<()> {
+    let session_id: u64 = db
+        .query_row(
+            "INSERT INTO sessions(id, workspace_id, title, web_backend)
+             SELECT coalesce(max(id), 0) + 1, ?, ?, NULL FROM
+                 (SELECT max(id) AS id FROM sessions UNION ALL SELECT session_id FROM deleted_ids)
+             RETURNING id",
+            params![DEFAULT_WORKSPACE, format!("Session {id}")],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    db.execute(
+        "INSERT INTO threads(id, session_id, options, title, title_locked)
+         SELECT ?, id, title, title, title_locked FROM sessions WHERE id = ?",
+        params![id.get().to_be_bytes(), session_id],
+    )
+    .map_err(sql_error)?;
+    db.execute(
+        "UPDATE threads SET options = ? WHERE id = ?",
+        params![serde_json::to_string(&options)?, id.get().to_be_bytes()],
+    )
+    .map_err(sql_error)?;
+    db.execute(
+        "UPDATE sessions SET main_thread_id = ? WHERE id = ? AND main_thread_id IS NULL",
+        params![id.get().to_be_bytes(), session_id],
+    )
+    .map_err(sql_error)?;
+    Ok(())
 }
 
 fn update_checkpoint(db: &Connection, id: ThreadId, checkpoint: &Checkpoint) -> io::Result<()> {
@@ -1192,7 +1333,7 @@ fn migrate(db: &Connection, dir: &Path) -> io::Result<()> {
                 format!("legacy session {id} has a mismatched ID"),
             ));
         }
-        insert_thread(db, id, None, snapshot.options, None)?;
+        insert_legacy_thread(db, id, snapshot.options)?;
         append(db, id, &snapshot.history)?;
         if let Some(checkpoint) = snapshot.checkpoint {
             update_checkpoint(db, id, &checkpoint)?;
@@ -1231,9 +1372,21 @@ mod tests {
         let legacy = store.create_session(DEFAULT_WORKSPACE, "Legacy")?;
         let session =
             store.create_session_with_web(DEFAULT_WORKSPACE, "Generic", Some("generic"))?;
-        let thread = store.create_thread_with_web(Some(session.id), options(), None)?;
+        let thread = store.create_thread_with_policy(
+            Some(session.id),
+            options(),
+            None,
+            ThreadPermission::Write,
+            ApprovalMode::Ask,
+        )?;
         let fork = store.fork_thread(thread.id)?;
-        let implicit = store.create_thread_with_web(None, options(), Some("deepseek"))?;
+        let implicit = store.create_thread_with_policy(
+            None,
+            options(),
+            Some("deepseek"),
+            ThreadPermission::Write,
+            ApprovalMode::Ask,
+        )?;
         drop(store);
         let store = Store::open(dir.path())?;
         assert_eq!(store.web_backend(legacy.id)?, None);
@@ -1285,23 +1438,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_approval_titles_and_threads_survive_restart() -> io::Result<()> {
+    fn thread_policy_titles_and_threads_survive_restart() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path())?;
         let workspace = store.create_workspace(dir.path())?;
         let session = store.create_session(workspace.id, "Review")?;
-        assert!(!session.auto_approve);
         let first = store.create_thread(None, options())?;
         let mut second = store.create_thread(Some(session.id), options())?;
         assert_eq!(second.title, session.title);
+        assert_eq!(second.permission, ThreadPermission::Write);
+        assert_eq!(second.approval, ApprovalMode::Ask);
         let third = store.create_thread(Some(session.id), options())?;
         assert_eq!(first.id, ThreadId::FIRST);
-        assert!(store.set_auto_approve(session.id, true)?.auto_approve);
+        second = store.update_thread_policy(
+            second.id,
+            Some(ThreadPermission::ReadOnly),
+            Some(ApprovalMode::AutoReview),
+        )?;
+        assert_eq!(second.permission, ThreadPermission::ReadOnly);
+        assert_eq!(second.approval, ApprovalMode::AutoReview);
+        assert!(store.update_thread_policy(second.id, None, None).is_err());
         let updated = store.update_title(session.id, "Review workspace")?;
         assert_eq!(updated.title, "Review workspace");
         assert_eq!(updated.main_thread_id, Some(second.id));
         second.title.clone_from(&updated.title);
-        assert!(updated.auto_approve);
         assert!(store.update_title(session.id, "bad\ntitle").is_err());
         drop(store);
 
@@ -1318,15 +1478,23 @@ mod tests {
         assert_eq!(store.session(session.id)?, updated);
         assert_eq!(store.sessions(workspace.id)?, [updated]);
         assert_eq!(store.sessions(DEFAULT_WORKSPACE)?[0].id, first.session_id);
-        assert!(!store.session(first.session_id)?.auto_approve);
+        assert_eq!(store.thread(first.id)?.approval, ApprovalMode::Ask);
+        assert_eq!(store.thread(third.id)?.permission, ThreadPermission::Write);
+        assert_eq!(store.thread(third.id)?.approval, ApprovalMode::Ask);
         assert_eq!(store.list()?, [first.id, second.id, third.id]);
         assert_eq!(store.thread(second.id)?, second);
-        assert_eq!(store.threads(session.id)?, [second, third]);
-        let disabled = store.set_auto_approve(session.id, false)?;
-        assert!(!disabled.auto_approve);
-        assert_eq!(disabled.title, "Review workspace");
+        assert_eq!(store.load(second.id)?.permission, ThreadPermission::ReadOnly);
+        assert_eq!(store.load(second.id)?.approval, ApprovalMode::AutoReview);
+        assert_eq!(store.threads(session.id)?, [second.clone(), third]);
+        let forked = store.fork_thread(second.id)?;
+        assert_eq!(forked.permission, ThreadPermission::ReadOnly);
+        assert_eq!(forked.approval, ApprovalMode::AutoReview);
+        let reset = store.update_thread_policy(second.id, None, Some(ApprovalMode::Yolo))?;
+        assert_eq!(reset.permission, ThreadPermission::ReadOnly);
+        assert_eq!(reset.approval, ApprovalMode::Yolo);
+        assert_eq!(reset.title, "Review workspace");
         drop(store);
-        assert_eq!(Store::open(dir.path())?.session(session.id)?, disabled);
+        assert_eq!(Store::open(dir.path())?.thread(second.id)?, reset);
         Ok(())
     }
 
@@ -1350,7 +1518,6 @@ mod tests {
         let promoted = store.promote_thread(second.id)?;
         assert_eq!(promoted.main_thread_id, Some(second.id));
         assert_eq!(promoted.title, "Draft");
-        assert_eq!(store.set_auto_approve(session.id, true)?.title, "Draft");
         store.update_title(session.id, "Published")?;
         assert_eq!(store.thread(second.id)?.title, "Published");
         assert_eq!(store.thread(first.id)?, first);
@@ -1546,9 +1713,9 @@ mod tests {
         assert_eq!(workspace.name, "Legacy");
         assert_eq!(workspace.directory, None);
         assert_eq!(store.session(42)?.title, "Original");
-        assert!(!store.session(42)?.auto_approve);
-        assert!(!store.session(43)?.auto_approve);
         assert_eq!(store.thread(id)?.session_id, 42);
+        assert_eq!(store.thread(id)?.permission, ThreadPermission::Write);
+        assert_eq!(store.thread(id)?.approval, ApprovalMode::Ask);
         assert_eq!(store.load(id)?.messages(), [Message::user("hello")]);
         let bytes: Vec<u8> = store
             .db()?
@@ -1589,17 +1756,20 @@ mod tests {
         assert_eq!(store.workspace(7)?.directory, Some("/project".into()));
         let sessions = store.sessions(7)?;
         assert_eq!(sessions.len(), 3);
-        assert!(sessions.iter().all(|s| !s.auto_approve));
         assert_eq!(store.thread(id)?.session_id, 42);
+        assert_eq!(store.thread(id)?.permission, ThreadPermission::Write);
+        assert_eq!(store.thread(id)?.approval, ApprovalMode::Ask);
         assert_eq!(store.load(id)?.messages(), [Message::user("hello")]);
-        let granted = store.set_auto_approve(42, true)?;
-        assert!(granted.auto_approve);
+        let granted =
+            store.update_thread_policy(id, None, Some(ApprovalMode::AutoReview))?;
+        assert_eq!(granted.approval, ApprovalMode::AutoReview);
         assert_eq!(granted.title, "Granted");
         drop(store);
 
         let reopened = Store::open(dir.path())?;
-        assert_eq!(reopened.session(42)?, granted);
-        assert!(!reopened.create_session(7, "New")?.auto_approve);
+        assert_eq!(reopened.thread(id)?, granted);
+        let fresh = reopened.create_thread(Some(43), options())?;
+        assert_eq!(fresh.approval, ApprovalMode::Ask);
         Ok(())
     }
 
@@ -1659,7 +1829,8 @@ mod tests {
         let migrated = store.session(42)?;
         assert_eq!(migrated.main_thread_id, Some(main));
         assert_eq!(migrated.title, "Original");
-        assert!(migrated.auto_approve);
+        assert_eq!(store.thread(main)?.approval, ApprovalMode::AutoReview);
+        assert_eq!(store.thread(other)?.approval, ApprovalMode::AutoReview);
         assert_eq!(store.thread(main)?.title, migrated.title);
         assert!(!store.can_title(main)?);
         assert_eq!(store.load(main)?.checkpoint(), Some(checkpoint));
@@ -1681,7 +1852,11 @@ mod tests {
         assert!(store.workspace(999).is_err());
         assert!(store.create_session(999, "Review").is_err());
         assert!(store.create_thread(Some(999), options()).is_err());
-        assert!(store.set_auto_approve(999, true).is_err());
+        assert!(
+            store
+                .update_thread_policy(ThreadId(999), Some(ThreadPermission::Chat), None)
+                .is_err()
+        );
         assert!(store.update_title(999, "New title").is_err());
         assert!(store.session(999).is_err());
         assert!(
@@ -1744,6 +1919,8 @@ mod tests {
         let first = SessionSnapshot {
             id: ThreadId::FIRST,
             options: options(),
+            permission: ThreadPermission::Write,
+            approval: ApprovalMode::Ask,
             history: History::from_messages([Message::user("legacy")]),
             turn: TurnStatus::default(),
             pending: vec![],
@@ -2035,7 +2212,7 @@ mod tests {
             .db()?
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_error)?;
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
 
         let messages = store.load(id)?.messages();
         assert_eq!(messages.len(), 4);

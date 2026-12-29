@@ -99,7 +99,6 @@ async fn directory_title_and_thread_ownership_survive_restart() {
     );
     let session = client.create_session(first.id, "Review").await.unwrap();
     let other = client.create_session(second.id, "Review").await.unwrap();
-    assert!(!session.auto_approve);
     assert_eq!(
         client.sessions(first.id).await.unwrap(),
         std::slice::from_ref(&session)
@@ -189,7 +188,10 @@ async fn auto_approval_applies_to_existing_threads_and_does_not_cross_sessions()
         .await
         .unwrap();
     let mut manual = client.create_thread(second.id, options).await.unwrap();
-    client.set_auto_approve(first.id, true).await.unwrap();
+    client
+        .set_thread_approval(allowed.id(), celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     allowed.say(Message::user("probe")).await.unwrap();
     let result = finish(&mut allowed, None).await;
     assert!(matches!(result.as_str(), "Darwin" | "Linux"), "{result}");
@@ -291,7 +293,10 @@ async fn workspace_access_is_direct_and_external_access_is_reviewed_unless_enabl
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "before");
     thread.say(Message::user("read outside")).await.unwrap();
     finish(&mut thread, Some(("read", false))).await;
-    client.set_auto_approve(session.id, true).await.unwrap();
+    client
+        .set_thread_approval(thread.id(), celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     thread.say(Message::user("edit outside")).await.unwrap();
     finish(&mut thread, None).await;
     thread.say(Message::user("read outside")).await.unwrap();
@@ -312,7 +317,10 @@ async fn workspace_access_is_direct_and_external_access_is_reviewed_unless_enabl
         .unwrap();
     finish(&mut thread, None).await;
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "updated");
-    client.set_auto_approve(session.id, false).await.unwrap();
+    client
+        .set_thread_approval(thread.id(), celeste_client::ApprovalMode::Ask)
+        .await
+        .unwrap();
     thread.say(Message::user("read again")).await.unwrap();
     assert!(
         finish(&mut thread, Some(("read", true)))
@@ -534,5 +542,189 @@ async fn configured_turn_duration_is_applied_to_server_threads() {
     })
     .await
     .unwrap();
+    stop(service).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn thread_permissions_and_approvals_update_live_and_stay_isolated() {
+    use celeste_client::{ApprovalMode, ModelConfig, ThreadPermission, UpdateThread};
+
+    let config = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("keep.txt"), "keep").unwrap();
+    let outside = base.join("outside.txt");
+    std::fs::write(&outside, "secret-outside").unwrap();
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        // Turn 1 (Chat): try read -> denied
+        Script::calls(vec![ToolCall::new("c1", "read", json!({"path": "keep.txt"}))]),
+        Script::says("chat-done"),
+        // Turn 2 (ReadOnly + Ask): try write -> denied; try external read -> asks & allowed
+        Script::calls(vec![ToolCall::new("c2", "write", json!({"path": "keep.txt", "content": "bad"}))]),
+        Script::calls(vec![ToolCall::new("c3", "read", json!({"path": outside}))]),
+        Script::says("readonly-ask-done"),
+        // Turn 3 (ReadOnly + Yolo): sandboxed bash cannot mutate workspace; external read skips ask
+        Script::calls(vec![ToolCall::new(
+            "c4",
+            "bash",
+            json!({"command": "printf mut > keep.txt || printf mut > created"}),
+        )]),
+        Script::calls(vec![ToolCall::new("c5", "read", json!({"path": outside}))]),
+        Script::says("readonly-yolo-done"),
+        // Turn 4 (Write + Yolo): bash runs host-only without asking
+        Script::calls(vec![ToolCall::new(
+            "c6",
+            "bash",
+            json!({"command": "printf '%s' \"$PATH\""}),
+        )]),
+        Script::says("write-yolo-done"),
+    ]));
+    let provider = model.clone();
+    Config {
+        title_model: celeste_server::config::TitleModel::Disabled,
+        ..Config::default()
+    }
+    .save(&config.path().join(Config::FILE_NAME))
+    .unwrap();
+    let listener = Server::load_or_init_in(config.path())
+        .unwrap()
+        .with_configured_workspace()
+        .unwrap()
+        .with_resolver(move |_, _| Ok(provider.clone()))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let service = tokio::spawn(async move { listener.serve().await.unwrap() });
+
+    let workspace = client.create_workspace(&project).await.unwrap();
+    let session = client.create_session(workspace.id, "Policy").await.unwrap();
+    let mut options = SessionOptions::new("scripted", "example");
+    options.worker = Some(ModelConfig::new("scripted", "example"));
+    let mut thread = client
+        .create_thread_with(
+            session.id,
+            options.clone(),
+            Some(ThreadPermission::Chat),
+            Some(ApprovalMode::Ask),
+        )
+        .await
+        .unwrap();
+    let sibling = client.create_thread(session.id, options).await.unwrap();
+    assert_eq!(thread.snapshot().permission, ThreadPermission::Chat);
+    assert_eq!(sibling.snapshot().permission, ThreadPermission::Write);
+
+    // Turn 1: Chat hides workspace tools and spawn_worker.
+    thread.say(Message::user("chat turn")).await.unwrap();
+    assert!(finish(&mut thread, None).await.contains("unavailable"));
+    let req0 = &model.requests()[0];
+    assert!(req0.tools.iter().all(|t| matches!(t.name.as_str(), "web_fetch" | "web_search")));
+    assert!(!req0.tools.iter().any(|t| t.name == "spawn_worker"));
+    assert!(req0.system.as_deref().unwrap().contains("Permission: chat"));
+
+    // Turn 2: Switch to ReadOnly + Ask; worker tools reappear, write denied, external read prompts.
+    client
+        .set_thread_permission(thread.id(), ThreadPermission::ReadOnly)
+        .await
+        .unwrap();
+    thread.say(Message::user("readonly ask")).await.unwrap();
+    let out = finish(&mut thread, Some(("read", true))).await;
+    assert!(out.contains("secret-outside"), "{out}");
+    assert_eq!(std::fs::read_to_string(project.join("keep.txt")).unwrap(), "keep");
+    let req2 = &model.requests()[2];
+    assert!(req2.tools.iter().any(|t| t.name == "spawn_worker"));
+    assert!(req2.tools.iter().any(|t| t.name == "bash" && t.schema["properties"].get("unsandboxed").is_none()));
+    assert!(!req2.tools.iter().any(|t| matches!(t.name.as_str(), "write" | "edit")));
+    assert!(
+        req2.messages
+            .iter()
+            .any(|m| m.text().contains("Permission: read_only"))
+    );
+
+    // Turn 3: Switch to Yolo while ReadOnly; bash stays read-only, external read skips prompt.
+    client
+        .set_thread_approval(thread.id(), ApprovalMode::Yolo)
+        .await
+        .unwrap();
+    thread.say(Message::user("readonly yolo")).await.unwrap();
+    let out = finish(&mut thread, None).await;
+    assert!(out.contains("secret-outside"), "{out}");
+    assert_eq!(std::fs::read_to_string(project.join("keep.txt")).unwrap(), "keep");
+    assert!(!project.join("created").exists());
+
+    // Turn 4: Switch to Write while Yolo; bash runs host-only without prompting.
+    client
+        .update_thread(
+            thread.id(),
+            UpdateThread {
+                permission: Some(ThreadPermission::Write),
+                approval: None,
+            },
+        )
+        .await
+        .unwrap();
+    thread.say(Message::user("write yolo")).await.unwrap();
+    let out = finish(&mut thread, None).await;
+    assert_eq!(out, std::env::var("PATH").unwrap());
+
+    // Sibling thread kept its own defaults untouched.
+    let threads = client.threads(session.id).await.unwrap();
+    let sibling_info = threads.iter().find(|t| t.id == sibling.id()).unwrap();
+    assert_eq!(sibling_info.permission, ThreadPermission::Write);
+    assert_eq!(sibling_info.approval, ApprovalMode::Ask);
+    stop(service).await;
+}
+
+#[tokio::test]
+async fn read_only_workspace_caps_thread_permission() {
+    use celeste_client::ThreadPermission;
+
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    Config {
+        title_model: celeste_server::config::TitleModel::Disabled,
+        read_only_workspace: Some(project.path().into()),
+        ..Config::default()
+    }
+    .save(&config.path().join(Config::FILE_NAME))
+    .unwrap();
+    let listener = Server::load_or_init_in(config.path())
+        .unwrap()
+        .with_configured_workspace()
+        .unwrap()
+        .with_resolver(|_, _| Ok(Arc::new(ScriptedModel::new(vec![]))))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let service = tokio::spawn(async move { listener.serve().await.unwrap() });
+
+    let workspace = client.create_workspace(project.path()).await.unwrap();
+    let session = client.create_session(workspace.id, "Protected").await.unwrap();
+    let thread = client
+        .create_thread(session.id, SessionOptions::new("scripted", "example"))
+        .await
+        .unwrap();
+    assert_eq!(thread.snapshot().permission, ThreadPermission::ReadOnly);
+    assert!(
+        client
+            .set_thread_permission(thread.id(), ThreadPermission::Write)
+            .await
+            .is_err()
+    );
+    let chat = client
+        .set_thread_permission(thread.id(), ThreadPermission::Chat)
+        .await
+        .unwrap();
+    assert_eq!(chat.permission, ThreadPermission::Chat);
+    let back = client
+        .set_thread_permission(thread.id(), ThreadPermission::ReadOnly)
+        .await
+        .unwrap();
+    assert_eq!(back.permission, ThreadPermission::ReadOnly);
     stop(service).await;
 }

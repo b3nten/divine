@@ -142,7 +142,10 @@ async fn reviewer_uses_thread_model_and_context_without_touching_history() {
         .create_thread(session.id, SessionOptions::new("test", "thread"))
         .await
         .unwrap();
-    client.set_auto_approve(session.id, true).await.unwrap();
+    client
+        .set_thread_approval(thread.id(), celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     thread
         .say(Message::user("save this outside note"))
         .await
@@ -244,7 +247,10 @@ async fn reviewer_follows_thread_model_switches_and_can_deny() {
         .create_thread(session.id, SessionOptions::new("test", "first"))
         .await
         .unwrap();
-    client.set_auto_approve(session.id, true).await.unwrap();
+    client
+        .set_thread_approval(thread.id(), celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     thread.say(Message::user("ready")).await.unwrap();
     timeout(Duration::from_secs(8), async {
         loop {
@@ -356,7 +362,10 @@ async fn explicit_reviewer_model_can_ask_and_show_its_reason() {
         .create_thread(session.id, SessionOptions::new("test", "main"))
         .await
         .unwrap();
-    client.set_auto_approve(session.id, true).await.unwrap();
+    client
+        .set_thread_approval(thread.id(), celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     thread
         .say(Message::user("write the outside note"))
         .await

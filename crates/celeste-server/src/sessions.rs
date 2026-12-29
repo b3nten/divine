@@ -1,6 +1,6 @@
 use crate::{
     Server,
-    approval::{ApprovalRequest, Reviewed},
+    approval::{ApprovalRequest, Reviewed, ThreadPolicy},
     context, instructions,
     review::{ModelReviewer, REVIEW_TIMEOUT, ReviewSetup, ReviewThread, Reviewer},
     server::Resolver,
@@ -14,19 +14,16 @@ use celeste_agent::{
 };
 use celeste_core::{Delta, Message, Model, ModelSource, repair};
 use celeste_protocol::{
-    Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ModelConfig,
-    PreferenceChange, Preferences, ServerEvent, ServerExtension, ServerHistory, ServerItem,
-    SessionInfo, SessionOptions, SessionSnapshot, StatusId, StatusRecord, StatusReport, ThreadInfo,
-    TurnOutcome, TurnStatus, WorkspaceInfo,
+    Approval, ApprovalMode, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord,
+    ModelConfig, PreferenceChange, Preferences, ServerEvent, ServerExtension, ServerHistory,
+    ServerItem, SessionInfo, SessionOptions, SessionSnapshot, StatusId, StatusRecord, StatusReport,
+    ThreadInfo, ThreadPermission, TurnOutcome, TurnStatus, WorkspaceInfo, http::UpdateThread,
 };
 use std::{
     collections::HashMap,
     io,
     path::Path,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -129,7 +126,7 @@ struct State {
     worker_warning: Option<String>,
     active: bool,
     preview: Preview,
-    auto_approve: Arc<AtomicBool>,
+    policy: Arc<RwLock<ThreadPolicy>>,
     titles: Option<Titles>,
     snapshot: SessionSnapshot,
     events: Events,
@@ -203,11 +200,90 @@ impl Sessions {
         Ok(())
     }
 
-    pub fn set_auto_approve(&self, id: u64, enabled: bool) -> io::Result<SessionInfo> {
+    pub fn update_thread(&self, id: ThreadId, update: UpdateThread) -> io::Result<ThreadInfo> {
+        if update.permission.is_none() && update.approval.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected permission or approval",
+            ));
+        }
+        let existing = self.store.thread(id)?;
+        let session = self.store.session(existing.session_id)?;
+        let max_permission = self.max_permission(Some(&session))?;
+        if let Some(permission) = update.permission
+            && permission > max_permission
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "permission '{}' exceeds workspace limit '{}'",
+                    permission.as_str(),
+                    max_permission.as_str()
+                ),
+            ));
+        }
+        let next_permission = update.permission.unwrap_or(existing.permission);
+        let worker_config = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|t| t.state.lock().unwrap().snapshot.options.worker.clone())
+            .unwrap_or(existing.options.worker);
+        let resolved_worker = if next_permission != ThreadPermission::Chat {
+            match worker_config
+                .as_ref()
+                .map(|c| worker::resolve(&self.server, c))
+                .transpose()
+            {
+                Ok(role) => (role, None),
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "Worker unavailable: {e}. Choose /worker to change or disable it."
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let live = self.live.lock().unwrap();
-        let session = self.store.set_auto_approve(id, enabled)?;
-        broadcast_update(&live, &session);
-        Ok(session)
+        let updated = self
+            .store
+            .update_thread_policy(id, update.permission, update.approval)?;
+        if let Some(thread) = live.get(&id) {
+            let mut state = thread.state.lock().unwrap();
+            let previous = *state.policy.read().unwrap();
+            let next = ThreadPolicy {
+                permission: updated.permission.min(max_permission),
+                approval: updated.approval,
+            };
+            *state.policy.write().unwrap() = next;
+            state.snapshot.permission = next.permission;
+            state.snapshot.approval = next.approval;
+            if previous != next {
+                for pending_id in state.pending.keys().copied().collect::<Vec<_>>() {
+                    state.decide(pending_id, false);
+                }
+            }
+            if previous.permission != ThreadPermission::Chat
+                && next.permission == ThreadPermission::Chat
+            {
+                let _ = thread.supervisor.set_subagents(None);
+                state.worker_warning = None;
+            } else if previous.permission == ThreadPermission::Chat
+                && next.permission != ThreadPermission::Chat
+            {
+                let (role, warning) = resolved_worker;
+                let _ = thread.supervisor.set_subagents(role);
+                state.worker_warning = warning.clone();
+                if let Some(warning) = warning {
+                    state.send(ServerEvent::WorkerWarning(warning));
+                }
+            }
+        }
+        broadcast_thread(&live, &updated, false);
+        Ok(updated)
     }
 
     pub fn set_title(&self, id: u64, title: &str) -> io::Result<SessionInfo> {
@@ -352,14 +428,24 @@ impl Sessions {
             .get(&id)
             .filter(|t| Arc::ptr_eq(&state, &t.state))
             .ok_or_else(|| io::Error::other("thread reopened; reconnect first"))?;
-        let install = thread
-            .supervisor
-            .prepare_subagents(role)
-            .map_err(io::Error::other)?;
+        let in_chat =
+            state.lock().unwrap().policy.read().unwrap().permission == ThreadPermission::Chat;
+        let install = if in_chat {
+            None
+        } else {
+            Some(
+                thread
+                    .supervisor
+                    .prepare_subagents(role)
+                    .map_err(io::Error::other)?,
+            )
+        };
         let mut options = state.lock().unwrap().snapshot.options.clone();
         options.worker = config;
         self.store.save(id, Some(&options), None, &[])?;
-        install();
+        if let Some(install) = install {
+            install();
+        }
         {
             let mut state = state.lock().unwrap();
             state.snapshot.options = options;
@@ -388,6 +474,22 @@ impl Sessions {
         Ok(session)
     }
 
+    fn max_permission(&self, session: Option<&SessionInfo>) -> io::Result<ThreadPermission> {
+        let Some(roots) = &self.server.workspaces else {
+            return Ok(ThreadPermission::Write);
+        };
+        if let Some(session) = session
+            && let Some(directory) = self.store.workspace(session.workspace_id)?.directory
+        {
+            return Ok(if roots.is_read_only_root(&directory) {
+                ThreadPermission::ReadOnly
+            } else {
+                ThreadPermission::Write
+            });
+        }
+        Ok(roots.legacy.max_permission)
+    }
+
     fn workspace_tools(&self, session: Option<&SessionInfo>) -> io::Result<Option<WorkspaceTools>> {
         let Some(roots) = &self.server.workspaces else {
             return Ok(None);
@@ -400,11 +502,23 @@ impl Sessions {
         Ok(Some(roots.legacy.clone()))
     }
 
+    #[cfg(test)]
     pub fn open(
         &self,
         id: Option<ThreadId>,
         session_id: Option<u64>,
         options: Option<SessionOptions>,
+    ) -> io::Result<Attachment> {
+        self.open_with_policy(id, session_id, options, None, None)
+    }
+
+    pub fn open_with_policy(
+        &self,
+        id: Option<ThreadId>,
+        session_id: Option<u64>,
+        options: Option<SessionOptions>,
+        requested_permission: Option<ThreadPermission>,
+        requested_approval: Option<ApprovalMode>,
     ) -> io::Result<Attachment> {
         let mut live = self.live.lock().unwrap();
         let resolve = |options: &SessionOptions| {
@@ -426,21 +540,30 @@ impl Sessions {
                     let model = resolve(&snapshot.options)?;
                     let session = self.store.session(thread.session_id)?;
                     let bound = self.workspace_tools(Some(&session))?;
-                    // Unavailable workers must not block access to existing history.
-                    let (worker_role, warning) = match snapshot
-                        .options
-                        .worker
+                    let max_permission = bound
                         .as_ref()
-                        .map(|c| worker::resolve(&self.server, c))
-                        .transpose()
-                    {
-                        Ok(role) => (role, None),
-                        Err(e) => (
-                            None,
-                            Some(format!(
-                                "Worker unavailable: {e}. Choose /worker to change or disable it."
-                            )),
-                        ),
+                        .map_or(ThreadPermission::Write, |tools| tools.max_permission);
+                    snapshot.permission = thread.permission.min(max_permission);
+                    snapshot.approval = thread.approval;
+                    // Unavailable workers must not block access to existing history.
+                    let (worker_role, warning) = if snapshot.permission == ThreadPermission::Chat {
+                        (None, None)
+                    } else {
+                        match snapshot
+                            .options
+                            .worker
+                            .as_ref()
+                            .map(|c| worker::resolve(&self.server, c))
+                            .transpose()
+                        {
+                            Ok(role) => (role, None),
+                            Err(e) => (
+                                None,
+                                Some(format!(
+                                    "Worker unavailable: {e}. Choose /worker to change or disable it."
+                                )),
+                            ),
+                        }
                     };
                     (
                         session,
@@ -462,13 +585,31 @@ impl Sessions {
                         .map_err(io::Error::other)?;
                     let session = session_id.map(|id| self.store.session(id)).transpose()?;
                     let bound = self.workspace_tools(session.as_ref())?;
+                    let max_permission = bound
+                        .as_ref()
+                        .map_or(ThreadPermission::Write, |tools| tools.max_permission);
+                    let permission = match requested_permission {
+                        Some(permission) if permission > max_permission => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "permission '{}' exceeds workspace limit '{}'",
+                                    permission.as_str(),
+                                    max_permission.as_str()
+                                ),
+                            ));
+                        }
+                        Some(permission) => permission,
+                        None => max_permission,
+                    };
+                    let approval = requested_approval.unwrap_or(ApprovalMode::Ask);
                     let web = session_id
                         .is_none()
                         .then(|| self.server.registry.web_backend())
                         .transpose()?;
-                    let thread = self
-                        .store
-                        .create_thread_with_web(session_id, options, web)?;
+                    let thread = self.store.create_thread_with_policy(
+                        session_id, options, web, permission, approval,
+                    )?;
                     let session = match session {
                         Some(session) => session,
                         None => self.store.session(thread.session_id)?,
@@ -476,9 +617,16 @@ impl Sessions {
                     let snapshot = SessionSnapshot {
                         id: thread.id,
                         options: thread.options.clone(),
+                        permission: thread.permission,
+                        approval: thread.approval,
                         history: ServerHistory::default(),
                         turn: TurnStatus::default(),
                         pending: vec![],
+                    };
+                    let worker_role = if permission == ThreadPermission::Chat {
+                        None
+                    } else {
+                        worker_role
                     };
                     (session, thread, snapshot, model, bound, worker_role, None)
                 }
@@ -493,14 +641,20 @@ impl Sessions {
         let id = snapshot.id;
         let titles = Titles::new(self, thread.fork_point, &snapshot);
         let (messages, approvals) = mpsc::unbounded_channel();
-        let auto_approve = Arc::new(AtomicBool::new(session.auto_approve));
+        let max_permission = bound
+            .as_ref()
+            .map_or(ThreadPermission::Write, |tools| tools.max_permission);
+        let policy = Arc::new(RwLock::new(ThreadPolicy {
+            permission: snapshot.permission.min(max_permission),
+            approval: snapshot.approval,
+        }));
         let options = snapshot.options.clone();
         let history = snapshot.messages();
         let checkpoint = snapshot.checkpoint();
         let state = Arc::new(Mutex::new(State {
             worker_warning,
             active: false,
-            auto_approve: auto_approve.clone(),
+            policy: policy.clone(),
             titles,
             snapshot,
             preview: Preview::default(),
@@ -531,12 +685,15 @@ impl Sessions {
         let review_thread = {
             let identity = identity.clone();
             let workspace_root = workspace_root.clone();
+            let policy = policy.clone();
             Arc::new(move || {
                 let identity = identity.lock().unwrap();
+                let permission = policy.read().unwrap().permission.min(max_permission);
                 ReviewThread {
                     provider: identity.provider.clone(),
                     model: identity.model.clone(),
                     workspace: workspace_root.clone(),
+                    permission,
                 }
             }) as Arc<dyn Fn() -> ReviewThread + Send + Sync>
         };
@@ -551,6 +708,8 @@ impl Sessions {
         });
         let managed = bound.is_some();
         let external = bound.as_ref().and_then(|tools| tools.external.clone());
+        let read_only_bash = bound.as_ref().and_then(|tools| tools.read_only_bash.clone());
+        let host_bash = bound.as_ref().and_then(|tools| tools.host_bash.clone());
         let inner = bound.map_or_else(|| (self.server.executor)(id), |tools| tools.local);
         let events = state.lock().unwrap().events.clone();
         let web = match self.store.web_backend(session.id)?.as_deref() {
@@ -566,12 +725,14 @@ impl Sessions {
                 inner,
                 managed,
                 external,
-                auto_approve.clone(),
+                policy.clone(),
                 messages,
                 review,
                 events,
             )
-            .with_web(web),
+            .with_web(web)
+            .with_bash_variants(read_only_bash, host_bash)
+            .with_max_permission(max_permission),
         );
         // The system prompt is the client's, else the operator's `prompt.md`,
         // else celeste's own, with `persona.md` appended whichever applies. User
@@ -587,10 +748,11 @@ impl Sessions {
         let agents =
             instructions::system_block(self.server.config_dir(), workspace_root.as_deref());
         let spec = model.spec();
-        let context = Arc::new(context::Context::new(format!(
-            "{}/{}",
-            spec.provider, spec.name
-        )));
+        let context = Arc::new(context::Context::with_policy(
+            format!("{}/{}", spec.provider, spec.name),
+            policy.clone(),
+            max_permission,
+        ));
         let config = self.server.config();
         let mut builder = Agent::builder(model)
             .worker_tools()
@@ -608,7 +770,11 @@ impl Sessions {
             }))
             .tools(tools)
             .system(context.system(&persona, &agents))
-            .subagent_context(Arc::new(ChildContext(agents)))
+            .subagent_context(Arc::new(ChildContext {
+                instructions: agents,
+                policy,
+                max_permission,
+            }))
             .context(context);
         if let Some(level) = options.reasoning {
             builder = builder.reasoning(level);
@@ -675,16 +841,8 @@ fn broadcast_update(live: &HashMap<ThreadId, Live>, session: &SessionInfo) {
         .values()
         .filter(|thread| thread.session_id == session.id)
     {
-        let mut state = thread.state.lock().unwrap();
-        let previous = state
-            .auto_approve
-            .swap(session.auto_approve, Ordering::SeqCst);
+        let state = thread.state.lock().unwrap();
         state.send(ServerEvent::SessionUpdated(session.clone()));
-        if previous != session.auto_approve {
-            for id in state.pending.keys().copied().collect::<Vec<_>>() {
-                state.decide(id, false);
-            }
-        }
     }
 }
 
@@ -1197,14 +1355,24 @@ mod tests {
                 &*sibling.events.recv().await.unwrap(),
                 ServerEvent::ThreadUpdated(thread) if thread.id == main.snapshot.id && thread.title == "first task"
             ));
-            let enabled = sessions.set_auto_approve(session.id, true).unwrap();
-            for thread in [&mut main, &mut sibling] {
-                assert_eq!(
-                    *thread.events.recv().await.unwrap(),
-                    ServerEvent::SessionUpdated(enabled.clone())
-                );
-            }
+            let enabled = sessions
+                .update_thread(
+                    main.snapshot.id,
+                    UpdateThread {
+                        permission: None,
+                        approval: Some(ApprovalMode::AutoReview),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                *sibling.events.recv().await.unwrap(),
+                ServerEvent::ThreadUpdated(enabled.clone())
+            );
             assert_eq!(*main.events.recv().await.unwrap(), ServerEvent::Settled(id));
+            assert_eq!(
+                *main.events.recv().await.unwrap(),
+                ServerEvent::ThreadUpdated(enabled.clone())
+            );
             main.commands
                 .send(ClientCommand::Decide { id, allow: true })
                 .unwrap();
@@ -1220,7 +1388,11 @@ mod tests {
                     })
                 ) {}
             }
-            assert_eq!(sessions.store.session(session.id).unwrap(), enabled);
+            assert_eq!(sessions.store.thread(main.snapshot.id).unwrap(), enabled);
+            assert_eq!(
+                sessions.store.thread(sibling.snapshot.id).unwrap().approval,
+                ApprovalMode::Ask
+            );
             assert!(!path.exists());
             let requests = model.requests();
             assert!(requests[0].tools.iter().any(|tool| {

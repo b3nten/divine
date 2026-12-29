@@ -5,6 +5,7 @@ use std::{
 };
 
 use celeste_core::{ToolCall, ToolError, ToolExecutor, Toolbox};
+use celeste_protocol::ThreadPermission;
 use celeste_tools::{Read, Workspace};
 
 use crate::{Result, Server};
@@ -23,7 +24,10 @@ pub(crate) struct Workspaces {
 #[derive(Clone)]
 pub(crate) struct WorkspaceTools {
     pub local: Arc<dyn ToolExecutor>,
+    pub read_only_bash: Option<Arc<dyn ToolExecutor>>,
+    pub host_bash: Option<Arc<dyn ToolExecutor>>,
     pub external: Option<Arc<ExternalFiles>>,
+    pub max_permission: ThreadPermission,
 }
 
 impl Workspaces {
@@ -46,10 +50,13 @@ impl Workspaces {
 }
 
 impl WorkspaceTools {
-    fn confined(tools: Toolbox) -> Self {
+    fn confined(tools: Toolbox, max_permission: ThreadPermission) -> Self {
         Self {
             local: Arc::new(tools),
+            read_only_bash: None,
+            host_bash: None,
             external: None,
+            max_permission,
         }
     }
 }
@@ -99,7 +106,7 @@ impl Server {
         let mut trusted_root = None;
         let mut read_only_root = None;
         let tools = match (&config.read_only_workspace, &config.coding_workspace) {
-            (None, None) => WorkspaceTools::confined(Toolbox::new()),
+            (None, None) => WorkspaceTools::confined(Toolbox::new(), ThreadPermission::Chat),
             (Some(path), None) => {
                 let workspace = self.workspace(path, false)?;
                 read_only_root = Some(workspace.path().to_owned());
@@ -184,7 +191,7 @@ impl Server {
             .map_err(io::Error::other)?;
         crate::skills::register(self.config_dir(), &workspace, &mut tools)
             .map_err(io::Error::other)?;
-        Ok(WorkspaceTools::confined(tools))
+        Ok(WorkspaceTools::confined(tools, ThreadPermission::ReadOnly))
     }
 
     fn coding(&self, workspace: Workspace) -> io::Result<WorkspaceTools> {
@@ -219,8 +226,31 @@ impl Server {
         } else {
             None
         };
+        let read_only_bash: Arc<dyn ToolExecutor> = Arc::new(
+            Toolbox::new()
+                .with(crate::bash::Bash::read_only(celeste_tools::Bash::new(
+                    sandbox.clone().read_only(),
+                )))
+                .map_err(io::Error::other)?,
+        );
+        let host_bash = host
+            .clone()
+            .map(|host| -> io::Result<Arc<dyn ToolExecutor>> {
+                Ok(Arc::new(
+                    Toolbox::new()
+                        .with(crate::bash::Bash::host_direct(
+                            celeste_tools::Bash::new(sandbox.clone()),
+                            host,
+                        ))
+                        .map_err(io::Error::other)?,
+                ))
+            })
+            .transpose()?;
         tools
-            .insert(crate::bash::Bash::new(celeste_tools::Bash::new(sandbox), host))
+            .insert(crate::bash::Bash::new(
+                celeste_tools::Bash::new(sandbox),
+                host,
+            ))
             .map_err(io::Error::other)?;
         if !config.host_commands.is_empty() {
             let host = crate::host::HostInfo::new(config.host_commands.clone())?;
@@ -228,7 +258,10 @@ impl Server {
         }
         Ok(WorkspaceTools {
             local: Arc::new(tools),
+            read_only_bash: Some(read_only_bash),
+            host_bash,
             external,
+            max_permission: ThreadPermission::Write,
         })
     }
 }

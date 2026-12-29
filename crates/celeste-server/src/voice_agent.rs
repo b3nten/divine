@@ -203,6 +203,7 @@ fn review_setup(server: &Server, model: Arc<dyn Model>, options: &RealtimeOption
             provider: provider_name.clone(),
             model: model_name.clone(),
             workspace: None,
+            permission: celeste_protocol::ThreadPermission::Chat,
         }),
     }
 }

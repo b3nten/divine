@@ -5,12 +5,12 @@ use crate::{
     workspace::ExternalFiles,
 };
 use celeste_core::{DeniedBy, ToolCall, ToolContext, ToolError, ToolExecutor, ToolResult, ToolSpec};
-use celeste_protocol::{Approval, ReviewDecision, ReviewEvent as ProtocolReviewEvent, ServerEvent};
+use celeste_protocol::{
+    Approval, ApprovalMode, ReviewDecision, ReviewEvent as ProtocolReviewEvent, ServerEvent,
+    ThreadPermission,
+};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -19,6 +19,14 @@ use tokio::{
 };
 
 pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Dynamic per-thread capability and approval policy shared across the live
+/// thread, its tool gate, its context source, and any workers it spawns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ThreadPolicy {
+    pub permission: ThreadPermission,
+    pub approval: ApprovalMode,
+}
 
 /// A pending human decision sent from a blocked tool call to the thread pump.
 pub(crate) struct ApprovalRequest {
@@ -32,9 +40,9 @@ pub(crate) struct ApprovalRequest {
 enum Gate {
     /// Confined within the workspace policy; run without prompting.
     Open,
-    /// Always ask a person, even when auto-approval is enabled.
+    /// Always ask a person, regardless of approval mode.
     Human,
-    /// Ask a person unless auto-approval is enabled; when it is, review first.
+    /// Governed by the thread's `ApprovalMode` (`Ask`, `AutoReview`, `Yolo`).
     AutoOrHuman,
 }
 
@@ -48,10 +56,13 @@ struct Route<'a> {
 pub(crate) struct Reviewed {
     web: Option<celeste_core::Toolbox>,
     inner: Arc<dyn ToolExecutor>,
+    read_only_bash: Option<Arc<dyn ToolExecutor>>,
+    host_bash: Option<Arc<dyn ToolExecutor>>,
     managed: bool,
+    max_permission: ThreadPermission,
     turn: Option<celeste_protocol::SandboxMode>,
     external: Option<Arc<ExternalFiles>>,
-    auto_approve: Arc<AtomicBool>,
+    policy: Arc<RwLock<ThreadPolicy>>,
     messages: mpsc::UnboundedSender<ApprovalRequest>,
     review: Option<ReviewSetup>,
     events: broadcast::Sender<Arc<ServerEvent>>,
@@ -62,18 +73,21 @@ impl Reviewed {
         inner: Arc<dyn ToolExecutor>,
         managed: bool,
         external: Option<Arc<ExternalFiles>>,
-        auto_approve: Arc<AtomicBool>,
+        policy: Arc<RwLock<ThreadPolicy>>,
         messages: mpsc::UnboundedSender<ApprovalRequest>,
         review: Option<ReviewSetup>,
         events: broadcast::Sender<Arc<ServerEvent>>,
     ) -> Self {
         Self {
             web: None,
+            read_only_bash: None,
+            host_bash: None,
+            max_permission: ThreadPermission::Write,
             turn: None,
             inner,
             managed,
             external,
-            auto_approve,
+            policy,
             messages,
             review,
             events,
@@ -91,7 +105,10 @@ impl Reviewed {
             Arc::new(tools),
             true,
             None,
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(RwLock::new(ThreadPolicy {
+                permission: ThreadPermission::Write,
+                approval: ApprovalMode::AutoReview,
+            })),
             mpsc::unbounded_channel().0,
             Some(review),
             broadcast::channel(1).0,
@@ -103,6 +120,29 @@ impl Reviewed {
     pub(crate) fn with_web(mut self, web: Option<celeste_core::Toolbox>) -> Self {
         self.web = web;
         self
+    }
+
+    pub(crate) fn with_bash_variants(
+        mut self,
+        read_only_bash: Option<Arc<dyn ToolExecutor>>,
+        host_bash: Option<Arc<dyn ToolExecutor>>,
+    ) -> Self {
+        self.read_only_bash = read_only_bash;
+        self.host_bash = host_bash;
+        self
+    }
+
+    pub(crate) fn with_max_permission(mut self, max_permission: ThreadPermission) -> Self {
+        self.max_permission = max_permission;
+        self
+    }
+
+    fn effective_policy(&self) -> ThreadPolicy {
+        let mut policy = *self.policy.read().unwrap();
+        if policy.permission > self.max_permission {
+            policy.permission = self.max_permission;
+        }
+        policy
     }
 
     fn reviewed(name: &str) -> bool {
@@ -120,7 +160,7 @@ impl Reviewed {
         )
     }
 
-    fn route(&self, call: &mut ToolCall) -> Result<Route<'_>, ToolError> {
+    fn route(&self, call: &mut ToolCall, policy: ThreadPolicy) -> Result<Route<'_>, ToolError> {
         if let Some(web) = &self.web
             && web.get(&call.name).is_some()
         {
@@ -154,6 +194,11 @@ impl Reviewed {
                 });
             }
         }
+        if policy.permission == ThreadPermission::Chat {
+            return Err(ToolError::Denied(
+                "tool unavailable in chat permission mode".into(),
+            ));
+        }
         if !self.managed {
             return Ok(Route {
                 executor: self.inner.as_ref(),
@@ -162,7 +207,28 @@ impl Reviewed {
             });
         }
         match call.name.as_str() {
-            "read" | "write" | "edit" | "view_image" => {
+            "write" | "edit" => {
+                if policy.permission != ThreadPermission::Write {
+                    return Err(ToolError::Denied(
+                        "write and edit are not available in read-only mode".into(),
+                    ));
+                }
+                if let Some(external) = &self.external
+                    && external.prepare(call)?
+                {
+                    return Ok(Route {
+                        executor: &external.tools,
+                        gate: Gate::AutoOrHuman,
+                        reason: "path outside the workspace",
+                    });
+                }
+                Ok(Route {
+                    executor: self.inner.as_ref(),
+                    gate: Gate::Open,
+                    reason: "path inside the workspace",
+                })
+            }
+            "read" | "view_image" => {
                 if let Some(external) = &self.external
                     && external.prepare(call)?
                 {
@@ -184,6 +250,32 @@ impl Reviewed {
                     .get("unsandboxed")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
+                if policy.permission == ThreadPermission::ReadOnly {
+                    if unsandboxed {
+                        return Err(ToolError::Denied(
+                            "unsandboxed execution is not available in read-only mode".into(),
+                        ));
+                    }
+                    let Some(read_only_bash) = &self.read_only_bash else {
+                        return Err(ToolError::Denied(
+                            "bash is not available in this workspace".into(),
+                        ));
+                    };
+                    return Ok(Route {
+                        executor: read_only_bash.as_ref(),
+                        gate: Gate::Open,
+                        reason: "read-only sandboxed workspace command",
+                    });
+                }
+                if policy.approval == ApprovalMode::Yolo
+                    && let Some(host_bash) = &self.host_bash
+                {
+                    return Ok(Route {
+                        executor: host_bash.as_ref(),
+                        gate: Gate::Open,
+                        reason: "host command in yolo mode",
+                    });
+                }
                 if unsandboxed {
                     if self.external.is_none() {
                         return Err(ToolError::Denied(
@@ -264,14 +356,19 @@ impl Reviewed {
         spec: &ToolSpec,
         ctx: &ToolContext,
         route: &Route<'_>,
+        policy: ThreadPolicy,
     ) -> Option<ToolResult> {
         let mut human = match route.gate {
             Gate::Open => false,
             Gate::Human => true,
-            Gate::AutoOrHuman => !self.auto_approve.load(Ordering::SeqCst),
+            Gate::AutoOrHuman => match policy.approval {
+                ApprovalMode::Ask => true,
+                ApprovalMode::AutoReview => false,
+                ApprovalMode::Yolo => false,
+            },
         };
         let mut reason = None;
-        if route.gate == Gate::AutoOrHuman && !human {
+        if route.gate == Gate::AutoOrHuman && policy.approval == ApprovalMode::AutoReview {
             match &self.review {
                 None => human = true,
                 Some(review) => {
@@ -286,6 +383,7 @@ impl Reviewed {
                             provider: thread.provider,
                             model: thread.model,
                             workspace: thread.workspace,
+                            permission: thread.permission,
                             conversation: crate::review::excerpt(ctx.history.as_slice()),
                         },
                         spec: spec.clone(),
@@ -300,10 +398,19 @@ impl Reviewed {
                                 decision: ReviewDecision::Allow,
                                 reason: detail,
                             });
-                            if !self.auto_approve.load(Ordering::SeqCst) {
+                            let current = self.effective_policy();
+                            if current.permission < policy.permission {
+                                return Some(ToolResult::denied(
+                                    &call.id,
+                                    &call.name,
+                                    DeniedBy::Policy,
+                                    "thread permission changed while review was running",
+                                ));
+                            }
+                            if current.approval == ApprovalMode::Ask {
                                 human = true;
                                 reason = Some(
-                                    "Auto-approval was turned off while the reviewer was running"
+                                    "Approval mode was changed to ask while the reviewer was running"
                                         .into(),
                                 );
                             }
@@ -377,7 +484,17 @@ impl Reviewed {
                 });
             }
             match self.approve(call, ctx, APPROVAL_TIMEOUT, reason).await {
-                Ok(true) => {}
+                Ok(true) => {
+                    let current = self.effective_policy();
+                    if current.permission < policy.permission {
+                        return Some(ToolResult::denied(
+                            &call.id,
+                            &call.name,
+                            DeniedBy::Policy,
+                            "thread permission changed while awaiting approval",
+                        ));
+                    }
+                }
                 Ok(false) => {
                     return Some(ToolResult::denied(
                         &call.id,
@@ -396,7 +513,35 @@ impl Reviewed {
 #[async_trait::async_trait]
 impl ToolExecutor for Reviewed {
     fn specs(&self) -> Vec<ToolSpec> {
-        let mut specs = self.inner.specs();
+        let policy = self.effective_policy();
+        let mut specs = if self.turn.is_some() {
+            self.inner.specs()
+        } else if policy.permission == ThreadPermission::Chat {
+            Vec::new()
+        } else if !self.managed {
+            self.inner.specs()
+        } else {
+            let mut specs = self.inner.specs();
+            match policy.permission {
+                ThreadPermission::Chat => specs.clear(),
+                ThreadPermission::ReadOnly => {
+                    specs.retain(|spec| !matches!(spec.name.as_str(), "write" | "edit" | "bash"));
+                    if let Some(read_only_bash) = &self.read_only_bash {
+                        specs.extend(read_only_bash.specs());
+                    }
+                }
+                ThreadPermission::Write => {
+                    if policy.approval == ApprovalMode::Yolo
+                        && let Some(host_bash) = &self.host_bash
+                        && let Some(slot) = specs.iter_mut().find(|spec| spec.name == "bash")
+                        && let Some(host_spec) = host_bash.specs().into_iter().next()
+                    {
+                        *slot = host_spec;
+                    }
+                }
+            }
+            specs
+        };
         if let Some(web) = &self.web {
             specs.retain(|s| web.get(&s.name).is_none());
             specs.extend(web.specs());
@@ -405,7 +550,9 @@ impl ToolExecutor for Reviewed {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolResult {
-        if !Self::reviewed(&call.name) {
+        let policy = self.effective_policy();
+        if !self.managed && !Self::reviewed(&call.name) && policy.permission != ThreadPermission::Chat
+        {
             return self.inner.execute(call, ctx).await;
         }
         let deny = |text| ToolResult::denied(&call.id, &call.name, DeniedBy::Policy, text);
@@ -422,11 +569,11 @@ impl ToolExecutor for Reviewed {
         if !call.arguments.is_object() || call.arguments.get("sandbox").is_some() {
             return deny("expected an argument object without sandbox overrides");
         }
-        let route = match self.route(&mut call) {
+        let route = match self.route(&mut call, policy) {
             Ok(route) => route,
             Err(error) => return ToolResult::new(&call.id, &call.name, Err(error)),
         };
-        if let Some(result) = self.reviewed_call(&call, &spec, ctx, &route).await {
+        if let Some(result) = self.reviewed_call(&call, &spec, ctx, &route, policy).await {
             return result;
         }
         if ctx.cancel.is_cancelled() {
@@ -472,34 +619,41 @@ mod tests {
     }
 
     fn reviewed(
-        auto_approve: bool,
+        approval: ApprovalMode,
         verdict: Option<Result<Verdict, ReviewError>>,
     ) -> (
         Reviewed,
+        Arc<RwLock<ThreadPolicy>>,
         mpsc::UnboundedReceiver<ApprovalRequest>,
         broadcast::Receiver<Arc<ServerEvent>>,
     ) {
         let inner = Arc::new(Toolbox::new().with(FakeHost).unwrap());
         let (messages, pending) = mpsc::unbounded_channel();
         let (events, seen) = broadcast::channel(16);
+        let policy = Arc::new(RwLock::new(ThreadPolicy {
+            permission: ThreadPermission::Write,
+            approval,
+        }));
+        let policy_for_review = policy.clone();
         let review = verdict.map(|verdict| ReviewSetup {
             reviewer: Arc::new(FixedReviewer { verdict }),
-            thread: Arc::new(|| ReviewThread {
+            thread: Arc::new(move || ReviewThread {
                 provider: "test".into(),
                 model: "main".into(),
                 workspace: Some("/work".into()),
+                permission: policy_for_review.read().unwrap().permission,
             }),
         });
         let tools = Reviewed::new(
             inner,
             true,
             None,
-            Arc::new(AtomicBool::new(auto_approve)),
+            policy.clone(),
             messages,
             review,
             events,
         );
-        (tools, pending, seen)
+        (tools, policy, pending, seen)
     }
 
     fn allow() -> Result<Verdict, ReviewError> {
@@ -563,7 +717,7 @@ mod tests {
         let call = ToolCall::new("s", "web_search", json!({"query":"docs"}));
         for verdict in [deny(), ask(), allow()] {
             let allowed = matches!(verdict, Ok(Verdict::Allow { .. }));
-            let (policy, _, _) = reviewed(true, Some(verdict));
+            let (policy, _, _, _) = reviewed(ApprovalMode::AutoReview, Some(verdict));
             let tools = Reviewed::for_turn(
                 celeste_tools::web::tools(Some(Arc::new(NoKey))).unwrap(),
                 celeste_protocol::SandboxMode::ReadOnly,
@@ -583,7 +737,7 @@ mod tests {
         let ctx = ToolContext::default();
         let fetch = ToolCall::new("f", "web_fetch", json!({"url":"https://docs.rs/"}));
         let search = ToolCall::new("s", "web_search", json!({"query":"docs"}));
-        let (tools, mut pending, _) = reviewed(false, None);
+        let (tools, _, mut pending, _) = reviewed(ApprovalMode::Ask, None);
         let tools = tools.with_web(Some(celeste_tools::web::tools(None).unwrap()));
         assert!(tools.execute(&search, &ctx).await.is_denied());
         let (result, approval) = tokio::join!(
@@ -595,8 +749,10 @@ mod tests {
 
         for call in [&fetch, &search] {
             for permitted in [false, true] {
-                let (tools, mut pending, _) =
-                    reviewed(true, Some(if permitted { allow() } else { deny() }));
+                let (tools, _, mut pending, _) = reviewed(
+                    ApprovalMode::AutoReview,
+                    Some(if permitted { allow() } else { deny() }),
+                );
                 let tools =
                     tools.with_web(Some(celeste_tools::web::tools(Some(Arc::new(NoKey))).unwrap()));
                 let result = tools.execute(call, &ctx).await;
@@ -611,8 +767,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yolo_skips_review_and_human_prompt_for_gated_calls() {
+        let (tools, _, mut pending, mut events) = reviewed(ApprovalMode::Yolo, Some(deny()));
+        let outcome = tools.execute(&host_call(), &ToolContext::default()).await;
+        assert_eq!(outcome.status, ToolStatus::Ok);
+        assert_eq!(outcome.text(), "ran");
+        assert!(pending.try_recv().is_err());
+        assert!(review_events(&mut events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_permission_exposes_only_web_tools() {
+        let (tools, policy, mut pending, _) = reviewed(ApprovalMode::Yolo, None);
+        let tools = tools.with_web(Some(
+            celeste_tools::web::tools(Some(Arc::new(NoKey))).unwrap(),
+        ));
+        policy.write().unwrap().permission = ThreadPermission::Chat;
+        let names: Vec<_> = tools.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["web_fetch", "web_search"]);
+
+        let denied = tools.execute(&host_call(), &ToolContext::default()).await;
+        assert!(denied.is_denied());
+        assert!(pending.try_recv().is_err());
+
+        let search = ToolCall::new("s", "web_search", json!({"query": "docs"}));
+        let web = tools.execute(&search, &ToolContext::default()).await;
+        assert!(web.text().contains("key requested after approval"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn readonly_permission_confines_bash_and_gates_external_reads() {
+        let config = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().canonicalize().unwrap();
+        let project = base.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("inside.txt"), "inside").unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+
+        let server = crate::Server::load_or_init_in(config.path())
+            .unwrap()
+            .with_configured_workspace()
+            .unwrap();
+        let ws = server.bound_tools(&project).unwrap();
+        let (messages, mut pending) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(16);
+        let policy = Arc::new(RwLock::new(ThreadPolicy {
+            permission: ThreadPermission::ReadOnly,
+            approval: ApprovalMode::Ask,
+        }));
+        let tools = Reviewed::new(
+            ws.local,
+            true,
+            ws.external,
+            policy.clone(),
+            messages,
+            None,
+            events,
+        )
+        .with_bash_variants(ws.read_only_bash, ws.host_bash)
+        .with_max_permission(ws.max_permission);
+
+        let names: Vec<_> = tools.specs().into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"read".into()));
+        assert!(names.contains(&"bash".into()));
+        assert!(!names.contains(&"write".into()));
+        assert!(!names.contains(&"edit".into()));
+        let bash_spec = tools.specs().into_iter().find(|s| s.name == "bash").unwrap();
+        assert!(bash_spec.schema["properties"].get("unsandboxed").is_none());
+
+        let ctx = ToolContext::default();
+        // Write is denied even in YOLO.
+        policy.write().unwrap().approval = ApprovalMode::Yolo;
+        assert!(
+            tools
+                .execute(
+                    &ToolCall::new("w", "write", json!({"path": "new", "content": "x"})),
+                    &ctx,
+                )
+                .await
+                .is_denied()
+        );
+        // Unsandboxed bash is denied even in YOLO.
+        assert!(
+            tools
+                .execute(
+                    &ToolCall::new("u", "bash", json!({"command": "pwd", "unsandboxed": true})),
+                    &ctx,
+                )
+                .await
+                .is_denied()
+        );
+        // Sandboxed bash cannot mutate the workspace even in YOLO.
+        let _ = tools
+            .execute(
+                &ToolCall::new(
+                    "b",
+                    "bash",
+                    json!({"command": "printf mut > inside.txt || printf mut > created"}),
+                ),
+                &ctx,
+            )
+            .await;
+        assert_eq!(std::fs::read_to_string(project.join("inside.txt")).unwrap(), "inside");
+        assert!(!project.join("created").exists());
+
+        // External read in YOLO succeeds without prompting.
+        let read_out = ToolCall::new("r1", "read", json!({"path": outside}));
+        let res = tools.execute(&read_out, &ctx).await;
+        assert!(res.text().contains("outside"), "{res:?}");
+        assert!(pending.try_recv().is_err());
+
+        // External read in Ask prompts.
+        policy.write().unwrap().approval = ApprovalMode::Ask;
+        let (res, approval) = tokio::join!(
+            tools.execute(&read_out, &ctx),
+            expect_approval(&mut pending, true)
+        );
+        assert_eq!(approval.call.name, "read");
+        assert!(res.text().contains("outside"), "{res:?}");
+
+        // Switching to Write + YOLO switches bash to host-only.
+        *policy.write().unwrap() = ThreadPolicy {
+            permission: ThreadPermission::Write,
+            approval: ApprovalMode::Yolo,
+        };
+        let bash_spec = tools.specs().into_iter().find(|s| s.name == "bash").unwrap();
+        assert!(bash_spec.schema["properties"].get("unsandboxed").is_none());
+        assert!(bash_spec.description.contains("YOLO"));
+        let inherited = std::env::var("PATH").unwrap();
+        let host_res = tools
+            .execute(
+                &ToolCall::new("h", "bash", json!({"command": "printf '%s' \"$PATH\""})),
+                &ctx,
+            )
+            .await;
+        assert_eq!(host_res.text(), inherited);
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn reviewer_allow_executes_without_human_approval() {
-        let (tools, mut pending, mut events) = reviewed(true, Some(allow()));
+        let (tools, _, mut pending, mut events) = reviewed(ApprovalMode::AutoReview, Some(allow()));
         let outcome = tools.execute(&host_call(), &ToolContext::default()).await;
         assert_eq!(outcome.status, ToolStatus::Ok);
         assert_eq!(outcome.text(), "ran");
@@ -633,7 +931,7 @@ mod tests {
 
     #[tokio::test]
     async fn reviewer_ask_requests_a_person_with_the_reason() {
-        let (tools, mut pending, mut events) = reviewed(true, Some(ask()));
+        let (tools, _, mut pending, mut events) = reviewed(ApprovalMode::AutoReview, Some(ask()));
         let call = host_call();
         let ctx = ToolContext {
             subagent: Some("Ada (reviewer)".into()),
@@ -670,7 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn reviewer_deny_returns_a_policy_denial() {
-        let (tools, mut pending, mut events) = reviewed(true, Some(deny()));
+        let (tools, _, mut pending, mut events) = reviewed(ApprovalMode::AutoReview, Some(deny()));
         let outcome = tools.execute(&host_call(), &ToolContext::default()).await;
         assert_eq!(outcome.status, ToolStatus::Denied(DeniedBy::Policy));
         assert!(outcome.text().contains("bypasses policy"));
@@ -690,8 +988,8 @@ mod tests {
 
     #[tokio::test]
     async fn reviewer_failure_falls_back_to_a_person() {
-        let (tools, mut pending, mut events) = reviewed(
-            true,
+        let (tools, _, mut pending, mut events) = reviewed(
+            ApprovalMode::AutoReview,
             Some(Err(ReviewError::Unavailable("provider offline".into()))),
         );
         let call = host_call();
@@ -725,7 +1023,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_review_cancels_the_call() {
-        let (tools, mut pending, _events) = reviewed(true, Some(Err(ReviewError::Cancelled)));
+        let (tools, _, mut pending, _events) =
+            reviewed(ApprovalMode::AutoReview, Some(Err(ReviewError::Cancelled)));
         let outcome = tools.execute(&host_call(), &ToolContext::default()).await;
         assert_eq!(outcome.status, ToolStatus::Cancelled);
         assert!(pending.try_recv().is_err());
@@ -742,7 +1041,10 @@ mod tests {
             Arc::new(celeste_tools::files(workspace).unwrap()),
             false,
             None,
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(RwLock::new(ThreadPolicy {
+                permission: ThreadPermission::Write,
+                approval: ApprovalMode::Yolo,
+            })),
             messages,
             None,
             events,

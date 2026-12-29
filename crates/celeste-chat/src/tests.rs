@@ -33,7 +33,6 @@ fn start_chat(app: &mut App) {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "Chat".into(),
-        auto_approve: false,
     });
 }
 
@@ -451,27 +450,38 @@ async fn new_session_startup_leaves_an_editable_unsent_draft() {
 
 #[tokio::test]
 async fn empty_session_draft_survives_navigation_and_a_blocked_first_send() {
+    use celeste_client::ApprovalMode;
+
     let dir = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let (client, server) = scripted_server(&dir, vec![]).await;
     let workspace = client.create_workspace(project.path()).await.unwrap();
-    let session = client.create_session(workspace.id, "Empty").await.unwrap();
+    let _session = client.create_session(workspace.id, "Empty").await.unwrap();
     let mut app = App::new(client.clone(), fixture().options, workspace);
     app.show_sessions().await.unwrap();
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert!(app.thread.is_none());
     enter(&mut app, "pending /new").await;
     assert!(app.input.is_empty());
+    let created = app.thread.unwrap();
     enter(&mut app, "/back").await;
     app.handle(key(KeyCode::Down)).await.unwrap();
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert_eq!(message(&app), "pending ");
 
-    client.set_auto_approve(session.id, true).await.unwrap();
+    enter(&mut app, "/back").await;
+    app.handle(key(KeyCode::Up)).await.unwrap();
+    app.handle(key(KeyCode::Enter)).await.unwrap();
+    assert_eq!(app.thread, Some(created));
+    type_text(&mut app, "keep me").await;
+    client
+        .set_thread_approval(created, ApprovalMode::Yolo)
+        .await
+        .unwrap();
     let error = app.handle(key(KeyCode::Enter)).await.unwrap_err();
-    assert!(error.to_string().contains("turned on elsewhere"));
-    assert!(app.thread.is_some());
-    assert_eq!(message(&app), "pending ");
+    assert!(error.to_string().contains("relaxed elsewhere"));
+    assert_eq!(app.thread, Some(created));
+    assert_eq!(message(&app), "keep me");
     server.abort();
 }
 
@@ -1197,7 +1207,8 @@ fn ctrl(c: char) -> Event {
 }
 
 #[tokio::test]
-async fn auto_approve_toggles_immediately_without_a_dialog() {
+async fn permission_and_approval_commands_and_pickers_persist_per_thread() {
+    use celeste_client::{ApprovalMode, ThreadPermission};
     use celeste_core::ScriptedModel;
     use celeste_server::Server;
     use std::sync::Arc;
@@ -1221,48 +1232,63 @@ async fn auto_approve_toggles_immediately_without_a_dialog() {
         workspace.clone(),
     );
 
-    // On the session list the label toggles the next-session setting.
-    enter(&mut app, "/auto-approve").await;
-    assert!(app.auto_approve());
+    // On the session list, commands set the next-thread defaults.
+    enter(&mut app, "/permission readonly").await;
+    enter(&mut app, "/approval yolo").await;
+    assert_eq!(app.permission(), ThreadPermission::ReadOnly);
+    assert_eq!(app.approval(), ApprovalMode::Yolo);
     let screen = render(&mut app, 120, 24);
-    assert!(screen.contains("Next session: auto-approve ON"));
-    for phrase in ["?", "Ctrl-E", "Enlarge"] {
-        assert!(!screen.contains(phrase), "{phrase}: {screen}");
-    }
-    let narrow = render(&mut app, 32, 12);
-    assert!(narrow.lines().next().unwrap().contains("Auto-approve ON"));
+    assert!(screen.contains("Next: Read-only"));
+    assert!(screen.contains("Next: YOLO"));
+    let narrow = render(&mut app, 36, 12);
+    let first_line = narrow.lines().next().unwrap();
+    assert!(first_line.contains("Read-only") && first_line.contains("YOLO"), "{first_line}");
     assert!(narrow.lines().nth(1).unwrap().trim().is_empty());
-    let screen = render(&mut app, 120, 24);
-    app.handle(click(&screen, "Next session: auto-approve ON"))
-        .await
-        .unwrap();
-    assert!(!app.auto_approve());
-    let screen = render(&mut app, 120, 24);
-    assert!(!screen.contains("Next session: auto-approve ON"));
-    enter(&mut app, "/auto-approve").await;
-    assert!(app.auto_approve());
-    enter(&mut app, "/auto-approve").await;
-    assert!(!app.auto_approve());
 
-    // Inside a session, clicking the header label flips the session's setting
-    // and the server persists it.
-    enter(&mut app, "/auto-approve").await;
+    // Clicking the header label opens the picker menu.
+    let screen = render(&mut app, 120, 24);
+    app.handle(click(&screen, "Next: YOLO")).await.unwrap();
+    assert_eq!(app.menus.last().unwrap().title, "Approval");
+    // Choose Ask (index 0, currently selected is YOLO index 2 -> up twice)
+    app.handle(key(KeyCode::Up)).await.unwrap();
+    app.handle(key(KeyCode::Up)).await.unwrap();
+    app.handle(key(KeyCode::Enter)).await.unwrap();
+    assert_eq!(app.approval(), ApprovalMode::Ask);
+    assert!(!render(&mut app, 120, 24).contains("Next: YOLO"));
+
+    // Starting a new session applies next_permission / next_approval to its thread.
+    enter(&mut app, "/approval review").await;
     enter(&mut app, "/new").await;
-    let id = app.session.as_ref().unwrap().id;
+    let session_id = app.session.as_ref().unwrap().id;
+    let thread_id = app.thread.unwrap();
+    assert_eq!(app.permission(), ThreadPermission::ReadOnly);
+    assert_eq!(app.approval(), ApprovalMode::AutoReview);
+    let stored = client.threads(session_id).await.unwrap();
+    assert_eq!(stored[0].permission, ThreadPermission::ReadOnly);
+    assert_eq!(stored[0].approval, ApprovalMode::AutoReview);
+
+    // Inside a thread, header labels and slash commands update the thread on the server.
     let screen = render(&mut app, 120, 24);
-    assert!(screen.contains("Auto-approve ON"));
-    app.handle(click(&screen, "Auto-approve ON")).await.unwrap();
-    assert!(!app.auto_approve());
-    assert!(!client.sessions(workspace.id).await.unwrap()[0].auto_approve);
-    let screen = render(&mut app, 120, 24);
-    assert!(screen.contains("Auto-approve OFF"));
-    assert!(!screen.contains("?"));
-    app.handle(click(&screen, "Auto-approve OFF"))
-        .await
-        .unwrap();
-    assert!(app.auto_approve());
-    assert!(client.sessions(workspace.id).await.unwrap()[0].auto_approve);
-    assert_eq!(app.session.as_ref().unwrap().id, id);
+    assert!(screen.contains("Read-only ⋆ Auto-review"), "{screen}");
+    app.handle(click(&screen, "Read-only")).await.unwrap();
+    assert_eq!(app.menus.last().unwrap().title, "Permission");
+    // Select Chat (up 1 from Read-only)
+    app.handle(key(KeyCode::Up)).await.unwrap();
+    app.handle(key(KeyCode::Enter)).await.unwrap();
+    assert_eq!(app.permission(), ThreadPermission::Chat);
+    assert_eq!(
+        client.threads(session_id).await.unwrap()[0].permission,
+        ThreadPermission::Chat
+    );
+
+    enter(&mut app, "/approval yolo").await;
+    assert_eq!(app.approval(), ApprovalMode::Yolo);
+    assert!(render(&mut app, 120, 24).contains("Chat ⋆ YOLO"));
+    assert_eq!(
+        client.threads(session_id).await.unwrap()[0].approval,
+        ApprovalMode::Yolo
+    );
+    assert_eq!(app.thread, Some(thread_id));
     assert!(app.approvals.is_empty());
     server.abort();
 }
@@ -1337,7 +1363,7 @@ async fn review_requires_the_entire_command_and_resets_for_the_next_call() {
     assert!(screen.contains("/external/private"));
     app.receive(ServerEvent::Settled(12));
     let screen = render(&mut app, 96, 24);
-    assert!(screen.contains("Auto-approve OFF"));
+    assert!(screen.contains("Write ⋆ Ask"));
     assert!(!screen.contains("Auto-approve this session?"));
     assert_eq!(app.input.take(), "draft keep");
 }
@@ -1533,7 +1559,7 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         enter(&mut app, "/new").await;
         enter(&mut app, "Write notes").await;
         assert_eq!(app.session.as_ref().unwrap().workspace_id, workspace.id);
-        assert!(!app.auto_approve());
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
         let mut reviews = 0;
         loop {
             let event = app.live.as_mut().unwrap().next_event().await.unwrap();
@@ -1619,9 +1645,13 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
             }
         }
         assert!(render(&mut app, 96, 24).contains("Notes are ready"));
-        enter(&mut app, "/auto-approve").await;
-        assert!(app.auto_approve());
-        assert!(client.sessions(workspace.id).await.unwrap()[0].auto_approve);
+        let active_session = app.session.as_ref().unwrap().id;
+        enter(&mut app, "/approval review").await;
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::AutoReview);
+        assert_eq!(
+            client.threads(active_session).await.unwrap()[0].approval,
+            celeste_client::ApprovalMode::AutoReview
+        );
         enter(&mut app, "/status").await;
         app.handle(key(KeyCode::Left)).await.unwrap();
         assert!(app.on_list());
@@ -1629,7 +1659,7 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.sessions[0].workspace_id, workspace.id);
         let list = render(&mut app, 96, 24);
-        assert!(!list.contains("Auto-approve"));
+        assert!(!list.contains("Approval:"));
         assert!(!list.contains("Earlier work"));
         let row = list
             .lines()
@@ -1637,11 +1667,14 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
             .unwrap();
         assert_eq!(app.session_rows, [(row as u16, 0)]);
         app.handle(key(KeyCode::Enter)).await.unwrap();
-        assert!(app.auto_approve());
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::AutoReview);
         assert!(render(&mut app, 96, 24).contains("Done"));
-        enter(&mut app, "/auto-approve").await;
-        assert!(!app.auto_approve());
-        assert!(!client.sessions(workspace.id).await.unwrap()[0].auto_approve);
+        enter(&mut app, "/approval ask").await;
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
+        assert_eq!(
+            client.threads(active_session).await.unwrap()[0].approval,
+            celeste_client::ApprovalMode::Ask
+        );
         enter(&mut app, "/back").await;
         enter(&mut app, "/workspaces").await;
         enter(&mut app, &other_space.name).await;
@@ -1664,15 +1697,15 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         assert!(client.sessions(other_space.id).await.unwrap().is_empty());
         assert!(client.threads(existing.id).await.unwrap().is_empty());
         assert!(client.attach(main).await.is_err());
-        enter(&mut app, "/auto-approve").await;
+        enter(&mut app, "/approval review").await;
         render(&mut app, 96, 24);
-        assert!(app.auto_approve());
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::AutoReview);
         assert!(app.on_list());
         enter(&mut app, "/new").await;
         assert_eq!(app.session.as_ref().unwrap().workspace_id, other_space.id);
-        assert!(app.auto_approve());
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::AutoReview);
         enter(&mut app, "/new").await;
-        assert!(!app.auto_approve());
+        assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
         assert_eq!(std::env::current_dir().unwrap(), cwd);
     })
     .await
@@ -1927,39 +1960,49 @@ async fn switching_threads_and_reconnecting_refresh_stale_approval_settings() {
         workspace,
     );
     enter(&mut app, "/new").await;
-    let id = app.session.as_ref().unwrap().id;
-    client.set_auto_approve(id, true).await.unwrap();
+    let main = app.thread.unwrap();
+    client
+        .set_thread_approval(main, celeste_client::ApprovalMode::AutoReview)
+        .await
+        .unwrap();
     type_text(&mut app, "keep draft").await;
     let err = app.handle(key(KeyCode::Enter)).await.unwrap_err();
-    assert!(err.to_string().contains("turned on elsewhere"));
-    assert!(app.auto_approve());
+    assert!(err.to_string().contains("relaxed elsewhere"));
+    assert_eq!(app.approval(), celeste_client::ApprovalMode::AutoReview);
     assert_eq!(app.input.take(), "keep draft");
-    let main = app.thread.unwrap();
 
     enter(&mut app, "/back").await;
-    client.set_auto_approve(id, false).await.unwrap();
+    client
+        .set_thread_approval(main, celeste_client::ApprovalMode::Ask)
+        .await
+        .unwrap();
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert_eq!(app.thread, Some(main));
-    assert!(!app.auto_approve());
+    assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
 
     enter(&mut app, "/threads").await;
-    client.set_auto_approve(id, true).await.unwrap();
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert_ne!(app.thread, Some(main));
-    assert!(app.auto_approve());
+    assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
 
     enter(&mut app, "/threads").await;
-    client.set_auto_approve(id, false).await.unwrap();
+    client
+        .set_thread_approval(main, celeste_client::ApprovalMode::Yolo)
+        .await
+        .unwrap();
     app.handle(key(KeyCode::Up)).await.unwrap();
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert_eq!(app.thread, Some(main));
-    assert!(!app.auto_approve());
+    assert_eq!(app.approval(), celeste_client::ApprovalMode::Yolo);
 
     app.disconnected("offline".into());
-    client.set_auto_approve(id, true).await.unwrap();
+    client
+        .set_thread_approval(main, celeste_client::ApprovalMode::Ask)
+        .await
+        .unwrap();
     app.reconnect(client).await.unwrap();
     assert_eq!(app.thread, Some(main));
-    assert!(app.auto_approve());
+    assert_eq!(app.approval(), celeste_client::ApprovalMode::Ask);
     server.abort();
 }
 
@@ -2040,7 +2083,6 @@ fn live_events_replace_deltas_and_update_authoritative_settings() {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "New session".into(),
-        auto_approve: false,
     });
     app.thread = Some(ThreadId(1));
     let event = |kind| ServerEvent::Agent(AgentEvent::new(ThreadId(1), kind));
@@ -2085,7 +2127,6 @@ async fn pending_status_does_not_pause_stream_or_composer() {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "Session".into(),
-        auto_approve: false,
     });
     app.thread = Some(ThreadId(9));
     let delta = |text: &str| {
@@ -2184,7 +2225,6 @@ async fn compact_list_keeps_terminal_background_and_inline_commands() {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "Review notes".into(),
-        auto_approve: false,
     });
     type_text(&mut app, "abc").await;
     app.handle(Event::Paste("hello".into())).await.unwrap();
@@ -2223,7 +2263,6 @@ async fn deletion_dialog_matches_approval_controls_and_can_be_cancelled() {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "Review notes".into(),
-        auto_approve: false,
     });
     type_text(&mut app, "d").await;
     let screen = render(&mut app, 80, 20);
@@ -2558,7 +2597,6 @@ async fn deletion_dialog_groups_sections_and_drops_gaps_when_tight() {
         workspace_id: app.workspace.id,
         main_thread_id: None,
         title: "Review notes".into(),
-        auto_approve: false,
     });
     type_text(&mut app, "d").await;
     let screen = render(&mut app, 80, 20);
@@ -2581,7 +2619,7 @@ async fn deletion_dialog_groups_sections_and_drops_gaps_when_tight() {
         id: ThreadId(2),
         title: "Notes".into(),
     });
-    let screen = render(&mut app, 60, 14);
+    let screen = render(&mut app, 60, 12);
     let inner: Vec<&str> = screen.lines().filter_map(dialog_row).collect();
     let at = |needle: &str| {
         inner

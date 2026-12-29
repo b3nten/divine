@@ -88,30 +88,45 @@ impl SpawnSpec {
 // behind the exact same allowlist used to advertise capabilities.
 struct Restricted {
     parent: Arc<dyn ToolExecutor>,
-    specs: Vec<ToolSpec>,
+    allow: Option<Vec<String>>,
     label: Option<String>,
     questions: Option<Parent>,
+}
+
+fn ask_parent_spec() -> ToolSpec {
+    ToolSpec {
+        name: "ask_parent".into(),
+        description: "Pause for a reply from the parent agent when missing context or a decision blocks your task. Investigate the workspace first. Ask a specific question; this does not contact the user.".into(),
+        schema: serde_json::json!({"type":"object", "properties":{"question":{"type":"string"}}, "required":["question"], "additionalProperties":false}),
+    }
 }
 
 #[async_trait::async_trait]
 impl ToolExecutor for Restricted {
     fn specs(&self) -> Vec<ToolSpec> {
-        self.specs.clone()
+        let mut specs = self.parent.specs();
+        if let Some(allow) = &self.allow {
+            specs.retain(|s| allow.iter().any(|name| name == &s.name));
+        }
+        if self.questions.is_some() {
+            specs.push(ask_parent_spec());
+        }
+        specs
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolResult {
-        if !self.specs.iter().any(|s| s.name == call.name) {
+        if call.name == "ask_parent"
+            && let Some(parent) = &self.questions
+        {
+            return ToolResult::new(&call.id, &call.name, parent.ask(call).await);
+        }
+        if !self.specs().iter().any(|s| s.name == call.name) {
             return ToolResult::denied(
                 &call.id,
                 &call.name,
                 DeniedBy::Policy,
                 "tool not delegated to this agent",
             );
-        }
-        if call.name == "ask_parent"
-            && let Some(parent) = &self.questions
-        {
-            return ToolResult::new(&call.id, &call.name, parent.ask(call).await);
         }
         let mut ctx = ctx.clone();
         ctx.subagent.clone_from(&self.label);
@@ -257,7 +272,7 @@ impl Supervisor {
         if agent.cancel.is_cancelled() {
             return Err("parent stopped".into());
         }
-        let mut specs = agent.tools.specs();
+        let specs = agent.tools.specs();
         if agent.worker_tools {
             // A worker with no effort configured uses its provider's default.
             agent.request.reasoning = None;
@@ -265,17 +280,16 @@ impl Supervisor {
         }
         let allow = if let Some(definition) = role {
             definition.configure(&mut agent)?;
-            definition.tools.as_ref()
+            definition.tools.clone()
         } else {
-            Some(&spec.tools)
+            Some(spec.tools)
         };
-        if let Some(names) = allow {
+        if let Some(names) = &allow {
             for name in names {
                 if !specs.iter().any(|s| s.name == *name) {
                     return Err(format!("parent has no tool {name:?}"));
                 }
             }
-            specs.retain(|s| names.contains(&s.name));
         }
         if let Some(system) = spec.system {
             agent.request.system = Some(system);
@@ -299,18 +313,14 @@ impl Supervisor {
         }
         let child = reg.next;
         reg.next = child.following();
-        let questions = (reg.template.worker_tools && role.is_some()).then(|| {
-            specs.push(ToolSpec {
-                name: "ask_parent".into(),
-                description: "Pause for a reply from the parent agent when missing context or a decision blocks your task. Investigate the workspace first. Ask a specific question; this does not contact the user.".into(),
-                schema: serde_json::json!({"type":"object", "properties":{"question":{"type":"string"}}, "required":["question"], "additionalProperties":false}),
-            });
-            Parent { child, news: self.news.clone() }
+        let questions = (reg.template.worker_tools && role.is_some()).then(|| Parent {
+            child,
+            news: self.news.clone(),
         });
         agent.tools = Arc::new(Restricted {
             questions,
             parent: agent.tools,
-            specs,
+            allow,
             label: role.map(|r| format!("{} ({})", alias(child), r.name)),
         });
         agent.cancel = agent.cancel.child();
