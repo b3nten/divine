@@ -161,6 +161,53 @@ if (!player.IsAlive()) Host.Log("Player died!");
 - `players.remove(player)?` returns the owned value and invalidates all aliases. Access through stale or foreign handles fails even if Rust has reused the slot. Without explicit removal, the object lives until the last store owner drops, including host and plugin snapshots. C# garbage collection doesn't remove Rust objects.
 - Reload doesn't undo Rust-side mutations, including calls made during a startup that later throws. These handles are for **trusted** scripts, not access control. See the [object contract](managed/objects.md) for details.
 
+## Zero-copy batches
+
+`cargo run --example batch` updates 100,000 positions with one call. [The Rust host](examples/batch/main.rs) owns both arrays. The [C# script](examples/batch/Movement.cs) gets a writable `Span<Position>`, a `ReadOnlySpan<Velocity>` and a `float` time step. There's no per-row marshaling. The host still sends a small request containing the export name and layout descriptors.
+
+```rust
+use rust_cs::{CSharp, CSharpPod};
+
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct Position { pub x: f32, pub y: f32 }
+
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct Velocity { pub x: f32, pub y: f32 }
+
+let mut cs = CSharp::new();
+cs.register_pod::<Position>()?;
+cs.register_pod::<Velocity>()?;
+let mut game = cs.load("examples/batch")?;
+let mut positions = vec![Position { x: 1., y: 2. }; 100_000];
+let velocities = vec![Velocity { x: 60., y: -30. }; positions.len()];
+// SAFETY: this trusted script obeys both borrows and retains no pointers.
+unsafe { game.call_batch("move_batch", &mut positions, &velocities, 1. / 60.)? };
+```
+
+```csharp
+using RustCS;
+
+Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =>
+{
+    for (int i = 0; i < positions.Length; i++)
+    {
+        positions[i].X += velocities[i].X * dt;
+        positions[i].Y += velocities[i].Y * dt;
+    }
+});
+```
+
+- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]`, and public fields of `i32`, `u32`, `i64`, `u64`, `f32` or `f64` only. The derive rejects padding, packed layouts, special alignment and invalid bit patterns such as `bool`. Ordinary `Plugin::call` still passes these structs by value.
+- This first batch shape requires equal-length contiguous columns, at most `i32::MAX` bytes each. Their strides may differ. Rust generates explicit offsets and size; the bridge checks the CLR layout at registration and compares both descriptors before building spans. See the [batch ABI](managed/batches.md).
+- **Safety:** `call_batch` is `unsafe` because Rust cannot enforce how foreign code uses borrowed memory. Only run trusted handlers (including reloaded code) that use the spans synchronously, stay in bounds, never retain pointers, never mutate the read-only input, and don't access the writable column through other aliases or callbacks. An exception returns an error **without rolling back writes**.
+- `cargo run --example batch -- --generate` emits the optional editor project and layout-aware stubs.
+
+### Movement benchmark
+
+Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks equivalent results for native Rust, per-row `Plugin::call` and one `call_batch` on the same input. It reports median nanoseconds per row after warmup, excluding startup and input setup. Multiply by the entity count to get the time for one full update. These are repeated updates of contiguous arrays, **not** a frame-time prediction: no ECS query, gathering, change tracking, scheduling or rendering is included.
+
 ## Optional editor setup
 
 `cargo run -- --generate examples/gameplay` generates `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` for the built-in host. For custom functions, **generate from the application's registry** after registration: `cs.generate_project("scripts")?`. Try `cargo run --example interop -- --generate` for the combat project's full API.
@@ -190,6 +237,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
+The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. A future Bevy adapter still needs to establish query access, contiguous ranges and change detection.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT, Bevy bindings and managed DLL input are not implemented here.
