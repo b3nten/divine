@@ -17,7 +17,21 @@ namespace RustCS.Ecs
     {
         public ref T Value => throw new global::System.NotSupportedException();
     }
-    public enum Schedule { Startup, Update }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class BeforeAttribute : global::System.Attribute
+    {
+        public string Target { get; }
+        public BeforeAttribute(string target) => Target = target;
+    }
+
+    [global::System.AttributeUsage(global::System.AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class AfterAttribute : global::System.Attribute
+    {
+        public string Target { get; }
+        public AfterAttribute(string target) => Target = target;
+    }
+
+    public enum Schedule { Startup, Update, PreUpdate, FixedUpdate, PostUpdate }
     [global::System.AttributeUsage(global::System.AttributeTargets.Method)]
     public sealed class SystemAttribute : global::System.Attribute
     {

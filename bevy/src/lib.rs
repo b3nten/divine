@@ -16,7 +16,7 @@ pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};
 
-/// Time in seconds passed to scripts on this Update. Defaults to a 60 Hz step.
+/// Non-fixed script step in seconds. Defaults to 60 Hz. FixedUpdate uses Bevy fixed time.
 #[derive(Resource, Debug, Clone, Copy)]
 pub struct ScriptDelta(pub f32);
 
@@ -27,7 +27,7 @@ impl Default for ScriptDelta {
 }
 
 /// Copy Bevy's virtual time step into scripts. With `DefaultPlugins`, order
-/// this system `.before(CSharpUpdate)` to respect Bevy pause and time scaling.
+/// this system in `PreUpdate` with `.before(CSharpUpdate)` to respect Bevy pause and time scaling.
 #[cfg(feature = "graphics")]
 pub fn sync_script_delta(clock: Res<bevy::prelude::Time>, mut delta: ResMut<ScriptDelta>) {
     delta.0 = clock.delta_secs();

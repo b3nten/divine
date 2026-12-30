@@ -25,7 +25,16 @@ pub(crate) struct Field {
     pub offset: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Phase {
+    PreUpdate,
+    FixedUpdate,
+    Update,
+    PostUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct System {
+    pub phase: Phase,
     pub name: String,
     pub columns: Option<Columns>,
     pub resources: Vec<ResourceAccess>,
@@ -77,7 +86,13 @@ impl Manifest {
                     &mut components
                 };
                 map.insert(name, schema);
-            } else if let Some(rest) = line.strip_prefix("U\t") {
+            } else if let Some((tag @ ("P" | "F" | "U" | "L"), rest)) = line.split_once('\t') {
+                let phase = match tag {
+                    "P" => Phase::PreUpdate,
+                    "F" => Phase::FixedUpdate,
+                    "U" => Phase::Update,
+                    _ => Phase::PostUpdate,
+                };
                 systems_started = true;
                 let f: Vec<&str> = rest.split('\t').collect();
                 ensure!(f.len() >= 3 => "manifest: expected U, name and two column fields");
@@ -98,7 +113,8 @@ impl Manifest {
                 let mut seen = BTreeSet::new();
                 let args = &f[3..];
                 let args = args.strip_suffix(&["T"]).unwrap_or(args);
-                for arg in args {
+                let standalone = columns.is_none() && args == ["V"];
+                for arg in args.iter().filter(|_| !standalone) {
                     let Some(resource) = arg.strip_prefix(['+', '-']) else {
                         bail!("manifest: expected U resource access, got {arg:?}");
                     };
@@ -109,18 +125,19 @@ impl Manifest {
                         mutable: arg.starts_with('+'),
                     });
                 }
-                ensure!(!accesses.is_empty() || (columns.is_some() && f.len() == 3) => "missing resource access");
+                ensure!(standalone || !accesses.is_empty() || (columns.is_some() && f.len() == 3) => "missing resource access");
                 ensure!(names.insert(name.to_owned()) => "duplicate system {name:?}");
                 systems.push(System {
+                    phase,
                     name: name.to_owned(),
                     columns,
                     resources: accesses,
                 });
             } else {
-                bail!("manifest: expected a C, N, R or U line");
+                bail!("manifest: expected a C, N, R or U/P/F/L line");
             }
         }
-        ensure!(!components.is_empty() || !resources.is_empty() => "manifest: at least one component or resource");
+        ensure!(!components.is_empty() || !resources.is_empty() || !systems.is_empty() => "manifest: at least one component or resource");
         Ok(Self {
             components,
             resources,

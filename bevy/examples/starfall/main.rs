@@ -127,7 +127,7 @@ mod graphics {
         .add_systems(Startup, |mut commands: Commands| {
             commands.spawn(Camera2d);
         })
-        .add_systems(Update, (input, sync_script_delta).before(CSharpUpdate))
+        .add_systems(PreUpdate, (input, sync_script_delta).before(CSharpUpdate))
         .add_systems(Update, present.after(CSharpUpdate))
         .run();
     }

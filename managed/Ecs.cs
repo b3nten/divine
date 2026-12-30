@@ -39,10 +39,27 @@ namespace RustCS.Ecs
         public ref T Value => ref data[0];
     }
 
+    [global::System.AttributeUsage(global::System.AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class BeforeAttribute : global::System.Attribute
+    {
+        public string Target { get; }
+        public BeforeAttribute(string target) => Target = target;
+    }
+
+    [global::System.AttributeUsage(global::System.AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class AfterAttribute : global::System.Attribute
+    {
+        public string Target { get; }
+        public AfterAttribute(string target) => Target = target;
+    }
+
     public enum Schedule
     {
         Startup,
         Update,
+        PreUpdate,
+        FixedUpdate,
+        PostUpdate,
     }
 
     [AttributeUsage(AttributeTargets.Method, Inherited = false, AllowMultiple = false)]
@@ -229,6 +246,50 @@ namespace RustCS
         [ThreadStatic] private static SpawnCollector? spawnCollector;
         [ThreadStatic] private static CommandCollector? commandCollector;
 
+        // Resolve dependencies before invoking any startup callbacks. A sorted
+        // ready set preserves the previous ordinal order for independent methods.
+        private sealed record Scheduled(string Key, Schedule Phase, MethodInfo Method);
+
+        private static IEnumerable<Scheduled> OrderSystems(Dictionary<string, Scheduled> systems)
+        {
+            var edges = systems.Keys.ToDictionary(k => k, _ => new HashSet<string>());
+            var incoming = systems.Keys.ToDictionary(k => k, _ => 0);
+            foreach (var item in systems.Values)
+            {
+                void Add(string target, bool before)
+                {
+                    if (string.IsNullOrWhiteSpace(target))
+                        throw new ArgumentException($"Empty dependency on system '{item.Key}'.");
+                    if (!systems.TryGetValue(target, out var other) &&
+                        !systems.TryGetValue($"{item.Method.DeclaringType!.FullName}.{target}", out other))
+                    {
+                        var matches = systems.Values.Where(s => s.Method.Name == target).ToArray();
+                        if (matches.Length != 1)
+                            throw new ArgumentException($"System '{item.Key}' has {(matches.Length == 0 ? "unknown" : "ambiguous")} dependency '{target}'.");
+                        other = matches[0];
+                    }
+                    if (other.Phase != item.Phase)
+                        throw new ArgumentException($"Systems '{item.Key}' and '{other.Key}' belong to different schedules.");
+                    var (from, to) = before ? (item.Key, other.Key) : (other.Key, item.Key);
+                    if (edges[from].Add(to)) incoming[to]++;
+                }
+                foreach (var attr in item.Method.GetCustomAttributes<BeforeAttribute>()) Add(attr.Target, true);
+                foreach (var attr in item.Method.GetCustomAttributes<AfterAttribute>()) Add(attr.Target, false);
+            }
+            var ready = new SortedSet<string>(systems.Keys.Where(k => incoming[k] == 0), StringComparer.Ordinal);
+            while (ready.Count != 0)
+            {
+                string key = ready.Min!;
+                ready.Remove(key);
+                yield return systems[key];
+                foreach (string next in edges[key])
+                    if (--incoming[next] == 0) ready.Add(next);
+            }
+            var blocked = systems.Keys.Where(k => incoming[k] != 0).ToArray();
+            if (blocked.Length != 0)
+                throw new ArgumentException($"System dependency cycle blocks {string.Join(", ", blocked)}.");
+        }
+
         internal static void RegisterEcs(Assembly assembly)
         {
             ArgumentNullException.ThrowIfNull(assembly);
@@ -253,9 +314,7 @@ namespace RustCS
                     throw new ArgumentException($"Duplicate component or resource name '{component.Name}'.");
                 (resource ? resources : byType).Add(type, component);
             }
-            var updates = new List<EcsUpdate>();
-            var startups = new List<(string Key, Action Callback)>();
-            var systemKeys = new HashSet<string>(StringComparer.Ordinal);
+            var systems = new Dictionary<string, Scheduled>(StringComparer.Ordinal);
             foreach (var type in types)
             {
                 var methods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static |
@@ -264,9 +323,14 @@ namespace RustCS
                 foreach (var method in methods)
                 {
                     var attribute = method.GetCustomAttribute<SystemAttribute>(inherit: false);
-                    if (attribute == null) continue;
+                    if (attribute == null)
+                    {
+                        if (method.IsDefined(typeof(BeforeAttribute)) || method.IsDefined(typeof(AfterAttribute)))
+                            throw new ArgumentException($"Ordering on '{method.Name}' requires [System].");
+                        continue;
+                    }
                     string key = $"{type.FullName ?? type.Name}.{method.Name}";
-                    if (!systemKeys.Add(key)) throw new ArgumentException($"Duplicate system name '{key}'.");
+                    if (!systems.TryAdd(key, new Scheduled(key, attribute.Schedule, method))) throw new ArgumentException($"Duplicate system name '{key}'.");
                     if (type.IsGenericType || type.ContainsGenericParameters || type.IsByRefLike)
                         throw new ArgumentException($"System '{key}' declaring type '{type}' must be a non-generic, non-ref-like type.");
                     if (method.IsGenericMethod || method.ContainsGenericParameters)
@@ -278,35 +342,35 @@ namespace RustCS
                         throw new ArgumentException($"System '{key}' must be callable as a managed method with fixed parameters.");
                     if (method.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false))
                         throw new ArgumentException($"System '{key}' must be synchronous.");
-                    var parameters = method.GetParameters();
-                    switch (attribute.Schedule)
-                    {
-                        case Schedule.Startup:
-                            if (parameters.Length != 0)
-                                throw new ArgumentException($"Startup system '{key}' must take no parameters.");
-                            startups.Add((key, (Action)method.CreateDelegate(typeof(Action))));
-                            break;
-                        case Schedule.Update:
-                            updates.Add(ParseUpdateSystem(key, method, parameters, byType, resources));
-                            break;
-                        default:
-                            throw new ArgumentException($"System '{key}' has unsupported schedule '{attribute.Schedule}'.");
-                    }
                 }
             }
-            updates.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
-            startups.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            var startups = new List<Action>();
             var manifest = new StringBuilder();
             foreach (var component in byName.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
                 manifest.Append(resources.ContainsKey(component.Type) ? "R\t" : component.Native ? "N\t" : "C\t")
                     .Append(component.Descriptor).Append('\n');
-            foreach (var update in updates)
+            foreach (var item in OrderSystems(systems))
             {
-                manifest.Append("U\t").Append(update.Key).Append('\t')
+                var parameters = item.Method.GetParameters();
+                if (item.Phase == Schedule.Startup)
+                {
+                    if (parameters.Length != 0)
+                        throw new ArgumentException($"Startup system '{item.Key}' must take no parameters.");
+                    startups.Add(item.Method.CreateDelegate<Action>());
+                    continue;
+                }
+                char phase = item.Phase switch {
+                    Schedule.PreUpdate => 'P', Schedule.FixedUpdate => 'F',
+                    Schedule.Update => 'U', Schedule.PostUpdate => 'L',
+                    _ => throw new ArgumentException($"System '{item.Key}' has unsupported schedule '{item.Phase}'."),
+                };
+                var update = ParseUpdateSystem(item.Key, item.Method, parameters, byType, resources);
+                manifest.Append(phase).Append('\t').Append(update.Key).Append('\t')
                     .Append(update.Writable?.Name).Append('\t').Append(update.Readable?.Name);
                 foreach (var (mode, schema) in update.Resources)
                     manifest.Append('\t').Append(mode).Append(schema.Name);
-                if (update.Resources.Count != 0 && update.HasTime) manifest.Append("\tT");
+                if (update.Resources.Count == 0 && update.Writable == null) manifest.Append("\tV");
+                if ((update.Resources.Count != 0 || update.Writable == null) && update.HasTime) manifest.Append("\tT");
                 manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
@@ -315,7 +379,7 @@ namespace RustCS
             plugin.Ecs = new EcsState
             {
                 Manifest = ScriptHost.Utf8.GetBytes(manifest.ToString()),
-                Startups = startups.Select(s => s.Callback).ToList(),
+                Startups = startups,
                 Components = byType,
                 Resources = resources,
             };
@@ -346,8 +410,6 @@ namespace RustCS
                 }
                 else throw new ArgumentException($"Update system '{key}' must take unique Query, Time or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
             }
-            if (update.Resources.Count == 0 && (queryType == null || !update.HasTime))
-                throw new ArgumentException($"Update system '{key}' must take (Query<Write<W>, Read<R>>, Time) or resource parameters.");
             if (queryType == null) return update;
             var args = queryType.GetGenericArguments();
             if (!args[0].IsGenericType || args[0].GetGenericTypeDefinition() != typeof(Write<>)

@@ -16,6 +16,7 @@ bevy = { version = "0.20.1", optional = true, default-features = false, features
 rust-cs = { path = ".." }
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_time = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_transform = { version = "0.20.1", default-features = false, features = ["std", "bevy-support"] }
 
 [dev-dependencies]

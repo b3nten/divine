@@ -225,6 +225,34 @@ Move with **A/D** or **←/→**, catch gold, avoid pink. **Space** restarts aft
 
 [Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides the input axis, restart key, frame time, window title and a `Visual` component for drawing. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
 
+### System schedules and dependencies
+
+Use the same schedule names as Bevy. For example, movement can precede collision detection regardless of method names.
+
+```csharp
+using RustCS.Ecs;
+
+public static class Gameplay
+{
+    [System(Schedule.PreUpdate)]
+    public static void Input() { }
+
+    [System(Schedule.FixedUpdate)]
+    public static void Move(Time step) { }
+
+    [System(Schedule.FixedUpdate), After(nameof(Move))]
+    public static void Collide() { }
+
+    [System(Schedule.PostUpdate)]
+    public static void Present() { }
+}
+```
+
+- Startup methods run once at initial script load. Each frame runs `PreUpdate`, zero or more `FixedUpdate` steps, `Update` and `PostUpdate`. All phases share one managed instance. Use `.before(CSharpUpdate)` or `.after(CSharpUpdate)` in the corresponding Bevy schedule to order Rust systems.
+- Bevy's `TimePlugin` drives fixed steps and supplies `Time<Fixed>`. It is part of `DefaultPlugins`. In a headless app use `app.add_plugins(bevy_time::TimePlugin)` and optionally insert `bevy_time::TimeUpdateStrategy::FixedTimesteps(1)` for deterministic steps. Other schedules use `ScriptDelta`. Run `sync_script_delta` before `CSharpUpdate` in `PreUpdate` when using the graphics feature.
+- Repeat `[Before(nameof(Target))]` or `[After(nameof(Target))]` to order methods within one schedule, including startup. Names resolve locally first, then across the script if unique. Use a fully qualified method name such as `[After("Game.Physics.Move")]` to disambiguate. Missing, ambiguous, cross-schedule and cyclic dependencies fail discovery. Ready systems run in ordinal fully qualified name order.
+- Methods without queries run once per schedule invocation and can take just `Time` or no parameters. Commands flush at the end of each invocation, so the next phase or fixed step sees them. A thrown exception discards that invocation's queued commands and skips subsequent dynamic work for the frame. Reload is checked once in `PreUpdate`. Changing a running system's phase or resolved order requires a restart.
+
 ### C# resources
 
 Use a resource for one shared value per world. This script works on its own with `DynamicPlugin::load`, even with no gameplay entities.
@@ -253,7 +281,7 @@ public static class Game
 ```
 
 - Declare flat numeric structs with the same [layout rules as components](#c-declared-components-and-automatic-systems). Use distinct names across resources and components. Initialize each resource exactly once during startup with `Commands.InsertResource`. Use `ResMut<T>` to update it later.
-- A resource system runs once per frame. Adding a `Query<Write<W>, Read<R>>` makes it run once per nonempty matching table instead. Resource parameters can appear in any order, each type at most once. `Time` is optional when using resources.
+- A resource system runs once per schedule invocation. Adding a `Query<Write<W>, Read<R>>` makes it run once per nonempty matching table instead. Resource parameters can appear in any order, each type at most once. `Time` is optional when using resources.
 - `Res<T>.Value` returns a read-only reference. `ResMut<T>.Value` returns a writable reference. Both borrow Bevy storage only for the current call. Taking mutable access marks the resource changed, even if the method throws. An empty query leaves ticks untouched. Row and batch counters measure table work only.
 - Compatible reloads keep values and skip startup. A changed resource schema or access mode rejects the candidate and keeps the live script running. Missing resources produce a `ScriptReport` error.
 
@@ -309,7 +337,7 @@ public static class Gameplay
 - `register_native::<T>()` requires a mutable table-stored `Component + CSharpPod`. It uses Bevy's actual ID and column, not a copy. Same-name declarations, unbound native schemas and incompatible layouts are rejected. Do **not** redeclare native types in C#.
 - `register_transform()` stages **local translation only** as `X/Y/Z` in a reusable buffer. It never casts Bevy's memory layout. Writes, including those before a throw, are applied back to the original transforms, preserving rotation and scale. Newly spawned transforms use Bevy defaults for those fields. `GlobalTransform` propagation requires the usual Bevy transform plugin.
 - `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
-- Commands flush in issue order **after all dynamic systems finish**, so no tables move while a script is borrowing them. A failing update discards the frame's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
+- Commands flush in issue order **after all dynamic systems in that schedule invocation finish**, so no tables move while a script is borrowing them. A failing update discards the current invocation's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
 ### C#-declared components and automatic systems
 
@@ -338,7 +366,7 @@ In this mode use declarations rather than a `Main` or top-level code. The adapte
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - `[System(Schedule.Update)]` without resource parameters takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. The two types must be distinct, registered columns (script-defined or explicitly bound native types). The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
-- This first dynamic adapter uses **one exclusive system** in `CSharpUpdate` per app, with methods in ordinal fully qualified name order. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
+- The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 
 ### Rust-declared components and explicit batch exports

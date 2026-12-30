@@ -2,10 +2,10 @@
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport, install_resources,
-    manifest::{self, Command, Manifest, Schema, Spawn, Startup},
+    manifest::{self, Command, Manifest, Phase, Schema, Spawn, Startup},
     native::{Native, Transform},
 };
-use bevy_app::{App, Plugin, Update};
+use bevy_app::{App, FixedUpdate, Plugin, PostUpdate, PreUpdate, Update};
 use bevy_ecs::{
     component::{ComponentCloneBehavior, ComponentDescriptor, ComponentId, StorageType},
     prelude::*,
@@ -14,10 +14,16 @@ use bevy_ecs::{
     resource::IsResource,
     world::{EntityWorldMut, WorldId, unsafe_world_cell::UnsafeWorldCell},
 };
+use bevy_time::{Fixed, Time};
 use bevy_transform::components::Transform as BevyTransform;
 use rust_cs::{CSharp, DynamicBatch, Error};
 use std::{
-    any::TypeId, collections::BTreeMap, mem::MaybeUninit, path::Path, ptr::NonNull, sync::Mutex,
+    any::TypeId,
+    collections::BTreeMap,
+    mem::MaybeUninit,
+    path::Path,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -357,7 +363,7 @@ impl Plugin for DynamicPlugin {
     fn build(&self, app: &mut App) {
         let Loaded {
             native,
-            mut script,
+            script,
             manifest,
             batches,
             startup,
@@ -400,6 +406,7 @@ impl Plugin for DynamicPlugin {
                 })
                 .collect();
             systems.push(DynamicSystem {
+                phase: system.phase,
                 name: system.name,
                 columns,
                 batch,
@@ -413,22 +420,68 @@ impl Plugin for DynamicPlugin {
         // Retain the original validated schema-to-ID mapping privately. User
         // resources may be removed or replaced, even from another world.
         world.insert_resource(components.clone());
-        let mut first = true;
-        // One exclusive system for now: runtime IDs cannot be represented by
-        // the typed adapter's static Query parameter. Run methods in manifest order.
-        let run = move |world: &mut World| {
-            assert_eq!(
-                world.id(),
-                components.world,
-                "script bound to a different world"
-            );
-            let dt = world.resource::<ScriptDelta>().0;
+        // Share one managed instance across the exclusive phase runners.
+        let has = |phase| systems.iter().any(|s| s.phase == phase);
+        let fixed = has(Phase::FixedUpdate);
+        let update = has(Phase::Update);
+        let post = has(Phase::PostUpdate);
+        let runtime = Arc::new(Mutex::new(Runtime {
+            components,
+            systems,
+            script,
+            watch,
+            first: true,
+            failed: false,
+        }));
+        let run = |phase: Phase| {
+            let runtime = runtime.clone();
+            move |world: &mut World| runtime.lock().unwrap().run(world, &phase)
+        };
+        app.add_systems(PreUpdate, run(Phase::PreUpdate).in_set(CSharpUpdate));
+        if fixed {
+            app.add_systems(FixedUpdate, run(Phase::FixedUpdate).in_set(CSharpUpdate));
+        }
+        if update {
+            app.add_systems(Update, run(Phase::Update).in_set(CSharpUpdate));
+        }
+        if post {
+            app.add_systems(PostUpdate, run(Phase::PostUpdate).in_set(CSharpUpdate));
+        }
+    }
+}
+
+struct Runtime {
+    components: ScriptComponents,
+    systems: Vec<DynamicSystem>,
+    script: rust_cs::Plugin,
+    watch: bool,
+    first: bool,
+    failed: bool,
+}
+
+impl Runtime {
+    fn run(&mut self, world: &mut World, phase: &Phase) {
+        let Self {
+            script,
+            systems,
+            components,
+            watch,
+            first,
+            failed,
+        } = self;
+        assert_eq!(
+            world.id(),
+            components.world,
+            "script bound to a different world"
+        );
+        if *phase == Phase::PreUpdate {
+            *failed = false;
             let mut report = world.resource_mut::<ScriptReport>();
-            if first {
+            if *first {
                 report.logs.extend_from_slice(script.logs());
-                first = false;
+                *first = false;
             }
-            if watch {
+            if *watch {
                 match script.poll_reload() {
                     Ok(true) => {
                         report.reloaded = true;
@@ -438,35 +491,38 @@ impl Plugin for DynamicPlugin {
                     Err(error) => report.errors.push(format!("ECS reload: {error}")),
                 }
             }
-            let mut frame = ScriptReport::default();
-            let mut pending = Vec::new();
-            for system in &mut systems {
-                if let Err(err) = system.run(
-                    world,
-                    &mut script,
-                    dt,
-                    &mut frame,
-                    &mut pending,
-                    &components,
-                ) {
-                    frame.errors.push(format!("{}: {err}", system.name));
-                    pending.clear();
-                    break;
-                }
-            }
-            // Only now may Bevy move entities or reallocate table storage.
-            for command in pending {
-                if let Err(err) = components.apply(world, command) {
-                    frame.errors.push(err.to_string());
-                }
-            }
-            let mut report = world.resource_mut::<ScriptReport>();
-            report.batches += frame.batches;
-            report.rows += frame.rows;
-            report.logs.extend(frame.logs);
-            report.errors.extend(frame.errors);
+        }
+        if *failed {
+            return;
+        }
+        let dt = if *phase == Phase::FixedUpdate
+            && let Some(clock) = world.get_resource::<Time<Fixed>>()
+        {
+            clock.timestep().as_secs_f32()
+        } else {
+            world.resource::<ScriptDelta>().0
         };
-        app.add_systems(Update, run.in_set(CSharpUpdate));
+        let mut frame = ScriptReport::default();
+        let mut pending = Vec::new();
+        for system in systems.iter_mut().filter(|s| s.phase == *phase) {
+            if let Err(err) = system.run(world, script, dt, &mut frame, &mut pending, components) {
+                frame.errors.push(format!("{}: {err}", system.name));
+                pending.clear();
+                *failed = true;
+                break;
+            }
+        }
+        // Only now may Bevy move entities or reallocate table storage.
+        for command in pending {
+            if let Err(err) = components.apply(world, command) {
+                frame.errors.push(err.to_string());
+            }
+        }
+        let mut report = world.resource_mut::<ScriptReport>();
+        report.batches += frame.batches;
+        report.rows += frame.rows;
+        report.logs.extend(frame.logs);
+        report.errors.extend(frame.errors);
     }
 }
 
@@ -516,6 +572,7 @@ unsafe fn borrow_resources(
 }
 
 struct DynamicSystem {
+    phase: Phase,
     name: String,
     columns: Option<TableQuery>,
     batch: DynamicBatch,

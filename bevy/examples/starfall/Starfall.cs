@@ -51,8 +51,8 @@ public static class Starfall
         Commands.Spawn(At(0, Ground, 2), Rect(5, 17, 0x719DFFFF), new Wing { Dy = -12 });
     }
 
-    [System(Schedule.Update)]
-    public static void A_Begin(ResMut<GameState> state, Time time)
+    [System(Schedule.PreUpdate)]
+    public static void Begin(ResMut<GameState> state, Time time)
     {
         ref var game = ref state.Value;
         game.Clearing = 0;
@@ -62,7 +62,7 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void A_Pilot(Query<Write<Transform>, Read<Pilot>> query, ResMut<GameState> state, Time time)
+    public static void Pilot(Query<Write<Transform>, Read<Pilot>> query, ResMut<GameState> state, Time time)
     {
         ref var game = ref state.Value;
         if (game.Lives == 0) return;
@@ -84,7 +84,8 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void B_Fall(Query<Write<Transform>, Read<Velocity>> query, ResMut<GameState> state, Time time)
+    [After(nameof(Pilot))]
+    public static void Fall(Query<Write<Transform>, Read<Velocity>> query, ResMut<GameState> state, Time time)
     {
         ref var game = ref state.Value;
         foreach (var batch in query.Batches())
@@ -114,7 +115,8 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void C_Sparks(Query<Write<Transform>, Read<Spark>> query, Res<GameState> state, Time time)
+    [After(nameof(Fall))]
+    public static void Sparks(Query<Write<Transform>, Read<Spark>> query, Res<GameState> state, Time time)
     {
         ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
@@ -130,7 +132,8 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void D_Wings(Query<Write<Transform>, Read<Wing>> query, Res<GameState> state)
+    [After(nameof(Pilot))]
+    public static void Wings(Query<Write<Transform>, Read<Wing>> query, Res<GameState> state)
     {
         ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
@@ -146,7 +149,8 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void E_Status(Query<Write<Transform>, Read<Life>> query, Res<GameState> state)
+    [After(nameof(Fall))]
+    public static void Status(Query<Write<Transform>, Read<Life>> query, Res<GameState> state)
     {
         ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
@@ -158,7 +162,8 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void F_Title(Res<GameState> state)
+    [After(nameof(Status))]
+    public static void Title(Res<GameState> state)
     {
         ref readonly var game = ref state.Value;
         Host.Title(game.Lives == 0 ? $"STARFALL   /   {game.Score} points   /   SPACE to restart" :
