@@ -1,4 +1,4 @@
-# By-value struct contract (bridge v18)
+# By-value struct contract (bridge v19)
 
 `#[derive(rust_cs::CSharpType)]` on a named, nonempty non-generic struct with public named fields. Convert ASCII snake_case fields to PascalCase; type names ASCII UpperCamelCase. Scalar field types as for arguments, also nested derived structs. No pointer casts or layout assumptions. `CSharp::register_type::<T>()?` registers a root and nested types, idempotent for the same declaration. Function registration discovers all struct parameters/results recursively. Generated names live in RustCS. Conflicts are errors, never silently override a type. Runtime bindings and IDE stubs expose the same public mutable fields. No state migration or object identity.
 

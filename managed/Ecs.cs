@@ -133,11 +133,44 @@ namespace RustCS.Ecs
         public override string ToString() => id.ToString();
     }
 
+    /// A reusable component tree. With and WithChildren return new definitions.
+    public sealed class Prefab
+    {
+        internal readonly object[] Components;
+        internal readonly Prefab[] Children;
+
+        public Prefab(params object[] components) : this(components.ToArray(), Array.Empty<Prefab>()) { }
+
+        private Prefab(object[] components, Prefab[] children)
+        {
+            Components = components;
+            Children = children;
+        }
+
+        public Prefab With<T>(T component) where T : unmanaged
+        {
+            var next = Components.ToList();
+            int index = next.FindIndex(value => value is T);
+            if (index < 0) next.Add(component);
+            else next[index] = component;
+            return new Prefab(next.ToArray(), Children);
+        }
+
+        public Prefab WithChildren(params Prefab[] children)
+        {
+            if (children.Any(child => child == null)) throw new ArgumentNullException(nameof(children));
+            return new Prefab(Components, Children.Concat(children).ToArray());
+        }
+    }
+
     public static class Commands
     {
         public static void Trigger<T>(T value) where T : unmanaged => RustCS.Bridge.TriggerEvent(value);
         public static void InsertResource<T>(T value) where T : unmanaged => RustCS.Bridge.EcsInsertResource(value);
         public static void Spawn(params object[] components) => RustCS.Bridge.EcsSpawn(components);
+        public static void SpawnChild(Entity parent, params object[] components) => RustCS.Bridge.EcsSpawnChild(parent, components);
+        public static void SetParent(Entity child, Entity parent) => RustCS.Bridge.EcsParent(child, parent);
+        public static void RemoveParent(Entity child) => RustCS.Bridge.EcsParent(child, null);
         public static void Despawn(Entity entity) => RustCS.Bridge.EcsDespawn(entity);
         public static void Insert(Entity entity, params object[] components) => RustCS.Bridge.EcsInsert(entity, components);
         public static void Remove<T>(Entity entity) => RustCS.Bridge.EcsRemove<T>(entity);
@@ -943,6 +976,25 @@ namespace RustCS
                 throw new ArgumentException($"Duplicate startup resource '{typeof(T)}'.");
         }
 
+        // Encode the entire tree before queuing it. Ordinary leaf spawns retain
+        // the original component record. Branches start with -1 and child count.
+        private static byte[] EncodeTree(object[] values, Dictionary<Type, EcsComponent> known)
+        {
+            if (values is not [Prefab root]) return EncodeEntity(values, known, "Spawn");
+            void WriteNode(BinaryWriter writer, Prefab node, int depth)
+            {
+                if (depth > 64) throw new ArgumentException("Prefab exceeds 64 levels.");
+                if (node.Children.Length != 0)
+                {
+                    writer.Write(-1);
+                    writer.Write(node.Children.Length);
+                }
+                writer.Write(EncodeEntity(node.Components, known, "Spawn"));
+                foreach (var child in node.Children) WriteNode(writer, child, depth + 1);
+            }
+            return EncodeCommand(writer => WriteNode(writer, root, 1));
+        }
+
         internal static void EcsSpawn(object[] components)
         {
             if (commandCollector is { } commands)
@@ -950,13 +1002,36 @@ namespace RustCS
                 commands.Commands.Add(EncodeCommand(writer =>
                 {
                     writer.Write((byte)1);
-                    writer.Write(EncodeEntity(components, commands.Components, "Spawn"));
+                    writer.Write(EncodeTree(components, commands.Components));
                 }));
                 return;
             }
             var collector = spawnCollector
                 ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup or an ECS update system or observer.");
-            collector.Entities.Add(EncodeEntity(components, collector.State.Components, "Spawn"));
+            collector.Entities.Add(EncodeTree(components, collector.State.Components));
+        }
+
+        internal static void EcsSpawnChild(Entity parent, object[] components)
+        {
+            var collector = RequireUpdateCommands("SpawnChild");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)8);
+                writer.Write(EntityId(parent, "SpawnChild"));
+                writer.Write(EncodeTree(components, collector.Components));
+            }));
+        }
+
+        internal static void EcsParent(Entity child, Entity? parent)
+        {
+            string method = parent.HasValue ? "SetParent" : "RemoveParent";
+            var collector = RequireUpdateCommands(method);
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)(parent.HasValue ? 9 : 10));
+                writer.Write(EntityId(child, method));
+                if (parent.HasValue) writer.Write(EntityId(parent.Value, method));
+            }));
         }
 
         internal static void EcsDespawn(Entity entity)

@@ -261,6 +261,25 @@ Catch gold and avoid pink. Steer with **A/D**, **←/→**, a left mouse drag, t
 
 [Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides frame time, the window title and a `Visual` component for drawing. Starfall reads input and maps controls directly in C#. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
 
+### Prefabs and entity hierarchies
+
+A `Prefab` is a reusable C# component tree. `With(component)` adds or replaces a root component. `WithChildren(...)` appends children in order. Both return new definitions.
+
+```csharp
+var wheel = new Prefab(new Transform { Y = -12 });
+var car = new Prefab(new Transform()).WithChildren(
+    wheel.With(new Transform { X = -16, Y = -12 }),
+    wheel.With(new Transform { X = 16, Y = -12 }));
+Commands.Spawn(car);
+Commands.Spawn(car.With(new Transform { X = 100 }));
+```
+
+Use `Commands.Spawn(prefab)` at startup, during an update or in an observer. Registration and constructor checks cover the entire tree before spawning. Trees can be up to 64 levels deep. Component values are copied, so collection handles still alias the same storage. Construct fresh collections in a factory when each instance needs its own inventory. A cached C# prefab does not root shared handles during opt-in cleanup.
+
+During updates and in observers use `Commands.SpawnChild(parent, prefab)` or pass individual child components. Use `Commands.SetParent(child, parent)` and `Commands.RemoveParent(child)` to reparent and detach existing entities. These operations are deferred and keep local transforms. Bevy maintains `ChildOf` and `Children` and despawns descendants with their parent. Stale handles and cycles produce report errors.
+
+Call `builder.register_hierarchy()?` to add read-only `Parent.Entity` and `Children.Count` query views. Iterate `Query<Read<Parent>>` and compare each parent token to find its children. Entities without children lack the `Children` component. See [the hierarchy tests](bevy/tests/hierarchy.rs).
+
 ### Buffered messages
 
 In [Starfall](bevy/examples/starfall/Starfall.cs), collision detection writes a `Points` message. A separate system applies rewards before the title updates. Use the same pattern when several systems need to react independently.
@@ -791,7 +810,7 @@ app.update();
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates shared layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
 - Components are non-generic structs with public numeric fields (`int`, `uint`, `long`, `ulong`, `float`, `double`), [booleans](#boolean-flags), [entities](#entity-references), [shared strings](#shared-strings), [collections](#shared-collections), [asset handles](#asset-handles), [enums](#enums) or [nested values](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase component and field names and default sequential layout. Natural alignment gaps are supported around flags, enums and shared tokens. Keep CLR references, auto-properties and explicit packing out of shared layouts.
-- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
+- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates also support structural and hierarchy commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).

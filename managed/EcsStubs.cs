@@ -69,11 +69,20 @@ namespace RustCS.Ecs
         public float DeltaSeconds { get; }
         public Time(float deltaSeconds) => DeltaSeconds = deltaSeconds;
     }
+    public sealed class Prefab
+    {
+        public Prefab(params object[] components) { }
+        public Prefab With<T>(T component) where T : unmanaged => throw new global::System.NotSupportedException();
+        public Prefab WithChildren(params Prefab[] children) => throw new global::System.NotSupportedException();
+    }
     public static class Commands
     {
         public static void Trigger<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void InsertResource<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void Spawn(params object[] components) => throw new global::System.NotSupportedException();
+        public static void SpawnChild(Entity parent, params object[] components) => throw new global::System.NotSupportedException();
+        public static void SetParent(Entity child, Entity parent) => throw new global::System.NotSupportedException();
+        public static void RemoveParent(Entity child) => throw new global::System.NotSupportedException();
         public static void Despawn(Entity entity) => throw new global::System.NotSupportedException();
         public static void Insert(Entity entity, params object[] components) => throw new global::System.NotSupportedException();
         public static void Remove<T>(Entity entity) => throw new global::System.NotSupportedException();

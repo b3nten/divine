@@ -85,7 +85,9 @@ impl Mode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
-    Spawn(Spawn),
+    Spawn(Tree),
+    SpawnChild(u64, Tree),
+    Parent(u64, Option<u64>),
     Despawn(u64),
     Insert(u64, Spawn),
     Remove(u64, String),
@@ -297,7 +299,7 @@ impl Manifest {
         ensure!(entities <= r.len() / 4 => "entity count {entities} exceeds payload");
         let mut spawns = Vec::new();
         for _ in 0..entities {
-            spawns.push(entity(&mut r, &self.components)?);
+            spawns.push(tree(&mut r, &self.components, 1)?);
         }
         let required = self
             .resources
@@ -318,7 +320,7 @@ impl Manifest {
 }
 #[derive(Debug)]
 pub(crate) struct Startup {
-    pub spawns: Vec<Spawn>,
+    pub spawns: Vec<Tree>,
     pub resources: Spawn,
 }
 
@@ -338,7 +340,7 @@ pub(crate) fn commands(
     for _ in 0..count {
         let tag = take(&mut r, 1, "command tag")?[0];
         let command = match tag {
-            1 => Command::Spawn(entity(&mut r, schemas)?),
+            1 => Command::Spawn(tree(&mut r, schemas, 1)?),
             2 => Command::Despawn(entity_id(&mut r)?),
             3 => Command::Insert(entity_id(&mut r)?, entity(&mut r, schemas)?),
             4 => Command::Remove(entity_id(&mut r)?, component_name(&mut r, schemas)?),
@@ -355,6 +357,9 @@ pub(crate) fn commands(
                 let len = length(&mut r, "event length")?;
                 Command::Trigger(name.to_owned(), take(&mut r, len, "event")?.to_vec())
             }
+            8 => Command::SpawnChild(entity_id(&mut r)?, tree(&mut r, schemas, 1)?),
+            9 => Command::Parent(entity_id(&mut r)?, Some(entity_id(&mut r)?)),
+            10 => Command::Parent(entity_id(&mut r)?, None),
             _ => bail!("unknown command tag {tag}"),
         };
         commands.push(command);
@@ -362,6 +367,45 @@ pub(crate) fn commands(
     ensure!(r.is_empty() => "trailing bytes in command payload");
     Ok(commands)
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tree {
+    pub components: Spawn,
+    pub children: Vec<Tree>,
+}
+
+impl Tree {
+    pub fn validate(&self, check: &impl Fn(&str) -> Result<(), Error>) -> Result<(), Error> {
+        for (name, _) in &self.components {
+            check(name)?;
+        }
+        for child in &self.children {
+            child.validate(check)?;
+        }
+        Ok(())
+    }
+}
+
+fn tree(r: &mut &[u8], schemas: &BTreeMap<String, Schema>, depth: usize) -> Result<Tree, Error> {
+    ensure!(depth <= 64 => "prefab exceeds 64 levels");
+    let count = if let Some(rest) = r.strip_prefix(&[255; 4]) {
+        *r = rest;
+        let count = length(r, "child count")?;
+        ensure!(count > 0 && count <= r.len() / 4 => "invalid prefab child count");
+        count
+    } else {
+        0
+    };
+    let components = entity(r, schemas)?;
+    let mut children = Vec::new();
+    for _ in 0..count {
+        children.push(tree(r, schemas, depth + 1)?);
+    }
+    Ok(Tree {
+        components,
+        children,
+    })
+}
+
 fn entity(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<Spawn, Error> {
     let count = length(r, "component count")?;
     // Each component needs at least its 4-byte name length; nothing is
@@ -808,15 +852,15 @@ mod tests {
         let e1 = &[("Regeneration", &regen[..])];
         let spawns = m.startup(&payload(&[e0, e1])).unwrap().spawns;
         assert_eq!(spawns.len(), 2);
-        assert_eq!(spawns[0][0], ("Health".to_owned(), health));
-        assert_eq!(spawns[0][1], ("Regeneration".to_owned(), regen.to_vec()));
-        assert_eq!(spawns[1].len(), 1);
-        assert_eq!(spawns[1][0], ("Regeneration".to_owned(), regen.to_vec()));
+        assert_eq!(spawns[0].components[0], ("Health".to_owned(), health));
+        assert_eq!(spawns[0].components[1], ("Regeneration".to_owned(), regen.to_vec()));
+        assert_eq!(spawns[1].components.len(), 1);
+        assert_eq!(spawns[1].components[0], ("Regeneration".to_owned(), regen.to_vec()));
         assert!(m.startup(&0i32.to_le_bytes()).unwrap().spawns.is_empty());
         let data = [0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3];
         let bytes = payload(&[&[("Health", &data)]]);
         let one = Manifest::parse(HEALTH).unwrap().startup(&bytes).unwrap().spawns;
-        assert_eq!(one[0][0], ("Health".to_owned(), data.to_vec()));
+        assert_eq!(one[0].components[0], ("Health".to_owned(), data.to_vec()));
     }
     #[test]
     fn rejects_malformed_spawns() {
@@ -861,7 +905,7 @@ mod tests {
         ]);
         let entity = vec![("Health".to_owned(), health), ("Position".to_owned(), position)];
         assert_eq!(commands(&good, &m.components).unwrap(), vec![
-            Command::Spawn(entity.clone()), Command::Despawn(id), Command::Insert(id, entity.clone()),
+            Command::Spawn(Tree { components: entity.clone(), children: vec![] }), Command::Despawn(id), Command::Insert(id, entity.clone()),
             Command::Remove(id, "Health".to_owned()), Command::Remove(id2, "Position".to_owned()),
         ]);
         assert!(commands(&[], &m.components).unwrap().is_empty());

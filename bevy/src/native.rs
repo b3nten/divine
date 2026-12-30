@@ -1,7 +1,7 @@
 //! Explicit opt-in mappings from script column names to native Bevy IDs.
 use crate::{
     DynamicPlugin,
-    manifest::{Manifest, Mode, Schema, Spawn},
+    manifest::{Manifest, Mode, Schema, Tree},
 };
 use bevy_ecs::{
     component::{ComponentId, Mutable, StorageType},
@@ -131,7 +131,32 @@ impl DynamicPlugin {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct Parent {
+    pub entity: rust_cs::EntityId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct Children {
+    pub count: u32,
+}
+
 impl DynamicBuilder {
+    /// Expose read-only Parent.Entity and Children.Count views of Bevy relationships.
+    /// Spawning prefabs and editing relationships work without these query bindings.
+    pub fn register_hierarchy(&mut self) -> Result<(), Error> {
+        self.register_readonly_component_adapter::<ChildOf, Parent>(|link| Parent {
+            entity: rust_cs::EntityId::from_bits(link.parent().to_bits()),
+        })?;
+        self.register_readonly_component_adapter::<bevy_ecs::prelude::Children, Children>(
+            |children| Children {
+                count: children.len() as u32,
+            },
+        )
+    }
+
     /// Bind a mutable, dense, padding-free component to its real table column.
     pub fn register_native<T: Component<Mutability = Mutable> + CSharpPod>(
         &mut self,
@@ -330,15 +355,18 @@ impl DynamicBuilder {
         Ok(())
     }
 
-    pub(crate) fn validate_startup(&self, spawns: &[Spawn]) -> Result<(), Error> {
-        for (name, _) in spawns.iter().flatten() {
-            if let Some(adapter) = self.native.get(name).and_then(|n| n.adapter.as_ref())
-                && adapter.insert.is_none()
-            {
-                return Err(Error::new(format!(
-                    "component {name} requires a constructor for Spawn"
-                )));
-            }
+    pub(crate) fn validate_startup(&self, spawns: &[Tree]) -> Result<(), Error> {
+        for tree in spawns {
+            tree.validate(&|name| {
+                if let Some(adapter) = self.native.get(name).and_then(|n| n.adapter.as_ref())
+                    && adapter.insert.is_none()
+                {
+                    return Err(Error::new(format!(
+                        "component {name} requires a constructor for Spawn"
+                    )));
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }

@@ -6,7 +6,7 @@ use crate::{
     events::{EventDispatch, ScriptEvents},
     input::InputSampler,
     install_resources,
-    manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
+    manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup, Tree},
     messages::{MessageBindings, ScriptMessage, ScriptMessages},
     native::{Adapter, Native, Projection},
 };
@@ -177,8 +177,16 @@ impl ScriptComponents {
         unsafe { read_field(ptr.add(offset)) }
     }
 
-    fn spawn(&self, world: &mut World, spawn: Spawn) {
-        self.insert(&mut world.spawn_empty(), spawn);
+    fn spawn(&self, world: &mut World, tree: Tree, parent: Option<Entity>) {
+        let mut entity = world.spawn_empty();
+        self.insert(&mut entity, tree.components);
+        if let Some(parent) = parent {
+            entity.insert(ChildOf(parent));
+        }
+        let id = entity.id();
+        for child in tree.children {
+            self.spawn(world, child, Some(id));
+        }
     }
 
     fn insert(
@@ -221,7 +229,8 @@ impl ScriptComponents {
         };
         // Check the whole record before spawning or inserting any component.
         match &command {
-            Command::Spawn(values) | Command::Insert(_, values) => {
+            Command::Spawn(tree) | Command::SpawnChild(_, tree) => tree.validate(&check)?,
+            Command::Insert(_, values) => {
                 for (name, _) in values {
                     check(name)?;
                 }
@@ -234,7 +243,31 @@ impl ScriptComponents {
             Command::WriteMessage(..) | Command::ReadMessages(_) => {
                 unreachable!("handled after each system")
             }
-            Command::Spawn(spawn) => self.spawn(world, spawn),
+            Command::Spawn(tree) => self.spawn(world, tree, None),
+            Command::SpawnChild(bits, tree) => {
+                let parent = target(world, bits)?.id();
+                self.spawn(world, tree, Some(parent));
+            }
+            Command::Parent(bits, parent) => {
+                let child = target(world, bits)?.id();
+                if let Some(parent) = parent {
+                    let parent = target(world, parent)?.id();
+                    let mut cursor = parent;
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        if cursor == child || !seen.insert(cursor) {
+                            return Err(Error::new("SetParent would create a hierarchy cycle"));
+                        }
+                        let Some(next) = world.get::<ChildOf>(cursor) else {
+                            break;
+                        };
+                        cursor = next.parent();
+                    }
+                    world.entity_mut(child).insert(ChildOf(parent));
+                } else {
+                    world.entity_mut(child).remove::<ChildOf>();
+                }
+            }
             Command::Despawn(bits) => target(world, bits)?.despawn(),
             Command::Insert(bits, values) => self.insert(&mut target(world, bits)?, values),
             Command::Remove(bits, name) => {
@@ -484,7 +517,7 @@ impl Plugin for DynamicPlugin {
             native_resources,
         );
         for spawn in startup.spawns {
-            components.spawn(world, spawn);
+            components.spawn(world, spawn, None);
         }
         let input = manifest
             .systems
