@@ -640,60 +640,8 @@ namespace RustCS
 
         private static EcsComponent CreateEcsComponent(Type type, string kind)
         {
-            if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsByRefLike || type.IsPointer
-                || type.IsGenericType || type.ContainsGenericParameters
-                || type.DeclaringType is { ContainsGenericParameters: true })
-                throw new ArgumentException($"{kind} type '{type}' must be a non-generic, non-enum, non-ref-like value type.");
-            if (!IsCanonicalName(type.Name))
-                throw new ArgumentException($"{kind} type name '{type.Name}' is not canonical UpperCamelCase.");
-            var layout = type.StructLayoutAttribute;
-            if (layout is not { Value: LayoutKind.Sequential, Pack: 0, Size: 0 })
-                throw new ArgumentException($"{kind} type '{type}' must use default sequential layout.");
-            var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
-            if (fields.Length == 0)
-                throw new ArgumentException($"{kind} type '{type}' must have at least one field.");
-            var ordered = new List<(int Offset, FieldInfo Field, byte Tag, int Size)>(fields.Length);
-            foreach (var field in fields)
-            {
-                if (field.IsStatic || !field.IsPublic)
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' must be a public instance field.");
-                if (field.IsDefined(typeof(FieldOffsetAttribute), inherit: false))
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' must not use [FieldOffset].");
-                if (!IsCanonicalName(field.Name))
-                    throw new ArgumentException($"{kind} '{type.Name}' field name '{field.Name}' is not canonical UpperCamelCase.");
-                if (!PodField(field.FieldType, out byte tag, out int fieldSize))
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has unsupported type '{field.FieldType}'.");
-                int offset;
-                try { offset = Marshal.OffsetOf(type, field.Name).ToInt32(); }
-                catch (Exception error)
-                {
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has invalid layout: {error.Message}");
-                }
-                if (offset < 0)
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has negative offset {offset}.");
-                ordered.Add((offset, field, tag, fieldSize));
-            }
-            ordered.Sort((a, b) => a.Offset.CompareTo(b.Offset));
-            var schema = new StringBuilder(type.Name).Append('{');
-            var offsets = new StringBuilder();
-            int expected = 0;
-            for (int i = 0; i < ordered.Count; i++)
-            {
-                var (offset, field, tag, fieldSize) = ordered[i];
-                if (offset != expected)
-                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' offset {offset} is not contiguous (expected {expected}); padding and overlap are not allowed.");
-                if (i != 0) { schema.Append(','); offsets.Append(','); }
-                schema.Append(field.Name).Append(':').Append((char)tag);
-                offsets.Append(offset);
-                expected = checked(expected + fieldSize);
-            }
-            schema.Append('}');
-            int managedSize = ManagedSize(type);
-            int marshaledSize = Marshal.SizeOf(type);
-            if (managedSize != expected || marshaledSize != expected)
-                throw new ArgumentException($"{kind} '{type.Name}' size mismatch: fields cover {expected} byte(s), CLR sizeof {managedSize}, marshaled size {marshaledSize}.");
-            string descriptor = $"{schema}/{expected}/{offsets}";
-            return new EcsComponent(type, type.Name, descriptor, expected, CreateComponentWriter(type), false);
+            var layout = InspectRecord(type, kind, native: false);
+            return new EcsComponent(type, type.Name, layout.Descriptor, layout.Size, CreateComponentWriter(type), false);
         }
 
         private static EcsComponent CreateNativeEcsComponent(Type type)

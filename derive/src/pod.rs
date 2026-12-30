@@ -2,11 +2,9 @@
 
 use proc_macro2::TokenStream;
 use syn::spanned::Spanned;
-use syn::{Attribute, DeriveInput, Field, Meta, Token, Type, punctuated::Punctuated};
+use syn::{Attribute, DeriveInput, Meta, Token, punctuated::Punctuated};
 
 use super::{contains_ident, err, expand_with};
-
-const POD_PRIMITIVES: &[&str] = &["i32", "u32", "i64", "u64", "f32", "f64"];
 
 pub(super) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     expand_with(input, true)
@@ -50,36 +48,6 @@ pub(super) fn validate_repr(input: &DeriveInput) -> syn::Result<()> {
         return Err(exactly_repr_c());
     }
     Ok(())
-}
-
-/// Restricts field types syntactically to the six supported primitive names.
-/// The generated `assert_pod_field` call verifies the resolved field type.
-pub(super) fn validate_field_type(field: &Field) -> syn::Result<()> {
-    let ty = &field.ty;
-    let simple_ident = match ty {
-        Type::Path(path)
-            if path.qself.is_none()
-                && path.path.leading_colon.is_none()
-                && path.path.segments.len() == 1 =>
-        {
-            let segment = path.path.segments.first().unwrap();
-            matches!(segment.arguments, syn::PathArguments::None).then_some(&segment.ident)
-        }
-        _ => None,
-    };
-    let supported = simple_ident
-        .is_some_and(|ident| POD_PRIMITIVES.iter().any(|primitive| ident == *primitive));
-    if supported {
-        Ok(())
-    } else {
-        Err(err(
-            ty.span(),
-            format!(
-                "CSharpPod fields must be one of the primitive types i32, u32, i64, u64, f32 or f64, not `{}`",
-                quote::quote!(#ty)
-            ),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -132,7 +100,7 @@ mod tests {
             "#[repr(C)] struct Numbers { pub a: i32, pub b: u32, pub c: i64, pub d: u64, pub e: f32, pub f: f64 }",
         )
         .unwrap();
-        for primitive in POD_PRIMITIVES {
+        for primitive in ["i32", "u32", "i64", "u64", "f32", "f64"] {
             let needle = format!("assert_pod_field::<{primitive}>();");
             assert!(out.contains(&needle), "missing {needle:?} in {out}");
         }
@@ -140,6 +108,14 @@ mod tests {
         let raw = expansion("#[repr(C)] struct Raw { pub r#type: i32 }").unwrap();
         assert!(raw.contains("offset_of!(Self,r#type)"), "{raw}");
         assert!(raw.contains(r#"field::<i32>("Type")"#), "{raw}");
+    }
+
+    #[test]
+    fn checks_resolved_nested_fields_including_paths_and_aliases() {
+        let out =
+            expansion("#[repr(C)] struct Body { pub pos: math::Vector, pub vel: Alias }").unwrap();
+        assert!(out.contains("assert_pod_field::<math::Vector>()"));
+        assert!(out.contains("assert_pod_field::<Alias>()"));
     }
 
     #[test]
@@ -176,34 +152,6 @@ mod tests {
             (
                 "#[repr(C)] #[repr(align(8))] struct Position { pub x: f32 }",
                 "align",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: bool }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: u8 }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: usize }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: String }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: [f32; 2] }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: &'static f32 }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
-            ),
-            (
-                "#[repr(C)] struct Position { pub x: core::primitive::i32 }",
-                "primitive types i32, u32, i64, u64, f32 or f64",
             ),
             ("#[repr(C)] struct Position { x: f32 }", "public"),
             ("#[repr(C)] struct Position<T> { pub x: T }", "generic"),

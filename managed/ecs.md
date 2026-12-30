@@ -1,4 +1,4 @@
-# C#-declared components, resources and systems (bridge v15)
+# C#-declared components, resources and systems (bridge v16)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -22,7 +22,7 @@ public static class Gameplay {
 
 ## Manifest and reload
 
-Op 9 of `DispatchV15` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+Op 9 of `DispatchV16` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
 
 - Declare schemas in ordinal simple-name order across all kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md), `R` for a script resource, `S` for a Rust-owned resource, `M` for a message and `E` for an event. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
 - Observer lines precede scheduled systems. System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
@@ -38,6 +38,12 @@ U\tGame.Move\tTransform\tVelocity\t-Settings\tT\n
 U\tGameplay.Regenerate\tHealth\tRegeneration\n
 F\tPhysics.Move\t@WPosition|WVelocity|rThrust|-Frozen\t\tT\n
 ```
+
+## Shared layouts
+
+The schema embeds each nested record inline, for example `Player{Local:Pose{Point:Vector2{X:f,Y:f},Scale:f},Id:i}/16/0,12`. The size and offsets after the slash describe the outer record. The bridge measures actual CLR field addresses and strides recursively. The host independently checks offsets, alignment and size, then indexes leaf fields by dotted paths. Both sides limit nesting to 32 record levels. The full recursive descriptor participates in preflight and reload.
+
+Script-owned records use default sequential layout and public instance fields. Nested generated PODs retain their checked explicit layout. The supported System.Numerics vector and quaternion types use their actual instance fields. The adapter never reinterprets a Bevy math type as its System.Numerics counterpart.
 
 ## Startup
 

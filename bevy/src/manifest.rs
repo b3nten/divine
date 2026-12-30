@@ -395,49 +395,109 @@ fn component_name(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<S
     ensure!(schemas.contains_key(name) => "unknown component {name:?}");
     Ok(name.to_owned())
 }
-fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Error> {
-    let (name, rest) = descriptor.split_once('{').ok_or(Error::new("no '{'"))?;
+// Nested records carry their canonical schema inline. Their offsets and
+// stride follow from the field layouts, with no implicit holes.
+struct Record {
+    name: String,
+    layout: Layout,
+    offsets: Vec<usize>,
+    fields: BTreeMap<String, Field>,
+}
+
+fn parse_record(input: &mut &str, depth: usize) -> Result<Record, Error> {
+    ensure!(depth < 32 => "record nesting exceeds 32 levels");
+    let (name, rest) = input.split_once('{').ok_or(Error::new("no '{'"))?;
     ensure!(is_canonical_name(name) => "component name {name:?} is not [A-Z][A-Za-z0-9]*");
-    let (list, rest) = rest.split_once('}').ok_or(Error::new("no '}'"))?;
-    ensure!(!list.is_empty() => "component {name}: at least one field is required");
-    let (mut ordered, mut seen) = (Vec::new(), BTreeSet::new());
-    for text in list.split(',') {
-        let (field, ty) = text.split_once(':').ok_or(Error::new("no ':'"))?;
+    ensure!(!rest.starts_with('}') => "component {name}: at least one field is required");
+    *input = rest;
+    let (mut fields, mut seen) = (BTreeMap::new(), BTreeSet::new());
+    let mut offsets = Vec::new();
+    let (mut running, mut align) = (0usize, 1usize);
+    loop {
+        let (field, rest) = input.split_once(':').ok_or(Error::new("no ':'"))?;
         ensure!(is_canonical_name(field) => "bad field name {field:?}");
         ensure!(field != name => "field name conflicts with component name");
         ensure!(seen.insert(field) => "component {name}: duplicate field {field:?}");
-        let (tag, width) = match ty.as_bytes() {
-            [t @ (b'i' | b'u' | b'f')] => (*t, 4),
-            [t @ (b'l' | b'L' | b'd')] => (*t, 8),
-            _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
+        *input = rest;
+        offsets.push(running);
+        let end = rest.find(['{', '}', ',']).ok_or(Error::new("no '}'"))?;
+        let (width, alignment) = if rest.as_bytes()[end] == b'{' {
+            let child = parse_record(input, depth + 1)?;
+            for (path, mut leaf) in child.fields {
+                leaf.offset = leaf
+                    .offset
+                    .checked_add(running)
+                    .ok_or(Error::new("offset overflow"))?;
+                fields.insert(format!("{field}.{path}"), leaf);
+            }
+            (child.layout.size(), child.layout.align())
+        } else {
+            let ty = &rest[..end];
+            let (tag, width) = match ty.as_bytes() {
+                [t @ (b'i' | b'u' | b'f')] => (*t, 4),
+                [t @ (b'l' | b'L' | b'd')] => (*t, 8),
+                _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
+            };
+            fields.insert(
+                field.to_owned(),
+                Field {
+                    tag,
+                    offset: running,
+                },
+            );
+            *input = &rest[end..];
+            (width, width)
         };
-        ordered.push((field, tag, width));
+        ensure!(running.is_multiple_of(alignment) => "contiguous offset {running} not aligned to {alignment}");
+        running = running
+            .checked_add(width)
+            .ok_or(Error::new("size overflow"))?;
+        align = align.max(alignment);
+        if let Some(rest) = input.strip_prefix('}') {
+            *input = rest;
+            break;
+        }
+        *input = input
+            .strip_prefix(',')
+            .ok_or(Error::new("expected ',' or '}'"))?;
     }
-    let tail = rest.strip_prefix('/').ok_or(Error::new("expected /"))?;
+    ensure!(running.is_multiple_of(align) => "component {name}: trailing padding for alignment {align}");
+    let layout = Layout::from_size_align(running, align).map_err(|_| Error::new("bad layout"))?;
+    Ok(Record {
+        name: name.to_owned(),
+        layout,
+        offsets,
+        fields,
+    })
+}
+
+fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Error> {
+    let mut tail = descriptor;
+    let Record {
+        name,
+        layout,
+        offsets,
+        fields,
+    } = parse_record(&mut tail, 0)?;
+    let tail = tail.strip_prefix('/').ok_or(Error::new("expected /"))?;
     let (sz, offs) = tail.split_once('/').ok_or(Error::new("expected /"))?;
     let size = parse_decimal(sz)?;
-    let (mut offsets, mut fields) = (offs.split(','), BTreeMap::new());
-    let (mut running, mut align) = (0usize, 1usize);
-    for &(field, tag, width) in &ordered {
-        let offset = parse_decimal(offsets.next().ok_or(Error::new("too few offsets"))?)?;
-        ensure!(offset == running => "offset {offset} is not contiguous (want {running})");
-        ensure!(running % width == 0 => "offset {running} not aligned to {width}");
-        running = running.saturating_add(width);
-        align = align.max(width);
-        fields.insert(field.to_owned(), Field { tag, offset });
+    let mut actual = offs.split(',');
+    for expected in offsets {
+        let offset = parse_decimal(actual.next().ok_or(Error::new("too few offsets"))?)?;
+        ensure!(offset == expected => "offset {offset} is not contiguous (want {expected})");
     }
-    ensure!(offsets.next().is_none() => "component {name}: too many offsets");
-    ensure!(size == running => "component {name}: size {size} != {running} (padding)");
-    ensure!(running % align == 0 => "component {name}: trailing padding for alignment {align}");
-    let layout = Layout::from_size_align(running, align).map_err(|_| Error::new("bad layout"))?;
-    let descriptor = descriptor.to_owned();
-    let schema = Schema {
-        descriptor,
-        layout,
-        fields,
-        native,
-    };
-    Ok((name.to_owned(), schema))
+    ensure!(actual.next().is_none() => "component {name}: too many offsets");
+    ensure!(size == layout.size() => "component {name}: size {size} != {} (padding)", layout.size());
+    Ok((
+        name,
+        Schema {
+            descriptor: descriptor.to_owned(),
+            layout,
+            fields,
+            native,
+        },
+    ))
 }
 
 fn parse_decimal(text: &str) -> Result<usize, Error> {

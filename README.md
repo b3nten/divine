@@ -199,7 +199,7 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 });
 ```
 
-- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]`, and public fields of `i32`, `u32`, `i64`, `u64`, `f32` or `f64` only. The derive rejects padding, packed layouts, special alignment and invalid bit patterns such as `bool`. Ordinary `Plugin::call` still passes these structs by value.
+- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. The derive rejects padding, packed layouts, special alignment and invalid bit patterns such as `bool`. Ordinary `Plugin::call` still passes these structs by value.
 - This first batch shape requires equal-length contiguous columns, at most `i32::MAX` bytes each. Their strides may differ. Rust generates explicit offsets and size; the bridge checks the CLR layout at registration and compares both descriptors before building spans. See the [batch ABI](managed/batches.md).
 - **Safety:** `call_batch` is `unsafe` because Rust cannot enforce how foreign code uses borrowed memory. Only run trusted handlers (including reloaded code) that use the spans synchronously, stay in bounds, never retain pointers, never mutate the read-only input, and don't access the writable column through other aliases or callbacks. An exception returns an error **without rolling back writes**.
 - `cargo run --example batch -- --generate` emits the optional editor project and layout-aware stubs.
@@ -251,7 +251,7 @@ public static class Rewards
 
 - Each reader has its own Bevy cursor. `Read()` returns a read-only span and consumes all unread records, even if the loop exits early. Later calls, including on other tables in the same invocation, see an empty span. Skipping the call or matching no tables leaves records unread until Bevy expires them.
 - Writes become visible after the writing system completes all tables. Order the reader after the writer for same-tick delivery. An earlier reader can see the records on its next run within Bevy's normal two-buffer retention window. A failing system commits neither reads nor writes. Earlier successful systems keep theirs.
-- Declare one reader or writer per message type per system. Payloads follow the same flat numeric layout rules as components. Changes to payload schemas or access require a restart. Compatible edits preserve cursors and buffered records.
+- Declare one reader or writer per message type per system. Payloads follow the same shared layout rules as components. Changes to payload schemas or access require a restart. Compatible edits preserve cursors and buffered records.
 - Rust can read `MessageReader<ScriptMessage>` and inspect `name()`, `descriptor()` and `bytes()`. Use `world.resource::<ScriptMessages>().message("Points", 10_i32.to_ne_bytes())?` with `world.write_message` to publish. Supply fields packed in declaration order. The adapter checks names and byte counts.
 
 ### Events and observers
@@ -372,7 +372,7 @@ public static class Game
 }
 ```
 
-- Declare flat numeric structs with the same [layout rules as components](#c-declared-components-and-automatic-systems). Use distinct names across resources and components. Initialize each resource exactly once during startup with `Commands.InsertResource`. Use `ResMut<T>` to update it later.
+- Declare structs with the same [layout rules as components](#c-declared-components-and-automatic-systems). Use distinct names across resources and components. Initialize each resource exactly once during startup with `Commands.InsertResource`. Use `ResMut<T>` to update it later.
 - A resource system runs once per schedule invocation. Adding a `Query<Write<W>, Read<R>>` makes it run once per nonempty matching table instead. Resource parameters can appear in any order, each type at most once. `Time` is optional when using resources.
 - `Res<T>.Value` returns a read-only reference. `ResMut<T>.Value` returns a writable reference. Both borrow Bevy storage only for the current call. Taking mutable access marks the resource changed, even if the method throws. An empty query leaves ticks untouched. Row and batch counters measure table work only.
 - Compatible reloads keep values and skip startup. A changed resource schema or access mode rejects the candidate and keeps the live script running. Missing resources produce a `ScriptReport` error.
@@ -470,6 +470,29 @@ public static class Gameplay
 - `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
 - Commands flush in issue order **after all dynamic systems in that schedule invocation finish**, so no tables move while a script is borrowing them. A failing update discards the current invocation's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
+### Shared structs and math types
+
+C# components, resources, events and messages can contain other value structs. The inner types need no attributes. You can use `System.Numerics.Vector2`, `Vector3`, `Vector4` and `Quaternion` directly, including their constructors, operators and methods.
+
+```csharp
+using System.Numerics;
+using RustCS.Ecs;
+
+public struct Pose
+{
+    public Vector3 Translation;
+    public Quaternion Rotation;
+}
+
+[Component] public struct Player { public Pose Local; public Vector2 Aim; }
+[Resource] public struct Camera { public Pose Target; public Vector4 Tint; }
+[Event] public struct Moved { public Pose To; }
+```
+
+Initialize rotations with `Quaternion.Identity`. A default quaternion contains four zeroes. The [integration test](bevy/tests/shared.rs) uses `Vector3.Transform` to move a player and forwards the pose through an event and a message. From Rust, use dotted field paths such as `components.read_f32(world, entity, "Player", "Local.Translation.X")?` and `resources.read::<f32>(world, "Camera", "Target.Rotation.W")?`. Nested field names and types are part of the reload contract.
+
+For Rust-owned storage, derive `CSharpPod` on each nested value. Registering the outer type generates the inner definitions and checked C# layouts for runtime and editor use. Bridge macros accept nested POD types, including qualified paths. Use an adapter getter and setter to convert a library math type whose layout differs from your view.
+
 ### Bridging third-party Bevy types
 
 A dependency only needs to provide a Bevy component or resource with accessible fields or methods. Use `bridge_component!` and `bridge_resource!` to describe the parts C# should see. Neither macro requires reflection or changes to the dependency. Rust type-checks the paths and functions against the dependency when compiling the host.
@@ -524,7 +547,7 @@ Declare each bridge at module scope. Call its generated `register` function befo
 | `elapsed: f32 { get: read }` | Include the value in the view and skip write-back for this field |
 | `, create: make_component` | Allow component spawn, insert and remove |
 
-If every field has only a getter, the builder rejects writable system access. In a mixed view, C# can assign a getter-only field in its temporary copy. That assignment does not persist in Bevy. The generated view follows `CSharpPod` rules, including the six numeric field types and no padding. An explicit mapping can convert richer data, for example a Rust boolean to a `u32` flag. Keep the original object's private state in Rust.
+If every field has only a getter, the builder rejects writable system access. In a mixed view, C# can assign a getter-only field in its temporary copy. That assignment does not persist in Bevy. The generated view follows `CSharpPod` rules, including nested POD fields and no padding. An explicit mapping can convert richer data, for example a Rust boolean to a `u32` flag. Keep the original object's private state in Rust.
 
 The macros generate ordinary adapter registrations. Use the manual APIs below for more complex conversions.
 
@@ -558,7 +581,7 @@ A projected resource is staged once per system invocation and shared across all 
 
 ### Adapting third-party components
 
-Map a dependency's real Bevy component to a flat numeric view. The dependency needs no derive or reflection support. This example exposes just the X scale of a Bevy transform.
+Map a dependency's real Bevy component to a shared view. The dependency needs no derive or reflection support. This example exposes just the X scale of a Bevy transform.
 
 ```rust
 use bevy_transform::components::Transform;
@@ -609,7 +632,7 @@ app.update();
 
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
+- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.

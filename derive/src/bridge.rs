@@ -17,7 +17,7 @@ pub(super) struct Bridge {
 
 struct Field {
     name: Ident,
-    ty: Ident,
+    ty: TypePath,
     access: Access,
 }
 

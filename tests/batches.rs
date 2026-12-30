@@ -220,3 +220,51 @@ fn different_strides_and_all_numeric_types_share_a_value_and_span_layout() {
     );
     assert_eq!(game.call::<Numeric>("echo", (rows[1],)).unwrap(), rows[1]);
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, CSharpPod)]
+struct Bounds {
+    pub low: Position,
+    pub high: Position,
+}
+
+#[test]
+fn nested_pods_use_the_same_recursive_schema_for_values_and_batches() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, CSharpPod)]
+    struct Region {
+        pub rect: Bounds,
+        pub id: u64,
+    }
+    let mut cs = CSharp::new();
+    cs.register_pod::<Region>().unwrap();
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        r#"using RustCS;
+        Host.Export("echo", (Region region) => region);
+        Host.ExportBatch<Region, Position>("move", (regions, offsets, dt) => {
+            for (int i = 0; i < regions.Length; i++)
+                regions[i].Rect.High.X += offsets[i].X;
+        });"#,
+    )
+    .unwrap();
+    cs.generate_project(dir.path()).unwrap();
+    let editor = fs::read_to_string(dir.path().join(".rust-cs/Host.g.cs")).unwrap();
+    assert!(editor.contains("public global::RustCS.Bounds Rect;"));
+    let mut plugin = cs.load(dir.path()).unwrap();
+    plugin.require_batch::<Region, Position>("move").unwrap();
+    let mut rows = [Region {
+        rect: Bounds {
+            low: p_zero(),
+            high: p_zero(),
+        },
+        id: 42,
+    }; 2];
+    let offsets = [Position { x: 1., y: 2. }, Position { x: 3., y: 4. }];
+    // SAFETY: synchronous handler only modifies the writable views.
+    unsafe { plugin.call_batch("move", &mut rows, &offsets, 0.) }.unwrap();
+    assert_eq!(rows[1].rect.high.x, 3.);
+    assert_eq!(rows[0].rect.low, p_zero());
+    assert_eq!(plugin.call::<Region>("echo", (rows[1],)).unwrap(), rows[1]);
+}

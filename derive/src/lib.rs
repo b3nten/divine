@@ -53,7 +53,7 @@ pub fn csharp(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Derives `rust_cs::CSharpType` and `rust_cs::CSharpPod` for a non-generic
-/// `#[repr(C)]` struct of public `Copy` numeric primitive fields with no padding.
+/// `#[repr(C)]` struct of public numeric or nested POD fields with no padding.
 #[proc_macro_derive(CSharpPod)]
 pub fn derive_csharp_pod(input: TokenStream) -> TokenStream {
     syn::parse::<DeriveInput>(input)
@@ -158,9 +158,6 @@ pub(crate) fn expand_with(input: &DeriveInput, pod: bool) -> Result<TokenStream2
             );
             push(err(sp, message));
         }
-        if pod && let Err(error) = pod::validate_field_type(field) {
-            push(error);
-        }
         if !is_lower_snake_case(rust_name) {
             let message =
                 format!("invalid field name `{raw_name}`: expected ASCII lower_snake_case");
@@ -211,7 +208,7 @@ pub(crate) fn expand_with(input: &DeriveInput, pod: bool) -> Result<TokenStream2
                     "CSharpPod structs cannot have padding"
                 );
             };
-            // SAFETY: repr(C), sealed numeric fields and the size assertion
+            // SAFETY: repr(C), checked POD fields and the size assertion
             // mean all bytes are initialized and every bit pattern is valid.
             #[automatically_derived]
             unsafe impl ::rust_cs::CSharpPod for #ident {}

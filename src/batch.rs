@@ -2,7 +2,7 @@
 use crate::{CSharpType, Error, Plugin, host, interop, value::ValueType};
 use std::fmt::Write;
 
-/// A flat, padding-free numeric struct that C# may read and write in place.
+/// A padding-free struct of numeric fields and nested PODs that C# may read and write in place.
 /// Deriving this trait also derives [`CSharpType`].
 ///
 /// ```
@@ -32,6 +32,14 @@ use std::fmt::Write;
 /// #[derive(Clone, Copy, rust_cs::CSharpPod)]
 /// struct Unspecified { pub value: i32 }
 /// ```
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy, rust_cs::CSharpType)]
+/// struct Ordinary { pub x: f32 }
+/// #[repr(C)]
+/// #[derive(Clone, Copy, rust_cs::CSharpPod)]
+/// struct InvalidNested { pub position: Ordinary }
+/// ```
 pub unsafe trait CSharpPod: CSharpType + Copy {}
 
 #[derive(Clone, Copy)]
@@ -40,16 +48,17 @@ pub struct PodLayout {
     pub offsets: &'static [usize],
 }
 
-// Private module: downstream types cannot implement this trait. The derive
-// checks the actual type, not just the spelling of an identifier like `u32`.
-pub trait Numeric {}
-impl Numeric for f32 {}
-impl Numeric for f64 {}
-impl Numeric for i32 {}
-impl Numeric for i64 {}
-impl Numeric for u32 {}
-impl Numeric for u64 {}
-pub const fn assert_pod_field<T: Numeric>() {}
+// Private module: only the supported primitives and types carrying the
+// unsafe CSharpPod guarantee can participate, including through aliases.
+pub trait PodField {}
+impl<T: CSharpPod> PodField for T {}
+impl PodField for f32 {}
+impl PodField for f64 {}
+impl PodField for i32 {}
+impl PodField for i64 {}
+impl PodField for u32 {}
+impl PodField for u64 {}
+pub const fn assert_pod_field<T: PodField>() {}
 
 impl PodLayout {
     pub(crate) fn descriptor(self, ty: ValueType) -> String {

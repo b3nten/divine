@@ -211,54 +211,8 @@ public static unsafe partial class Bridge
     }
     private static (string Descriptor, int Size) PodLayout<T>(string export, string column) where T : unmanaged
     {
-        var type = typeof(T);
-        if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsGenericType || type.ContainsGenericParameters)
-            throw new ArgumentException($"Export '{export}' {column} type '{type}' must be a non-generic POD struct.");
-        var pod = type.GetCustomAttribute<RustPodAttribute>(inherit: false)
-            ?? throw new ArgumentException($"Export '{export}' {column} type '{type}' must have [RustPodAttribute].");
-        if (type.StructLayoutAttribute is not { Value: LayoutKind.Explicit } layout || layout.Size <= 0)
-            throw new ArgumentException($"Export '{export}' {column} type '{type}' must use explicit StructLayout with a positive Size.");
-        if (!IsCanonicalName(type.Name))
-            throw new ArgumentException($"Export '{export}' {column} type name '{type.Name}' is not canonical UpperCamelCase.");
-        var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
-        if (fields.Length == 0)
-            throw new ArgumentException($"Export '{export}' {column} type '{type}' must have at least one field.");
-        var ordered = new List<(int Offset, FieldInfo Field, byte Tag, int Size)>(fields.Length);
-        foreach (var field in fields)
-        {
-            if (field.IsStatic || !field.IsPublic)
-                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' must be a public instance field.");
-            if (!IsCanonicalName(field.Name))
-                throw new ArgumentException($"Export '{export}' {column} type '{type}' field name '{field.Name}' is not canonical UpperCamelCase.");
-            if (!PodField(field.FieldType, out byte tag, out int size))
-                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' has unsupported type '{field.FieldType}'.");
-            var offset = field.GetCustomAttribute<FieldOffsetAttribute>(inherit: false)
-                ?? throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' must have [FieldOffset].");
-            if (offset.Value < 0)
-                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' has negative offset {offset.Value}.");
-            ordered.Add((offset.Value, field, tag, size));
-        }
-        ordered.Sort((a, b) => a.Offset.CompareTo(b.Offset));
-        var schema = new StringBuilder(type.Name).Append('{');
-        var offsets = new StringBuilder();
-        int expected = 0;
-        for (int i = 0; i < ordered.Count; i++)
-        {
-            var (offset, field, tag, size) = ordered[i];
-            if (offset != expected)
-                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' offset {offset} is not contiguous (expected {expected}).");
-            if (i != 0) { schema.Append(','); offsets.Append(','); }
-            schema.Append(field.Name).Append(':').Append((char)tag);
-            offsets.Append(offset);
-            expected = checked(expected + size);
-        }
-        schema.Append('}');
-        if (expected != layout.Size || expected != sizeof(T))
-            throw new ArgumentException($"Export '{export}' {column} type '{type}' declares size {layout.Size}, CLR stride {sizeof(T)}, expected {expected}.");
-        string canonical = schema.ToString();
-        if (!string.Equals(pod.Schema, canonical, StringComparison.Ordinal))
-            throw new ArgumentException($"Export '{export}' {column} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
-        return ($"{canonical}/{expected}/{offsets}", expected);
+        var layout = InspectRecord(typeof(T), $"Export '{export}' {column}", native: true);
+        return (layout.Descriptor, layout.Size);
     }
     private static bool IsCanonicalName(string name)
     {
@@ -378,7 +332,7 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV15(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV16(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
         void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)
