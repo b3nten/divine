@@ -11,7 +11,7 @@ use bevy_ecs::{
     component::{Mutable, StorageType},
     prelude::*,
 };
-pub use dynamic::{DynamicPlugin, ScriptComponents};
+pub use dynamic::{DynamicPlugin, ScriptComponents, ScriptResources};
 pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};

@@ -223,7 +223,47 @@ cargo run -p rust-cs-bevy --example starfall
 
 Move with **A/D** or **←/→**, catch gold, avoid pink. **Space** restarts after game over. The last command runs 600 simulated frames without the renderer. Use `--features graphics -- --headless` to also exercise sprite creation and transform propagation without opening a window. The demo uses solid-color Bevy sprites and no external assets.
 
-[Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides the input axis, restart key, frame time, window title and a `Visual` component for drawing. Watch-mode edits reset C# statics (including score) but keep existing entities.
+[Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides the input axis, restart key, frame time, window title and a `Visual` component for drawing. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
+
+### C# resources
+
+Use a resource for one shared value per world. This script works on its own with `DynamicPlugin::load`, even with no gameplay entities.
+
+```csharp
+using RustCS.Ecs;
+
+[Resource] public struct GameState { public int Score; public float Elapsed; }
+[Resource] public struct Settings { public float Speed; }
+
+public static class Game
+{
+    [System(Schedule.Startup)]
+    public static void Setup()
+    {
+        Commands.InsertResource(new GameState());
+        Commands.InsertResource(new Settings { Speed = 1 });
+    }
+
+    [System(Schedule.Update)]
+    public static void Tick(ResMut<GameState> state, Res<Settings> settings, Time time)
+    {
+        state.Value.Elapsed += settings.Value.Speed * time.DeltaSeconds;
+    }
+}
+```
+
+- Declare flat numeric structs with the same [layout rules as components](#c-declared-components-and-automatic-systems). Use distinct names across resources and components. Initialize each resource exactly once during startup with `Commands.InsertResource`. Use `ResMut<T>` to update it later.
+- A resource system runs once per frame. Adding a `Query<Write<W>, Read<R>>` makes it run once per nonempty matching table instead. Resource parameters can appear in any order, each type at most once. `Time` is optional when using resources.
+- `Res<T>.Value` returns a read-only reference. `ResMut<T>.Value` returns a writable reference. Both borrow Bevy storage only for the current call. Taking mutable access marks the resource changed, even if the method throws. An empty query leaves ticks untouched. Row and batch counters measure table work only.
+- Compatible reloads keep values and skip startup. A changed resource schema or access mode rejects the candidate and keeps the live script running. Missing resources produce a `ScriptReport` error.
+
+Rust can inspect and edit fields without declaring a matching struct. Use the exact numeric type for the field. `ScriptResources::id` also supplies the world-local ID for Bevy's resource and change detection APIs.
+
+```rust
+let resources = app.world().resource::<rust_cs_bevy::ScriptResources>().clone();
+let score = resources.read::<i32>(app.world(), "GameState", "Score")?;
+resources.write(app.world_mut(), "Settings", "Speed", 2.0_f32)?;
+```
 
 ### Mixing Bevy and script components
 
@@ -293,11 +333,11 @@ app.insert_resource(ScriptDelta(1.0)).add_plugins(game);
 app.update();
 ```
 
-In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
+In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
-- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Only `Spawn` is available during startup; all four commands are available during dynamic updates. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
-- `[System(Schedule.Update)]` takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. The two types must be distinct, registered columns (script-defined or explicitly bound native types). The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
+- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
+- `[System(Schedule.Update)]` without resource parameters takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. The two types must be distinct, registered columns (script-defined or explicitly bound native types). The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
 - This first dynamic adapter uses **one exclusive system** in `CSharpUpdate` per app, with methods in ordinal fully qualified name order. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 
@@ -367,6 +407,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. The typed Bevy adapter uses `Query::contiguous_iter_mut` for the latter. The dynamic adapter uses world-local component IDs and a dense runtime query under exclusive world access.
+The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. The typed Bevy adapter uses `Query::contiguous_iter_mut` for the latter. The dynamic adapter uses world-local component and resource IDs under exclusive world access. It generates a typed call site for each discovered update method during load.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT and managed DLL input are not implemented here.

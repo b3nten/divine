@@ -9,6 +9,7 @@ pub(crate) type Spawn = Vec<(String, Vec<u8>)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Manifest {
     pub components: BTreeMap<String, Schema>,
+    pub resources: BTreeMap<String, Schema>,
     pub systems: Vec<System>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,16 @@ pub(crate) struct Field {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct System {
     pub name: String,
+    pub columns: Option<Columns>,
+    pub resources: Vec<ResourceAccess>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResourceAccess {
+    pub name: String,
+    pub mutable: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Columns {
     pub write: String,
     pub read: String,
 }
@@ -50,46 +61,73 @@ impl Manifest {
         let body = &text[..text.len() - 1];
         let (mut components, mut systems) = (BTreeMap::new(), Vec::new());
         let (mut names, mut last) = (BTreeSet::new(), String::new());
+        let mut resources = BTreeMap::new();
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            let component = line
-                .strip_prefix("C\t")
-                .map(|descriptor| (false, descriptor))
-                .or_else(|| {
-                    line.strip_prefix("N\t")
-                        .map(|descriptor| (true, descriptor))
-                });
-            if let Some((native, descriptor)) = component {
-                ensure!(!systems_started => "manifest: component after system");
-                let (name, schema) = parse_schema(descriptor, native)?;
-                ensure!(!components.contains_key(&name) => "duplicate component {name:?}");
+            if let Some((kind @ ("C" | "N" | "R"), descriptor)) = line.split_once('\t') {
+                ensure!(!systems_started => "manifest: component or resource after system");
+                let (name, schema) = parse_schema(descriptor, kind == "N")?;
+                ensure!(!components.contains_key(&name) && !resources.contains_key(&name) => "duplicate component or resource {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
-                components.insert(name, schema);
+                let map = if kind == "R" {
+                    &mut resources
+                } else {
+                    &mut components
+                };
+                map.insert(name, schema);
             } else if let Some(rest) = line.strip_prefix("U\t") {
                 systems_started = true;
                 let f: Vec<&str> = rest.split('\t').collect();
-                ensure!(f.len() == 3 => "manifest: expected U\\tname\\twrite\\tread");
+                ensure!(f.len() >= 3 => "manifest: expected U, name and two column fields");
                 let (name, write, read) = (f[0], f[1], f[2]);
                 ensure!(is_system_name(name) => "invalid system name {name:?}");
-                ensure!(components.contains_key(write) => "unknown writable component {write:?}");
-                ensure!(components.contains_key(read) => "unknown readable component {read:?}");
-                ensure!(write != read => "system aliases {write:?} as write and read");
+                let columns = if write.is_empty() && read.is_empty() {
+                    None
+                } else {
+                    ensure!(components.contains_key(write) => "unknown writable component {write:?}");
+                    ensure!(components.contains_key(read) => "unknown readable component {read:?}");
+                    ensure!(write != read => "system aliases {write:?} as write and read");
+                    Some(Columns {
+                        write: write.to_owned(),
+                        read: read.to_owned(),
+                    })
+                };
+                let mut accesses = Vec::new();
+                let mut seen = BTreeSet::new();
+                let args = &f[3..];
+                let args = args.strip_suffix(&["T"]).unwrap_or(args);
+                for arg in args {
+                    let Some(resource) = arg.strip_prefix(['+', '-']) else {
+                        bail!("manifest: expected U resource access, got {arg:?}");
+                    };
+                    ensure!(resources.contains_key(resource) => "unknown resource {resource:?}");
+                    ensure!(seen.insert(resource) => "duplicate resource {resource:?}");
+                    accesses.push(ResourceAccess {
+                        name: resource.to_owned(),
+                        mutable: arg.starts_with('+'),
+                    });
+                }
+                ensure!(!accesses.is_empty() || (columns.is_some() && f.len() == 3) => "missing resource access");
                 ensure!(names.insert(name.to_owned()) => "duplicate system {name:?}");
-                let (name, write, read) = (name.to_owned(), write.to_owned(), read.to_owned());
-                systems.push(System { name, write, read });
+                systems.push(System {
+                    name: name.to_owned(),
+                    columns,
+                    resources: accesses,
+                });
             } else {
-                bail!("manifest: expected a C, N or U line");
+                bail!("manifest: expected a C, N, R or U line");
             }
         }
-        ensure!(!components.is_empty() => "manifest: at least one component");
+        ensure!(!components.is_empty() || !resources.is_empty() => "manifest: at least one component or resource");
         Ok(Self {
             components,
+            resources,
             systems,
         })
     }
-    pub(crate) fn spawns(&self, bytes: &[u8]) -> Result<Vec<Spawn>, Error> {
+    pub(crate) fn startup(&self, bytes: &[u8]) -> Result<Startup, Error> {
         let mut r = bytes;
         let entities = length(&mut r, "entity count")?;
         // Each entity needs at least its 4-byte component count; nothing is
@@ -99,10 +137,23 @@ impl Manifest {
         for _ in 0..entities {
             spawns.push(entity(&mut r, &self.components)?);
         }
+        let resources = if self.resources.is_empty() {
+            Vec::new()
+        } else {
+            let values = entity(&mut r, &self.resources)?;
+            ensure!(values.len() == self.resources.len() => "missing startup resource");
+            values
+        };
         ensure!(r.is_empty() => "trailing bytes in spawn payload");
-        Ok(spawns)
+        Ok(Startup { spawns, resources })
     }
 }
+#[derive(Debug)]
+pub(crate) struct Startup {
+    pub spawns: Vec<Spawn>,
+    pub resources: Spawn,
+}
+
 pub(crate) fn commands(
     bytes: &[u8],
     schemas: &BTreeMap<String, Schema>,
@@ -276,7 +327,7 @@ mod tests {
         assert_eq!((h.fields["Current"].tag, h.fields["Current"].offset), (b'f', 0));
         assert_eq!(h.fields["Maximum"].offset, 4);
         let s = &m.systems[0];
-        assert_eq!((s.name.as_str(), s.write.as_str(), s.read.as_str()), ("Gameplay.Regenerate", "Health", "Regeneration"));
+        assert_eq!((s.name.as_str(), s.columns.as_ref().unwrap().write.as_str(), s.columns.as_ref().unwrap().read.as_str()), ("Gameplay.Regenerate", "Health", "Regeneration"));
         let m = Manifest::parse("C\tPair{B:f,A:f}/8/0,4\n").unwrap();
         assert!(m.systems.is_empty());
         assert_eq!((m.components["Pair"].fields["A"].offset, m.components["Pair"].fields["B"].offset), (4, 0));
@@ -289,7 +340,7 @@ mod tests {
         let m = Manifest::parse(&format!("{HEALTH}N\tPosition{{X:f,Y:f}}/8/0,4\n{REGEN}{RUN}")).unwrap();
         assert!(!m.components["Health"].native && m.components["Position"].native && !m.components["Regeneration"].native);
         assert_eq!(m.components["Position"].descriptor, "Position{X:f,Y:f}/8/0,4");
-        assert_eq!(m.systems[0].read, "Regeneration");
+        assert_eq!(m.systems[0].columns.as_ref().unwrap().read, "Regeneration");
         let m = Manifest::parse("N\tA{X:f}/4/0\nC\tB{X:f}/4/0\n").unwrap();
         assert!(m.components["A"].native && !m.components["B"].native);
         let m = Manifest::parse("N\tPosition{X:f,Y:f}/8/0,4\n").unwrap();
@@ -299,7 +350,7 @@ mod tests {
     fn rejects_invalid_manifests() {
         for (text, needle) in [
             ("", "LF"), ("\u{feff}C\tA{X:f}/4/0\n", "BOM"), ("C\tA{X:f}/4/0", "LF"), ("C\tA{X:f}/4/0\r\n", "LF"),
-            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N or U"),
+            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N, R or U"),
             ("C\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"), ("C\tB{X:f}/4/0\nC\tA{X:f}/4/0\n", "sorted"),
             ("N\tA{X:f}/4/0\nN\tA{X:f}/4/0\n", "duplicate component"), ("N\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"),
             ("C\tB{X:f}/4/0\nN\tA{X:f}/4/0\n", "sorted"),
@@ -330,22 +381,46 @@ mod tests {
         assert!(err(Manifest::parse(&duplicate)).contains("duplicate system"));
     }
     #[test]
+    fn resource_manifest_and_startup_are_checked_separately_from_components() {
+        let schema = "C\tA{X:f}/4/0\nR\tB{X:f}/4/0\nR\tC{X:f}/4/0\n";
+        for line in [
+            "R\tA{X:f}/4/0", "C\tC{X:f}/4/0", "U\tG.R\tA\tB", "U\tG.R\t\t\t+A",
+            "U\tG.R\t\t\t+B\t-B", "U\tG.R\t\t", "U\tG.R\t\t\tT", "U\tG.R\t\t\t+C\tT\tT",
+        ] {
+            assert!(Manifest::parse(&format!("{schema}{line}\n")).is_err(), "{line}");
+        }
+        let m = Manifest::parse(&format!("{schema}U\tG.R\t\t\t+B\t-C\tT\n")).unwrap();
+        let value = &[0; 4][..];
+        let startup = |fields: &[(&str, &[u8])]| {
+            let mut data = payload(&[fields]);
+            data[..4].copy_from_slice(&0i32.to_le_bytes());
+            data
+        };
+        let good = startup(&[("B", value), ("C", value)]);
+        assert_eq!(m.startup(&good).unwrap().resources.len(), 2);
+        for len in 0..good.len() { assert!(m.startup(&good[..len]).is_err()); }
+        assert!(m.startup(&startup(&[("B", value)])).is_err());
+        assert!(m.startup(&startup(&[("B", value), ("B", value)])).is_err());
+        assert!(m.startup(&startup(&[("A", value), ("C", value)])).is_err());
+        assert!(m.startup(&payload(&[&[("B", value)]])).is_err());
+    }
+    #[test]
     fn decodes_spawns() {
         let m = Manifest::parse(&format!("{HEALTH}{REGEN}")).unwrap();
         let health: Vec<u8> = [1.5f32, 2.5].iter().flat_map(|v| v.to_le_bytes()).collect();
         let regen = 3.0f32.to_le_bytes();
         let e0 = &[("Health", &health[..]), ("Regeneration", &regen[..])];
         let e1 = &[("Regeneration", &regen[..])];
-        let spawns = m.spawns(&payload(&[e0, e1])).unwrap();
+        let spawns = m.startup(&payload(&[e0, e1])).unwrap().spawns;
         assert_eq!(spawns.len(), 2);
         assert_eq!(spawns[0][0], ("Health".to_owned(), health));
         assert_eq!(spawns[0][1], ("Regeneration".to_owned(), regen.to_vec()));
         assert_eq!(spawns[1].len(), 1);
         assert_eq!(spawns[1][0], ("Regeneration".to_owned(), regen.to_vec()));
-        assert!(m.spawns(&0i32.to_le_bytes()).unwrap().is_empty());
+        assert!(m.startup(&0i32.to_le_bytes()).unwrap().spawns.is_empty());
         let data = [0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3];
         let bytes = payload(&[&[("Health", &data)]]);
-        let one = Manifest::parse(HEALTH).unwrap().spawns(&bytes).unwrap();
+        let one = Manifest::parse(HEALTH).unwrap().startup(&bytes).unwrap().spawns;
         assert_eq!(one[0][0], ("Health".to_owned(), data.to_vec()));
     }
     #[test]
@@ -353,7 +428,7 @@ mod tests {
         let m = Manifest::parse(&format!("{HEALTH}{REGEN}")).unwrap();
         let h = [0u8; 8];
         let good = payload(&[&[("Health", &h)]]);
-        for len in 0..good.len() { assert!(m.spawns(&good[..len]).is_err(), "prefix {len}"); }
+        for len in 0..good.len() { assert!(m.startup(&good[..len]).is_err(), "prefix {len}"); }
         let mut trailing = good.clone(); trailing.push(0);
         let bad_utf8 = cat(&[&ints(&[1, 1, 2]), &[0xff, 0xfe]]);
         let short_data = cat(&[&ints(&[1, 1, 6]), b"Health", &ints(&[8]), &[0, 0, 0]]);
@@ -372,7 +447,7 @@ mod tests {
             (&wrong, "expected 8"), (&duplicate, "duplicate component"), (&unknown, "unknown component"),
             (&too_many, "exceeds the 2 declared"),
         ] {
-            let message = err(m.spawns(bytes));
+            let message = err(m.startup(bytes));
             assert!(message.contains(needle), "{needle}: {message}");
         }
     }

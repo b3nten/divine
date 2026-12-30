@@ -2,7 +2,7 @@
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport, install_resources,
-    manifest::{self, Command, Manifest, Schema, Spawn},
+    manifest::{self, Command, Manifest, Schema, Spawn, Startup},
     native::{Native, Transform},
 };
 use bevy_app::{App, Plugin, Update};
@@ -11,12 +11,14 @@ use bevy_ecs::{
     prelude::*,
     ptr::OwningPtr,
     query::QueryBuilder,
-    world::{EntityWorldMut, WorldId},
+    resource::IsResource,
+    world::{EntityWorldMut, WorldId, unsafe_world_cell::UnsafeWorldCell},
 };
 use bevy_transform::components::Transform as BevyTransform;
 use rust_cs::{CSharp, DynamicBatch, Error};
 use std::{
-    collections::BTreeMap, mem::MaybeUninit, path::Path, ptr::NonNull, sync::Mutex, time::Duration,
+    any::TypeId, collections::BTreeMap, mem::MaybeUninit, path::Path, ptr::NonNull, sync::Mutex,
+    time::Duration,
 };
 
 /// The IDs and schemas of the script components registered in this world.
@@ -115,7 +117,11 @@ impl ScriptComponents {
         self.insert(&mut world.spawn_empty(), spawn);
     }
 
-    fn insert(&self, entity: &mut EntityWorldMut<'_>, spawn: Spawn) {
+    fn insert(
+        &self,
+        entity: &mut EntityWorldMut<'_>,
+        spawn: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) {
         for (name, bytes) in spawn {
             let id = self.ids[&name];
             let schema = &self.schemas[&name];
@@ -167,16 +173,113 @@ fn target(world: &mut World, bits: u64) -> Result<EntityWorldMut<'_>, Error> {
         .map_err(|_| Error::new(format!("stale entity handle {id:?}")))
 }
 
+/// Metadata for script-defined resources. Values live in the Bevy world.
+#[derive(Resource, Clone)]
+pub struct ScriptResources(ScriptComponents);
+
+impl ScriptResources {
+    fn install(world: &mut World, schemas: BTreeMap<String, Schema>, values: Spawn) -> Self {
+        let registry = ScriptComponents::register(world, schemas, BTreeMap::new());
+        for (name, bytes) in values {
+            let id = registry.ids[&name];
+            let mut entity = world.spawn_empty();
+            registry.insert(&mut entity, [(name, bytes)]);
+            // Dynamic descriptors have no derive-generated required components.
+            // Bevy's marker hooks add this singleton to the world resource index.
+            entity.insert(IsResource::new(id));
+        }
+        Self(registry)
+    }
+
+    /// Look up a world-local resource ID for Bevy's untyped resource APIs.
+    pub fn id(&self, name: &str) -> Option<ComponentId> {
+        self.0.id(name)
+    }
+
+    fn field<T: 'static>(
+        &self,
+        world: &World,
+        name: &str,
+        field: &str,
+    ) -> Result<(ComponentId, usize), Error> {
+        if self.0.world != world.id() {
+            return Err(Error::new("resource registry belongs to another world"));
+        }
+        let id = self
+            .id(name)
+            .ok_or_else(|| Error::new(format!("unknown resource {name}")))?;
+        let types = [
+            (b'i', TypeId::of::<i32>()),
+            (b'u', TypeId::of::<u32>()),
+            (b'l', TypeId::of::<i64>()),
+            (b'L', TypeId::of::<u64>()),
+            (b'f', TypeId::of::<f32>()),
+            (b'd', TypeId::of::<f64>()),
+        ];
+        let member = self.0.schemas[name]
+            .fields
+            .get(field)
+            .filter(|f| types.contains(&(f.tag, TypeId::of::<T>())))
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "no {} resource field {name}.{field}",
+                    std::any::type_name::<T>()
+                ))
+            })?;
+        Ok((id, member.offset))
+    }
+
+    /// Read a numeric field using its exact Rust type (e.g. i32 for C# int).
+    pub fn read<T: Copy + 'static>(
+        &self,
+        world: &World,
+        name: &str,
+        field: &str,
+    ) -> Result<T, Error> {
+        let (id, offset) = self.field::<T>(world, name, field)?;
+        let data = world
+            .get_resource_by_id(id)
+            .ok_or_else(|| Error::new(format!("missing resource {name}")))?;
+        // SAFETY: field checked world identity and exact primitive type. The
+        // schema parser checked alignment and bounds before registration.
+        Ok(unsafe { data.as_ptr().add(offset).cast::<T>().read() })
+    }
+
+    /// Write a numeric field and mark the resource changed. Clone the registry
+    /// before borrowing the world mutably.
+    pub fn write<T: Copy + 'static>(
+        &self,
+        world: &mut World,
+        name: &str,
+        field: &str,
+        value: T,
+    ) -> Result<(), Error> {
+        let (id, offset) = self.field::<T>(world, name, field)?;
+        let data = world
+            .get_resource_mut_by_id(id)
+            .ok_or_else(|| Error::new(format!("missing resource {name}")))?;
+        // SAFETY: same checks as read, with exclusive access via MutUntyped.
+        unsafe {
+            data.into_inner()
+                .as_ptr()
+                .add(offset)
+                .cast::<T>()
+                .write(value)
+        };
+        Ok(())
+    }
+}
+
 struct Loaded {
     native: BTreeMap<String, Native>,
     script: rust_cs::Plugin,
     manifest: Manifest,
     batches: Vec<DynamicBatch>,
-    spawns: Vec<Spawn>,
+    startup: Startup,
     watch: bool,
 }
 
-/// Discovers `[Component]` and `[System]` declarations. Install once per App.
+/// Discovers `[Component]`, `[Resource]` and `[System]` declarations. Install once per App.
 /// No Rust component declarations or C# project files are required.
 pub struct DynamicPlugin(Mutex<Option<Loaded>>);
 
@@ -185,7 +288,7 @@ impl DynamicPlugin {
     ///
     /// # Safety
     /// Trust every script and future edit to respect synchronous span borrows:
-    /// no escaping references, writes to read-only columns, out-of-bounds access,
+    /// no escaping references, writes to read-only columns or resources, out-of-bounds access,
     /// or competing aliases (including via host callbacks).
     pub unsafe fn load(host: CSharp, path: impl AsRef<Path>) -> Result<Self, Error> {
         // SAFETY: same script contract as the builder.
@@ -194,7 +297,7 @@ impl DynamicPlugin {
 }
 
 impl DynamicBuilder {
-    /// Validate all native bindings and collect spawns before modifying any world.
+    /// Validate native bindings and collect startup values before modifying any world.
     ///
     /// # Safety
     /// All scripts, including future hot reloads, must honor the span borrow
@@ -209,26 +312,38 @@ impl DynamicBuilder {
         self.validate(&manifest)?;
         let mut batches = Vec::new();
         for system in &manifest.systems {
-            batches.push(script.dynamic_batch(
+            let (write, read) = system.columns.as_ref().map_or(("", ""), |c| {
+                (
+                    manifest.components[&c.write].descriptor.as_str(),
+                    manifest.components[&c.read].descriptor.as_str(),
+                )
+            });
+            let resources: Vec<_> = system
+                .resources
+                .iter()
+                .map(|r| (r.mutable, manifest.resources[&r.name].descriptor.as_str()))
+                .collect();
+            batches.push(script.dynamic_batch_with_resources(
                 &system.name,
-                &manifest.components[&system.write].descriptor,
-                &manifest.components[&system.read].descriptor,
+                write,
+                read,
+                &resources,
             )?);
         }
-        let spawns = manifest.spawns(&script.ecs_startup()?)?;
+        let startup = manifest.startup(&script.ecs_startup()?)?;
         Ok(DynamicPlugin(Mutex::new(Some(Loaded {
             native: self.native,
             script,
             manifest,
             batches,
-            spawns,
+            startup,
             watch: false,
         }))))
     }
 }
 
 impl DynamicPlugin {
-    /// Reload code only; a different component layout or update signature
+    /// Reload code only; a changed component, resource or system signature
     /// requires a new world. Startup commands are never replayed on reload.
     pub fn watch(mut self, interval: Duration, debounce: Duration) -> Self {
         let loaded = self.0.get_mut().unwrap().as_mut().unwrap();
@@ -245,7 +360,7 @@ impl Plugin for DynamicPlugin {
             mut script,
             manifest,
             batches,
-            spawns,
+            startup,
             watch,
         } = self
             .0
@@ -256,29 +371,45 @@ impl Plugin for DynamicPlugin {
         install_resources(app);
         let world = app.world_mut();
         let components = ScriptComponents::register(world, manifest.components, native);
-        for spawn in spawns {
+        let resources = ScriptResources::install(world, manifest.resources, startup.resources);
+        for spawn in startup.spawns {
             components.spawn(world, spawn);
         }
         let mut systems = Vec::new();
         for (system, batch) in manifest.systems.into_iter().zip(batches) {
-            let write = components.ids[&system.write];
-            let read = components.ids[&system.read];
-            assert_ne!(write, read, "ECS system cannot alias a writable column");
-            let query = QueryBuilder::<Entity>::new(world)
-                .mut_id(write)
-                .ref_id(read)
-                .build();
+            let columns = system.columns.map(|pair| {
+                let write = components.ids[&pair.write];
+                let read = components.ids[&pair.read];
+                assert_ne!(write, read, "ECS system cannot alias a writable column");
+                let query = QueryBuilder::<Entity>::new(world)
+                    .mut_id(write)
+                    .ref_id(read)
+                    .build();
+                TableQuery { query, write, read }
+            });
+            let bindings = system
+                .resources
+                .into_iter()
+                .map(|access| {
+                    let id = resources.0.ids[&access.name];
+                    ResourceBinding {
+                        id,
+                        name: access.name,
+                        mutable: access.mutable,
+                    }
+                })
+                .collect();
             systems.push(DynamicSystem {
                 name: system.name,
-                query,
+                columns,
                 batch,
-                write,
-                read,
+                bindings,
                 transform: components.transform,
                 projected: Vec::new(),
                 entities: Vec::new(),
             });
         }
+        world.insert_resource(resources);
         // Retain the original validated schema-to-ID mapping privately. User
         // resources may be removed or replaced, even from another world.
         world.insert_resource(components.clone());
@@ -339,12 +470,56 @@ impl Plugin for DynamicPlugin {
     }
 }
 
-struct DynamicSystem {
-    name: String,
+struct TableQuery {
     query: QueryState<Entity>,
-    batch: DynamicBatch,
     write: ComponentId,
     read: ComponentId,
+}
+
+struct ResourceBinding {
+    id: ComponentId,
+    name: String,
+    mutable: bool,
+}
+
+// SAFETY: only called under exclusive world access, once per dispatch group.
+// IDs are unique, world-local, and disjoint from the query's component IDs.
+// No resource access or structural change may overlap these borrows.
+unsafe fn borrow_resources(
+    world: UnsafeWorldCell<'_>,
+    bindings: &[ResourceBinding],
+) -> Result<Vec<*mut u8>, Error> {
+    for binding in bindings {
+        // Validate the full list before marking any resource changed.
+        if unsafe { world.get_resource_by_id(binding.id) }.is_none() {
+            return Err(Error::new(format!("missing resource {}", binding.name)));
+        }
+    }
+    Ok(bindings
+        .iter()
+        .map(|binding| {
+            if binding.mutable {
+                // SAFETY: exclusive access to this ID. Mark changed even on throw.
+                unsafe { world.get_resource_mut_by_id(binding.id) }
+                    .unwrap()
+                    .into_inner()
+                    .as_ptr()
+            } else {
+                // SAFETY: only passed to a preflighted read-only Res<T>.
+                unsafe { world.get_resource_by_id(binding.id) }
+                    .unwrap()
+                    .as_ptr()
+                    .cast_mut()
+            }
+        })
+        .collect())
+}
+
+struct DynamicSystem {
+    name: String,
+    columns: Option<TableQuery>,
+    batch: DynamicBatch,
+    bindings: Vec<ResourceBinding>,
     transform: Option<ComponentId>,
     projected: Vec<Transform>,
     entities: Vec<u64>,
@@ -361,18 +536,42 @@ impl DynamicSystem {
         components: &ScriptComponents,
     ) -> Result<(), Error> {
         let tick = world.change_tick();
-        // QueryState enforces world identity, updates for new archetypes, applies
-        // default filters, and rejects a non-dense query before exposing tables.
-        let rows = self
-            .query
-            .contiguous_iter(world)
+        let world = world.as_unsafe_world_cell();
+        let Some(columns) = &mut self.columns else {
+            // SAFETY: no entity borrows. Each checked resource is unique and
+            // remains live through this synchronous once-per-frame invocation.
+            let result = unsafe {
+                let resources = borrow_resources(world, &self.bindings)?;
+                script.call_ecs_system(
+                    &self.batch,
+                    (std::ptr::null_mut(), std::ptr::null()),
+                    &[],
+                    &resources,
+                    dt,
+                )?
+            };
+            pending.extend(manifest::commands(&result, &components.schemas)?);
+            report.logs.extend_from_slice(script.logs());
+            return Ok(());
+        };
+        // SAFETY: this exclusive system owns all column access. QueryState
+        // applies default filters, and only lends entity IDs to the iterator.
+        let rows = unsafe { columns.query.query_unchecked(world) }
+            .contiguous_iter_inner()
             .map_err(|e| Error::new(e.to_string()))?;
+        let mut resources = None;
         for entities in rows {
             let Some(&first) = entities.first() else {
                 continue;
             };
             let location = world.entities().get_spawned(first).unwrap();
-            let table = &world.storages().tables[location.table_id];
+            // SAFETY: unique bindings disjoint from table columns. Delay mutable
+            // access until a table matches, and end it before commands flush.
+            if resources.is_none() {
+                resources = Some(unsafe { borrow_resources(world, &self.bindings)? });
+            }
+            // SAFETY: exclusive world, only disjoint columns accessed below.
+            let table = &unsafe { world.storages() }.tables[location.table_id];
             // Fail closed if a future Bevy iterator returns only a subrange.
             if location.table_row.index() != 0 || table.entities().len() != entities.len() {
                 return Err(Error::new("expected a complete dense Bevy table"));
@@ -386,8 +585,8 @@ impl DynamicSystem {
             // the native column is accessed only as its true Rust type. Scripts
             // may not retain aliases; structural changes are deferred.
             let result = unsafe {
-                let write_projection = Some(self.write) == self.transform;
-                let read_projection = Some(self.read) == self.transform;
+                let write_projection = Some(columns.write) == self.transform;
+                let read_projection = Some(columns.read) == self.transform;
                 let transforms = if write_projection || read_projection {
                     let values = table
                         .get_data_slice_for::<BevyTransform>(self.transform.unwrap())
@@ -403,7 +602,7 @@ impl DynamicSystem {
                     self.projected.as_mut_ptr().cast()
                 } else {
                     table
-                        .get_component(self.write, location.table_row)
+                        .get_component(columns.write, location.table_row)
                         .unwrap()
                         .assert_unique()
                         .as_ptr()
@@ -412,20 +611,20 @@ impl DynamicSystem {
                     self.projected.as_ptr().cast()
                 } else {
                     table
-                        .get_component(self.read, location.table_row)
+                        .get_component(columns.read, location.table_row)
                         .unwrap()
                         .as_ptr()
                 };
                 // Mark the whole writable range, including summary and caller
                 // metadata for native components, even on partial writes.
-                for changed in table.get_changed_ticks_slice_for(self.write).unwrap() {
+                for changed in table.get_changed_ticks_slice_for(columns.write).unwrap() {
                     *changed.get() = tick;
                 }
-                if let Some(summary) = table.get_summary_tick(self.write) {
+                if let Some(summary) = table.get_summary_tick(columns.write) {
                     summary.set(tick);
                 }
                 if let Some(Some(locations)) =
-                    table.get_changed_by_slice_for(self.write).into_option()
+                    table.get_changed_by_slice_for(columns.write).into_option()
                 {
                     for caller in locations {
                         *caller.get() = std::panic::Location::caller();
@@ -433,8 +632,13 @@ impl DynamicSystem {
                 }
                 report.rows += entities.len();
                 report.batches += 1;
-                let result =
-                    script.call_ecs_batch(&self.batch, writable, readable, &self.entities, dt);
+                let result = script.call_ecs_system(
+                    &self.batch,
+                    (writable, readable),
+                    &self.entities,
+                    resources.as_deref().unwrap(),
+                    dt,
+                );
                 // Match direct-column exception semantics: writes before a throw
                 // are observable, even though structural commands are discarded.
                 if write_projection {

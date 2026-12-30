@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
@@ -19,6 +20,23 @@ namespace RustCS.Ecs
     [AttributeUsage(AttributeTargets.Struct, Inherited = false, AllowMultiple = false)]
     public sealed class NativeComponentAttribute : Attribute
     {
+    }
+
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
+    public sealed class ResourceAttribute : Attribute { }
+
+    public readonly ref struct Res<T> where T : unmanaged
+    {
+        private readonly ReadOnlySpan<T> data;
+        internal unsafe Res(void** resources, int index) => data = new(resources[index], 1);
+        public ref readonly T Value => ref data[0];
+    }
+
+    public readonly ref struct ResMut<T> where T : unmanaged
+    {
+        private readonly Span<T> data;
+        internal unsafe ResMut(void** resources, int index) => data = new(resources[index], 1);
+        public ref T Value => ref data[0];
     }
 
     public enum Schedule
@@ -67,6 +85,7 @@ namespace RustCS.Ecs
 
     public static class Commands
     {
+        public static void InsertResource<T>(T value) where T : unmanaged => RustCS.Bridge.EcsInsertResource(value);
         public static void Spawn(params object[] components) => RustCS.Bridge.EcsSpawn(components);
         public static void Despawn(Entity entity) => RustCS.Bridge.EcsDespawn(entity);
         public static void Insert(Entity entity, params object[] components) => RustCS.Bridge.EcsInsert(entity, components);
@@ -179,22 +198,25 @@ namespace RustCS
             public byte[] Manifest = Array.Empty<byte>();
             public List<Action> Startups = new();
             public Dictionary<Type, EcsComponent> Components = new();
+            public Dictionary<Type, EcsComponent> Resources = new();
         }
 
         private sealed class EcsUpdate
         {
             public string Key = "";
             public MethodInfo Method = null!;
-            public EcsComponent Writable = null!;
-            public EcsComponent Readable = null!;
-            public bool TimeFirst;
+            public EcsComponent? Writable;
+            public EcsComponent? Readable;
+            public readonly List<(char Mode, EcsComponent Schema)> Resources = new();
+            public bool HasTime;
         }
 
         private sealed class SpawnCollector
         {
-            public readonly Dictionary<Type, EcsComponent> Components;
+            public readonly EcsState State;
             public readonly List<byte[]> Entities = new();
-            public SpawnCollector(Dictionary<Type, EcsComponent> components) => Components = components;
+            public readonly Dictionary<Type, object> Resources = new();
+            public SpawnCollector(EcsState state) => State = state;
         }
 
         private sealed class CommandCollector
@@ -203,11 +225,6 @@ namespace RustCS
             public readonly List<byte[]> Commands = new();
             public CommandCollector(Dictionary<Type, EcsComponent> components) => Components = components;
         }
-
-        private delegate void QueryFirstSystem<W, R>(Query<Write<W>, Read<R>> query, Time time)
-            where W : unmanaged where R : unmanaged;
-        private delegate void TimeFirstSystem<W, R>(Time time, Query<Write<W>, Read<R>> query)
-            where W : unmanaged where R : unmanaged;
 
         [ThreadStatic] private static SpawnCollector? spawnCollector;
         [ThreadStatic] private static CommandCollector? commandCollector;
@@ -220,17 +237,21 @@ namespace RustCS
             var types = assembly.GetTypes().OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
             var byName = new Dictionary<string, EcsComponent>(StringComparer.Ordinal);
             var byType = new Dictionary<Type, EcsComponent>();
+            var resources = new Dictionary<Type, EcsComponent>();
             foreach (var type in types)
             {
                 bool script = type.GetCustomAttribute<ComponentAttribute>(inherit: false) != null;
                 bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
-                if (!script && !native) continue;
+                bool resource = type.IsDefined(typeof(ResourceAttribute), false);
+                if (!script && !native && !resource) continue;
+                if (resource && (script || native))
+                    throw new ArgumentException($"Resource '{type}' cannot also be a component.");
                 if (script && native)
                     throw new ArgumentException($"Component type '{type}' must not use both [Component] and [NativeComponent].");
-                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type);
+                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, resource ? "Resource" : "Component");
                 if (!byName.TryAdd(component.Name, component))
-                    throw new ArgumentException($"Duplicate component name '{component.Name}'.");
-                byType.Add(type, component);
+                    throw new ArgumentException($"Duplicate component or resource name '{component.Name}'.");
+                (resource ? resources : byType).Add(type, component);
             }
             var updates = new List<EcsUpdate>();
             var startups = new List<(string Key, Action Callback)>();
@@ -252,6 +273,9 @@ namespace RustCS
                         throw new ArgumentException($"System '{key}' must not be generic.");
                     if (!method.IsStatic || method.ReturnType != typeof(void))
                         throw new ArgumentException($"System '{key}' must be a static void method.");
+                    if (method.IsAbstract || method.IsDefined(typeof(UnmanagedCallersOnlyAttribute), false)
+                        || method.CallingConvention.HasFlag(CallingConventions.VarArgs))
+                        throw new ArgumentException($"System '{key}' must be callable as a managed method with fixed parameters.");
                     if (method.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false))
                         throw new ArgumentException($"System '{key}' must be synchronous.");
                     var parameters = method.GetParameters();
@@ -263,7 +287,7 @@ namespace RustCS
                             startups.Add((key, (Action)method.CreateDelegate(typeof(Action))));
                             break;
                         case Schedule.Update:
-                            updates.Add(ParseUpdateSystem(key, method, parameters, byType));
+                            updates.Add(ParseUpdateSystem(key, method, parameters, byType, resources));
                             break;
                         default:
                             throw new ArgumentException($"System '{key}' has unsupported schedule '{attribute.Schedule}'.");
@@ -274,59 +298,57 @@ namespace RustCS
             startups.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
             var manifest = new StringBuilder();
             foreach (var component in byName.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
-                manifest.Append(component.Native ? "N\t" : "C\t").Append(component.Descriptor).Append('\n');
-            foreach (var update in updates)
-                manifest.Append("U\t").Append(update.Key).Append('\t')
-                    .Append(update.Writable.Name).Append('\t').Append(update.Readable.Name).Append('\n');
-            var register = typeof(Bridge).GetMethod(nameof(RegisterEcsBatch), BindingFlags.NonPublic | BindingFlags.Static)
-                ?? throw new InvalidOperationException("Missing ECS batch registration method.");
+                manifest.Append(resources.ContainsKey(component.Type) ? "R\t" : component.Native ? "N\t" : "C\t")
+                    .Append(component.Descriptor).Append('\n');
             foreach (var update in updates)
             {
+                manifest.Append("U\t").Append(update.Key).Append('\t')
+                    .Append(update.Writable?.Name).Append('\t').Append(update.Readable?.Name);
+                foreach (var (mode, schema) in update.Resources)
+                    manifest.Append('\t').Append(mode).Append(schema.Name);
+                if (update.Resources.Count != 0 && update.HasTime) manifest.Append("\tT");
+                manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
-                register.MakeGenericMethod(update.Writable.Type, update.Readable.Type)
-                    .Invoke(null, new object[] { plugin, update });
+                RegisterEcsBatch(plugin, update);
             }
             plugin.Ecs = new EcsState
             {
                 Manifest = ScriptHost.Utf8.GetBytes(manifest.ToString()),
                 Startups = startups.Select(s => s.Callback).ToList(),
                 Components = byType,
+                Resources = resources,
             };
         }
 
         private static EcsUpdate ParseUpdateSystem(string key, MethodInfo method, ParameterInfo[] parameters,
-            Dictionary<Type, EcsComponent> components)
+            Dictionary<Type, EcsComponent> components, Dictionary<Type, EcsComponent> resources)
         {
-            if (parameters.Length != 2)
-                throw new ArgumentException($"Update system '{key}' must take (Query<Write<W>, Read<R>>, Time).");
+            var update = new EcsUpdate { Key = key, Method = method };
             Type? queryType = null;
-            bool sawTime = false, timeFirst = false;
-            for (int i = 0; i < parameters.Length; i++)
+            var seen = new HashSet<Type>();
+            foreach (var parameter in parameters)
             {
-                var parameter = parameters[i];
                 var type = parameter.ParameterType;
-                if (type.IsByRef)
-                    throw new ArgumentException($"Update system '{key}' parameter '{parameter.Name}' must not be passed by reference.");
-                if (type == typeof(Time))
-                {
-                    if (sawTime) throw new ArgumentException($"Update system '{key}' must take exactly one Time parameter.");
-                    sawTime = true;
-                    timeFirst = i == 0;
-                }
-                else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Query<,>))
-                {
-                    if (queryType != null)
-                        throw new ArgumentException($"Update system '{key}' must take exactly one Query parameter.");
+                var generic = type.IsGenericType ? type.GetGenericTypeDefinition() : null;
+                if (type == typeof(Time) && !update.HasTime)
+                    update.HasTime = true;
+                else if (generic == typeof(Query<,>) && queryType == null)
                     queryType = type;
-                }
-                else
+                else if (generic == typeof(Res<>) || generic == typeof(ResMut<>))
                 {
-                    throw new ArgumentException($"Update system '{key}' parameter '{parameter.Name}' has unsupported type '{type}'.");
+                    var value = type.GetGenericArguments()[0];
+                    if (!resources.TryGetValue(value, out var schema))
+                        throw new ArgumentException($"System '{key}' requests unregistered resource '{value}'.");
+                    if (!seen.Add(value))
+                        throw new ArgumentException($"System '{key}' requests duplicate resource '{value}'.");
+                    update.Resources.Add((generic == typeof(ResMut<>) ? '+' : '-', schema));
                 }
+                else throw new ArgumentException($"Update system '{key}' must take unique Query, Time or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
             }
-            if (queryType == null || !sawTime)
-                throw new ArgumentException($"Update system '{key}' must take (Query<Write<W>, Read<R>>, Time).");
+            if (update.Resources.Count == 0 && (queryType == null || !update.HasTime))
+                throw new ArgumentException($"Update system '{key}' must take (Query<Write<W>, Read<R>>, Time) or resource parameters.");
+            if (queryType == null) return update;
             var args = queryType.GetGenericArguments();
             if (!args[0].IsGenericType || args[0].GetGenericTypeDefinition() != typeof(Write<>)
                 || !args[1].IsGenericType || args[1].GetGenericTypeDefinition() != typeof(Read<>))
@@ -341,42 +363,44 @@ namespace RustCS
                 throw new ArgumentException($"Update system '{key}' readable type '{readableType}' is not a registered component.");
             if (writableType == readableType)
                 throw new ArgumentException($"Update system '{key}' must use distinct writable and readable components.");
-            return new EcsUpdate { Key = key, Method = method, Writable = writable, Readable = readable, TimeFirst = timeFirst };
+            update.Writable = writable;
+            update.Readable = readable;
+            return update;
         }
 
-        private static EcsComponent CreateEcsComponent(Type type)
+        private static EcsComponent CreateEcsComponent(Type type, string kind)
         {
             if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsByRefLike || type.IsPointer
                 || type.IsGenericType || type.ContainsGenericParameters
                 || type.DeclaringType is { ContainsGenericParameters: true })
-                throw new ArgumentException($"Component type '{type}' must be a non-generic, non-enum, non-ref-like value type.");
+                throw new ArgumentException($"{kind} type '{type}' must be a non-generic, non-enum, non-ref-like value type.");
             if (!IsCanonicalName(type.Name))
-                throw new ArgumentException($"Component type name '{type.Name}' is not canonical UpperCamelCase.");
+                throw new ArgumentException($"{kind} type name '{type.Name}' is not canonical UpperCamelCase.");
             var layout = type.StructLayoutAttribute;
             if (layout is not { Value: LayoutKind.Sequential, Pack: 0, Size: 0 })
-                throw new ArgumentException($"Component type '{type}' must use default sequential layout.");
+                throw new ArgumentException($"{kind} type '{type}' must use default sequential layout.");
             var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
             if (fields.Length == 0)
-                throw new ArgumentException($"Component type '{type}' must have at least one field.");
+                throw new ArgumentException($"{kind} type '{type}' must have at least one field.");
             var ordered = new List<(int Offset, FieldInfo Field, byte Tag, int Size)>(fields.Length);
             foreach (var field in fields)
             {
                 if (field.IsStatic || !field.IsPublic)
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' must be a public instance field.");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' must be a public instance field.");
                 if (field.IsDefined(typeof(FieldOffsetAttribute), inherit: false))
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' must not use [FieldOffset].");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' must not use [FieldOffset].");
                 if (!IsCanonicalName(field.Name))
-                    throw new ArgumentException($"Component '{type.Name}' field name '{field.Name}' is not canonical UpperCamelCase.");
+                    throw new ArgumentException($"{kind} '{type.Name}' field name '{field.Name}' is not canonical UpperCamelCase.");
                 if (!PodField(field.FieldType, out byte tag, out int fieldSize))
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' has unsupported type '{field.FieldType}'.");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has unsupported type '{field.FieldType}'.");
                 int offset;
                 try { offset = Marshal.OffsetOf(type, field.Name).ToInt32(); }
                 catch (Exception error)
                 {
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' has invalid layout: {error.Message}");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has invalid layout: {error.Message}");
                 }
                 if (offset < 0)
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' has negative offset {offset}.");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' has negative offset {offset}.");
                 ordered.Add((offset, field, tag, fieldSize));
             }
             ordered.Sort((a, b) => a.Offset.CompareTo(b.Offset));
@@ -387,7 +411,7 @@ namespace RustCS
             {
                 var (offset, field, tag, fieldSize) = ordered[i];
                 if (offset != expected)
-                    throw new ArgumentException($"Component '{type.Name}' field '{field.Name}' offset {offset} is not contiguous (expected {expected}); padding and overlap are not allowed.");
+                    throw new ArgumentException($"{kind} '{type.Name}' field '{field.Name}' offset {offset} is not contiguous (expected {expected}); padding and overlap are not allowed.");
                 if (i != 0) { schema.Append(','); offsets.Append(','); }
                 schema.Append(field.Name).Append(':').Append((char)tag);
                 offsets.Append(offset);
@@ -397,7 +421,7 @@ namespace RustCS
             int managedSize = ManagedSize(type);
             int marshaledSize = Marshal.SizeOf(type);
             if (managedSize != expected || marshaledSize != expected)
-                throw new ArgumentException($"Component '{type.Name}' size mismatch: fields cover {expected} byte(s), CLR sizeof {managedSize}, marshaled size {marshaledSize}.");
+                throw new ArgumentException($"{kind} '{type.Name}' size mismatch: fields cover {expected} byte(s), CLR sizeof {managedSize}, marshaled size {marshaledSize}.");
             string descriptor = $"{schema}/{expected}/{offsets}";
             return new EcsComponent(type, type.Name, descriptor, expected, CreateComponentWriter(type), false);
         }
@@ -443,31 +467,60 @@ namespace RustCS
             stream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref typed, 1)));
         };
 
-        private static void RegisterEcsBatch<W, R>(Plugin plugin, EcsUpdate update)
-            where W : unmanaged where R : unmanaged
+        // Query and resource views are stack-only and cannot be boxed for
+        // MethodInfo.Invoke. Build one typed call site per collectible system.
+        private static void RegisterEcsBatch(Plugin plugin, EcsUpdate update)
         {
-            // Adapt both signatures once. Never capture borrowed native pointers
-            // in an Action or store the row buffers in the command collector.
-            QueryFirstSystem<W, R> system;
-            if (update.TimeFirst)
+            var adapter = new DynamicMethod(update.Key, typeof(void),
+                new[] { typeof(void*), typeof(void*), typeof(int), typeof(float), typeof(ulong*), typeof(void**) },
+                update.Method.Module, skipVisibility: true);
+            var il = adapter.GetILGenerator();
+            int index = 0;
+            foreach (var parameter in update.Method.GetParameters())
             {
-                var reverse = update.Method.CreateDelegate<TimeFirstSystem<W, R>>();
-                system = (query, time) => reverse(time, query);
+                Type type = parameter.ParameterType;
+                if (type == typeof(Time))
+                {
+                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Newobj, typeof(Time).GetConstructor(new[] { typeof(float) })!);
+                }
+                else if (type.GetGenericTypeDefinition() == typeof(Query<,>))
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                    var create = typeof(Bridge).GetMethod(nameof(CreateQuery), BindingFlags.Static | BindingFlags.NonPublic)!;
+                    il.Emit(OpCodes.Call, create.MakeGenericMethod(update.Writable!.Type, update.Readable!.Type));
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldc_I4, index++);
+                    il.Emit(OpCodes.Newobj, type.GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, new[] { typeof(void**), typeof(int) }, null)!);
+                }
             }
-            else system = update.Method.CreateDelegate<QueryFirstSystem<W, R>>();
-            BatchInvoker invoke = (writable, readable, count, dt, entities) =>
-                InvokeEcsUpdate(plugin, system, CreateQuery<W, R>(writable, readable, count, entities), dt, entities != null);
-            plugin.BatchExports.Add(update.Key,
-                new BatchExport(invoke, update.Writable.Descriptor, update.Readable.Descriptor,
-                    update.Writable.Size, update.Readable.Size));
+            il.Emit(OpCodes.Call, update.Method);
+            il.Emit(OpCodes.Ret);
+            var system = adapter.CreateDelegate<BatchInvoker>();
+            // Reject invalid call sites before installing a candidate, even if
+            // its query will be empty on the first frame.
+            RuntimeHelpers.PrepareDelegate(system);
+            BatchInvoker invoke = (write, read, count, dt, entities, resources) =>
+                InvokeEcsUpdate(plugin, system, write, read, count, dt, entities, resources);
+            plugin.BatchExports.Add(update.Key, new BatchExport(invoke,
+                update.Writable?.Descriptor ?? "", update.Readable?.Descriptor ?? "",
+                update.Writable?.Size ?? 0, update.Readable?.Size ?? 0,
+                update.Resources.Select(r => r.Mode + r.Schema.Descriptor).ToArray()));
         }
 
-        private static void InvokeEcsUpdate<W, R>(Plugin plugin, QueryFirstSystem<W, R> system,
-            Query<Write<W>, Read<R>> query, float dt, bool allowCommands) where W : unmanaged where R : unmanaged
+        private static void InvokeEcsUpdate(Plugin plugin, BatchInvoker system, void* write, void* read,
+            int count, float dt, ulong* entities, void** resources)
         {
-            if (!allowCommands)
+            if (entities == null && resources == null)
             {
-                system(query, new Time(dt));
+                system(write, read, count, dt, entities, resources);
                 return;
             }
             var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
@@ -475,7 +528,7 @@ namespace RustCS
             commandCollector = collector;
             try
             {
-                system(query, new Time(dt));
+                system(write, read, count, dt, entities, resources);
                 if (collector.Commands.Count == 0) return;
                 using var stream = new MemoryStream();
                 using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
@@ -509,13 +562,12 @@ namespace RustCS
         {
             if (plugin.EcsStartupRan) throw new InvalidOperationException("ECS startup systems have already run.");
             plugin.EcsStartupRan = true;
-            var ecs = plugin.Ecs;
-            var collector = new SpawnCollector(ecs?.Components ?? new Dictionary<Type, EcsComponent>());
+            var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run.");
+            var collector = new SpawnCollector(ecs);
             spawnCollector = collector;
             try
             {
-                if (ecs != null)
-                    foreach (var startup in ecs.Startups) startup();
+                foreach (var startup in ecs.Startups) startup();
             }
             finally { spawnCollector = null; }
             using var stream = new MemoryStream();
@@ -523,8 +575,22 @@ namespace RustCS
             {
                 writer.Write(collector.Entities.Count);
                 foreach (byte[] entity in collector.Entities) writer.Write(entity);
+                foreach (var schema in ecs.Resources.Values)
+                    if (!collector.Resources.ContainsKey(schema.Type))
+                        throw new InvalidOperationException($"Missing startup resource '{schema.Name}'. Use Commands.InsertResource.");
+                if (ecs.Resources.Count != 0)
+                    writer.Write(EncodeEntity(collector.Resources.Values.ToArray(), ecs.Resources, "InsertResource"));
             }
             EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+        }
+
+        internal static void EcsInsertResource<T>(T value) where T : unmanaged
+        {
+            var collector = spawnCollector ?? throw new InvalidOperationException("Commands.InsertResource is only allowed during startup.");
+            if (!collector.State.Resources.ContainsKey(typeof(T)))
+                throw new ArgumentException($"Type '{typeof(T)}' is not a registered resource.");
+            if (!collector.Resources.TryAdd(typeof(T), value))
+                throw new ArgumentException($"Duplicate startup resource '{typeof(T)}'.");
         }
 
         internal static void EcsSpawn(object[] components)
@@ -540,7 +606,7 @@ namespace RustCS
             }
             var collector = spawnCollector
                 ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup or an ECS update system.");
-            collector.Entities.Add(EncodeEntity(components, collector.Components, "Spawn"));
+            collector.Entities.Add(EncodeEntity(components, collector.State.Components, "Spawn"));
         }
 
         internal static void EcsDespawn(Entity entity)

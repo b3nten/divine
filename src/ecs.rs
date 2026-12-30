@@ -1,4 +1,4 @@
-//! Bridge support for runtime-defined component schemas. The Bevy adapter
+//! Bridge support for runtime-defined component and resource schemas. The Bevy adapter
 //! owns schema validation and storage, not the core scripting library.
 use crate::{
     CSharp, Error, Plugin, batch,
@@ -21,7 +21,7 @@ impl CSharp {
         Ok(descriptor)
     }
 
-    /// Generate the script entry point for `[Component]` and `[System]` discovery.
+    /// Generate the script entry point for component, resource and system discovery.
     /// In this mode scripts contain declarations, not top-level statements.
     pub fn enable_ecs(&mut self) {
         self.registry.ecs = true;
@@ -29,7 +29,7 @@ impl CSharp {
 }
 
 impl Plugin {
-    /// Stable component layouts and ordered systems for this script instance.
+    /// Stable component and resource layouts and ordered systems for this script instance.
     pub fn ecs_manifest(&self) -> Option<&str> {
         self.manifest.as_deref()
     }
@@ -38,7 +38,7 @@ impl Plugin {
         let data = host::call(&self.host.registry, Op::EcsManifest, id, &[], 0.)?.result;
         if data.is_empty() {
             return Err(Error::new(
-                "ECS scripts must declare components and use the generated entry point",
+                "ECS scripts must declare components or resources and use the generated entry point",
             ));
         }
         String::from_utf8(data).map_err(|_| Error::new("invalid ECS manifest encoding"))
@@ -57,7 +57,7 @@ impl Plugin {
                 let (a, b) = (old.next(), new.next());
                 if a != b || a.is_none() {
                     return Err(Error::new(format!(
-                        "ECS schema changed: expected `{}`, got `{}`; restart to change components or system signatures",
+                        "ECS schema changed: expected `{}`, got `{}`; restart to change components, resources or system signatures",
                         a.unwrap_or("<none>"),
                         b.unwrap_or("<none>")
                     )));
@@ -67,7 +67,7 @@ impl Plugin {
         Ok(())
     }
 
-    /// Execute the initial startup methods and collect owned spawn requests.
+    /// Execute the initial startup methods and collect owned spawn and resource requests.
     /// Managed reloads do not call this automatically.
     pub fn ecs_startup(&mut self) -> Result<Vec<u8>, Error> {
         let out = host::call(
@@ -89,7 +89,23 @@ impl Plugin {
         write: &str,
         read: &str,
     ) -> Result<DynamicBatch, Error> {
-        let payload = batch::request_payload(name, write, read)?;
+        self.dynamic_batch_with_resources(name, write, read, &[])
+    }
+
+    /// Check the ordered resource access modes (true for writable) and exact
+    /// descriptors. Use two empty column descriptors for a query-free system.
+    pub fn dynamic_batch_with_resources(
+        &self,
+        name: &str,
+        write: &str,
+        read: &str,
+        resources: &[(bool, &str)],
+    ) -> Result<DynamicBatch, Error> {
+        let mut payload = batch::request_payload(name, write, read)?;
+        for &(mutable, descriptor) in resources {
+            let mode = if mutable { '+' } else { '-' };
+            crate::interop::write_string(&mut payload, &format!("{mode}{descriptor}"))?;
+        }
         host::validate_batch(&self.host.registry, self.instance.id, &payload)?;
         Ok(DynamicBatch { payload })
     }
@@ -108,6 +124,25 @@ impl Plugin {
         entities: &[u64],
         dt: f32,
     ) -> Result<Vec<u8>, Error> {
+        // SAFETY: caller covers both columns, no resource pointers supplied.
+        unsafe { self.call_ecs_system(batch, (write, read), entities, &[], dt) }
+    }
+
+    /// Invoke an ECS update with additional borrowed resources in declaration order.
+    ///
+    /// # Safety
+    /// The column contract of [`Self::call_ecs_batch`] applies. For a query-free
+    /// system use null columns and no entities. Each resource must point to one
+    /// live, initialized, aligned value of its checked layout. Writable resources
+    /// require exclusive access. All borrows must be disjoint and synchronous.
+    pub unsafe fn call_ecs_system(
+        &mut self,
+        batch: &DynamicBatch,
+        columns: (*mut u8, *const u8),
+        entities: &[u64],
+        resources: &[*mut u8],
+        dt: f32,
+    ) -> Result<Vec<u8>, Error> {
         let count =
             i32::try_from(entities.len()).map_err(|_| Error::new("too many rows for ECS batch"))?;
         // SAFETY: the caller supplies the matching columns; entities lives
@@ -118,9 +153,9 @@ impl Plugin {
                 self.instance.id,
                 &batch.payload,
                 dt,
-                (write, read),
-                count,
-                entities.as_ptr(),
+                columns,
+                (count, entities.as_ptr()),
+                resources,
             )
         }?;
         self.instance.logs = out.logs;
@@ -152,8 +187,8 @@ impl Plugin {
                 &batch.payload,
                 dt,
                 (write, read),
-                count,
-                std::ptr::null(),
+                (count, std::ptr::null()),
+                &[],
             )
         }?;
         self.instance.logs = out.logs;

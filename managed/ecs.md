@@ -1,4 +1,4 @@
-# C#-declared components and systems: bridge v9
+# C#-declared components, resources and systems (bridge v10)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -20,7 +20,30 @@ public static class Gameplay {
 }
 ```
 
-* ABI `DispatchV9` (see [mixed native queries](mixed.md)). **Op 9**: instance id, no payload. Emit kind 2 once: UTF-8 manifest, each line terminated by LF, no BOM. Component lines sorted by name `C\tHealth{Current:f,Maximum:f}/8/0,4\n` (full descriptor as in batches.md). Use `N` instead of `C` for explicitly bound native columns. Then update systems in deterministic order `U\tGameplay.Regenerate\tHealth\tRegeneration\n` using fully qualified declaring type and method name for batch export key. Unique component simple names `[A-Z][a-zA-Z0-9]*`, same for fields. Flat numeric fields only, same six tags as CSharpPod, no padding, no overlapping fields, default sequential CLR layout. Size and offsets must agree across the bridge. Reject unsupported signatures, invalid component fields, generics and duplicate/conflicting names. Startup methods run ONLY when explicitly requested with op 10. No automatic spawns on reload.
-* **Op 10**: invoke `[System(Schedule.Startup)]` once to collect `Commands.Spawn(params object[] components)` into a buffer (no retained object references). Emit kind 2 once: i32 entity count, then for each entity i32 component count and for each component an i32-length-prefixed UTF-8 name followed by i32 byte length and raw component bytes. Nonempty component set, no duplicate type per entity. Little endian, no trailing bytes. Update-time commands use the separate deferred op 7 result. No additional scalar or value codecs needed.
-* Op 7 as before. Each update handler is bound during discovery as a batch delegate on the owning plugin, with descriptors from op 9, validated at invocation. One callback per nonempty matching table, single-batch Query facade. No managed pointer retained after return. Old instance preserved when reload candidate's manifest differs; startup side effects never run on reload. Managed code change only (same signatures, order, schemas) may reload.
-* Rust adapter `unsafe { DynamicPlugin::load(CSharp::new(), path) }?` from rust_cs_bevy. Automatically enables ECS mode. `watch(interval, debounce)`. One dynamic plugin per App. Runs in CSharpUpdate, reports via ScriptReport. Bevy owns the registered table components; Rust stores schema/ComponentId metadata and QueryState, not a second world. Use `world.resource::<ScriptComponents>().id("Health") -> Option<ComponentId>` and `.read_f32(world, entity, "Health", "Current") -> Result<f32, rust_cs::Error>` for diagnostics. Initial dynamic implementation runs in an exclusive Bevy system, with no world references escaping to scripts.
+## Manifest and reload
+
+Op 9 of `DispatchV10` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+
+- Declare schemas in ordinal simple-name order across all three kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md) and `R` for a script resource. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
+- Update lines follow in ordinal fully qualified method-name order. Each line has tab-separated fields for `U`, method name, writable component name and readable component name. Use two empty component fields for a query-free system.
+- Append one field per resource in parameter order. Prefix a writable name with `+` and a read-only name with `-`. Repeating a type is invalid. With resources, append a final `T` when Time is present. Without resources, query and Time are both required and the original four fields suffice.
+
+Examples with escaped tabs and line endings follow.
+
+```text
+U\tGame.Tick\t\t\t+GameState\t-Settings\tT\n
+U\tGame.Move\tTransform\tVelocity\t-Settings\n
+U\tGameplay.Regenerate\tHealth\tRegeneration\n
+```
+
+## Startup
+
+Op 10 calls startup methods once during initial load. The kind-2 buffer starts with a little-endian i32 entity count and one record per spawn. Each record contains a positive i32 item count followed by each item's i32-length-prefixed UTF-8 name and i32-length-prefixed raw bytes. If the manifest declares any resources, append exactly one further record containing every resource once. Components and resources use separate schema maps. Validate names, sizes, uniqueness, completeness and end of input before touching the world.
+
+The adapter registers each resource with its own world-local descriptor and inserts its value and Bevy's IsResource marker on a singleton entity. ScriptResources retains metadata only. Missing values are errors.
+
+## Invocation
+
+Ops 8 (preflight) and 7 (invoke) use the [batch payload](batches.md) with empty column descriptor strings for a query-free system. Append one length-prefixed string per resource containing the access prefix and full descriptor, in manifest order. Check every descriptor and reject trailing bytes. The bridge creates a typed dynamic method per system at load so stack-only views never require boxing.
+
+Op 7 receives a borrowed pointer array and count matching those resources. Each pointer is non-null, aligned and valid for one value. All IDs are distinct. Writable values are exclusive, read-only values shared, and no pointers may escape or be accessed through callbacks. Bevy marks mutable resources changed on dispatch. Query-free systems receive zero rows once per update. Query systems run per nonempty matching table. Both can emit [deferred commands](mixed.md). Exceptions preserve writes and discard pending commands for the frame.

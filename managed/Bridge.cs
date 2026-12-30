@@ -146,8 +146,8 @@ public static unsafe partial class Bridge
             name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
     private sealed record Export(Delegate Callback, ValueSpec Return, ValueSpec[] Args);
-    private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize);
-    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt, ulong* entities);
+    private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize, string[]? Resources = null);
+    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt, ulong* entities, void** resources);
     // Keep CLR type references scoped to their plugin or the current call.
     private readonly record struct ValueSpec(byte Tag, string? Schema, Type ClrType);
     private readonly record struct WireType(byte Tag, string? Schema)
@@ -205,7 +205,7 @@ public static unsafe partial class Bridge
             throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
         var (writable, writableSize) = PodLayout<W>(name, "writable");
         var (readable, readableSize) = PodLayout<R>(name, "readable");
-        BatchInvoker invoke = (writablePtr, readablePtr, count, dt, _) => callback(
+        BatchInvoker invoke = (writablePtr, readablePtr, count, dt, _, _) => callback(
             new Span<W>(writablePtr, count), new ReadOnlySpan<R>(readablePtr, count), dt);
         plugin.BatchExports.Add(name, new BatchExport(invoke, writable, readable, writableSize, readableSize));
     }
@@ -378,10 +378,10 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV9(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV10(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
-        void* writable, void* readable, int count, ulong* entities)
+        void* writable, void* readable, int count, ulong* entities, void** resources, int resourceCount)
     {
         if (active)
         {
@@ -410,7 +410,7 @@ public static unsafe partial class Bridge
                     InvokeExport(GetPlugin(id), payload, len);
                     return 0;
                 case 7:
-                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count, entities);
+                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count, entities, resources, resourceCount);
                     return 0;
                 case 8:
                     // Check the named batch signature without invoking its handler.
@@ -451,13 +451,19 @@ public static unsafe partial class Bridge
         }
         EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
     }
-    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count, ulong* entities)
+    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count, ulong* entities, void** resources, int resourceCount)
     {
         var export = DecodeBatch(plugin, payload, len);
         if (count < 0) throw new ArgumentException($"Batch element count must not be negative: {count}.");
         CheckBuffer(writable, count, export.WritableSize, "writable");
         CheckBuffer(readable, count, export.ReadableSize, "readable");
-        export.Invoke(writable, readable, count, dt, entities);
+        if (resourceCount != (export.Resources?.Length ?? 0) || (resourceCount > 0 && resources == null))
+            throw new ArgumentException("Batch resource count mismatch.");
+        for (int i = 0; i < resourceCount; i++)
+            if (resources[i] == null) throw new ArgumentException($"Missing resource {i}.");
+        if (export.WritableSize == 0 && count != 0)
+            throw new ArgumentException("Resource-only system received entity rows.");
+        export.Invoke(writable, readable, count, dt, entities, resources);
     }
     private static void CheckBuffer(void* buffer, int count, int size, string column)
     {
@@ -476,14 +482,18 @@ public static unsafe partial class Bridge
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Batch request: function name must not be blank.");
             string writable = ScriptHost.ReadString(reader);
             string readable = ScriptHost.ReadString(reader);
-            long trailing = stream.Length - stream.Position;
-            if (trailing != 0) throw new ArgumentException($"Batch request: {trailing} trailing byte(s).");
             if (!plugin.BatchExports.TryGetValue(name, out var export))
                 throw new InvalidOperationException($"Unknown batch export '{name}'.");
             if (!string.Equals(writable, export.WritableDescriptor, StringComparison.Ordinal))
                 throw new InvalidOperationException($"Batch export '{name}' writable descriptor mismatch: expected '{export.WritableDescriptor}', got '{writable}'.");
             if (!string.Equals(readable, export.ReadableDescriptor, StringComparison.Ordinal))
                 throw new InvalidOperationException($"Batch export '{name}' readable descriptor mismatch: expected '{export.ReadableDescriptor}', got '{readable}'.");
+            if (export.Resources != null)
+                foreach (var expected in export.Resources)
+                    if (expected != ScriptHost.ReadString(reader))
+                        throw new InvalidOperationException($"Batch export '{name}' resource descriptor mismatch: expected '{expected}'.");
+            long trailing = stream.Length - stream.Position;
+            if (trailing != 0) throw new ArgumentException($"Batch request: {trailing} trailing byte(s).");
             return export;
         }
         catch (EndOfStreamException) { throw new ArgumentException("Batch request: truncated."); }

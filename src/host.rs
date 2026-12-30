@@ -61,6 +61,8 @@ type Dispatch = unsafe extern "C" fn(
     *const c_void,
     i32,
     *const u64,
+    *const *mut u8,
+    i32,
 ) -> i64;
 
 struct Runtime {
@@ -123,11 +125,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV9",
+            "load RustCS.Bridge.DispatchV10",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV9")).as_ptr(),
+                native(OsStr::new("DispatchV10")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -250,6 +252,8 @@ struct Columns {
     readable: *const c_void,
     count: i32,
     entities: *const u64,
+    resources: *const *mut u8,
+    resource_count: i32,
 }
 
 // The caller verifies equal lengths, byte limits, descriptors and the safety
@@ -265,8 +269,8 @@ pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
     let columns = Columns {
         writable: writable.as_mut_ptr().cast(),
         readable: readable.as_ptr().cast(),
-        entities: ptr::null(),
         count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
+        ..Columns::default()
     };
     dispatch(registry, Op::Batch, id, bytes, dt, columns)
 }
@@ -279,8 +283,8 @@ pub(crate) unsafe fn dynamic_batch(
     bytes: &[u8],
     dt: f32,
     addresses: (*mut u8, *const u8),
-    count: i32,
-    entities: *const u64,
+    rows: (i32, *const u64),
+    resources: &[*mut u8],
 ) -> Result<Outcome, Error> {
     dispatch(
         registry,
@@ -291,8 +295,15 @@ pub(crate) unsafe fn dynamic_batch(
         Columns {
             writable: addresses.0.cast(),
             readable: addresses.1.cast(),
-            count,
-            entities,
+            count: rows.0,
+            entities: rows.1,
+            resources: if resources.is_empty() {
+                ptr::null()
+            } else {
+                resources.as_ptr()
+            },
+            resource_count: i32::try_from(resources.len())
+                .map_err(|_| Error("too many resources".into()))?,
         },
     )
 }
@@ -333,7 +344,7 @@ fn dispatch(
         reply: Vec::new(),
     };
     // SAFETY: bytes, ctx and any borrowed columns outlive synchronous dispatch.
-    // Only `batch` passes nonempty columns, under the call_batch contract.
+    // Batch callers guarantee live, disjoint column and resource borrows.
     // Both callbacks run synchronously, never concurrently or recursively.
     let result = unsafe {
         (guard.dispatch)(
@@ -349,6 +360,8 @@ fn dispatch(
             columns.readable,
             columns.count,
             columns.entities,
+            columns.resources,
+            columns.resource_count,
         )
     };
     let deferred = DEFERRED.take().unwrap();

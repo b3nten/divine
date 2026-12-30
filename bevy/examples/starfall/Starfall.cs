@@ -8,6 +8,18 @@ using static System.MathF;
 [Component] public struct Spark { public float X; public float Y; public float Until; }
 [Component] public struct Life { public int Number; }
 
+[Resource]
+public struct GameState
+{
+    public int Lives;
+    public int Score;
+    public float ShipX;
+    public float Clock;
+    public float NextDrop;
+    public float Grace;
+    public int Clearing;
+}
+
 // The host supplies a keyboard axis and draws Visual rectangles. All rules,
 // scene composition, spawning, collision tests and scoring live here.
 public static class Starfall
@@ -15,9 +27,6 @@ public static class Starfall
     const uint Mint = 0x50FFCDFF, Coral = 0xFF547CFF, Gold = 0xFFDA64FF;
     const float Ground = -195;
     static readonly System.Random Random = new(42);
-    static float x, clock, nextDrop, grace;
-    static int lives = 3, score;
-    static bool clearing;
 
     static Transform At(float x, float y, float z = 0) => new() { X = x, Y = y, Z = z };
     static Visual Rect(float w, float h, uint color, float angle = 0) =>
@@ -26,6 +35,7 @@ public static class Starfall
     [System(Schedule.Startup)]
     public static void Setup()
     {
+        Commands.InsertResource(new GameState { Lives = 3 });
         for (int i = 0; i < 95; ++i)
             Commands.Spawn(At(Random.Next(-395, 395), Random.Next(-265, 265), -5),
                 Rect(2, i % 4 == 0 ? 5 : 2, 0x94B1EC70));
@@ -42,97 +52,116 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    public static void A_Pilot(Query<Write<Transform>, Read<Pilot>> query, Time time)
+    public static void A_Begin(ResMut<GameState> state, Time time)
     {
+        ref var game = ref state.Value;
+        game.Clearing = 0;
+        if (game.Lives == 0 && Host.Restart())
+            game = new GameState { Lives = 3, Clearing = 1 };
+        if (game.Lives > 0) game.Clock += time.DeltaSeconds;
+    }
+
+    [System(Schedule.Update)]
+    public static void A_Pilot(Query<Write<Transform>, Read<Pilot>> query, ResMut<GameState> state, Time time)
+    {
+        ref var game = ref state.Value;
+        if (game.Lives == 0) return;
         foreach (var batch in query.Batches())
         {
             ref var ship = ref batch.Write<Transform>()[0];
-            clearing = lives == 0 && Host.Restart();
-            if (clearing) { score = 0; lives = 3; ship.X = clock = nextDrop = grace = 0; }
-            if (lives == 0) return;
+            if (game.Clearing != 0) ship.X = 0;
             float dt = time.DeltaSeconds;
-            clock += dt;
-            ship.X = x = System.Math.Clamp(ship.X + Host.Axis() * batch.Read<Pilot>()[0].Speed * dt, -350, 350);
-            if (!clearing && clock >= nextDrop)
+            ship.X = game.ShipX = System.Math.Clamp(ship.X + Host.Axis() * batch.Read<Pilot>()[0].Speed * dt, -350, 350);
+            if (game.Clearing == 0 && game.Clock >= game.NextDrop)
             {
-                nextDrop = clock + Max(0.18f, 0.52f - clock * 0.006f);
+                game.NextDrop = game.Clock + Max(0.18f, 0.52f - game.Clock * 0.006f);
                 bool danger = Random.Next(3) == 0;
                 float size = danger ? 26 : 16;
                 Commands.Spawn(At(Random.Next(-3, 4) * 110, 280, 1), Rect(size, size, danger ? Coral : Gold, PI / 4),
-                    new Velocity { Y = -180 - Min(clock * 4, 200), Hazard = danger ? 1 : 0 });
+                    new Velocity { Y = -180 - Min(game.Clock * 4, 200), Hazard = danger ? 1 : 0 });
             }
         }
     }
 
     [System(Schedule.Update)]
-    public static void B_Fall(Query<Write<Transform>, Read<Velocity>> query, Time time)
+    public static void B_Fall(Query<Write<Transform>, Read<Velocity>> query, ResMut<GameState> state, Time time)
     {
+        ref var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var drops = batch.Write<Transform>();
             var speeds = batch.Read<Velocity>();
             for (int i = 0; i < drops.Length; ++i)
             {
-                if (clearing) { Commands.Despawn(batch.Entity(i)); continue; }
-                if (lives == 0) break;
+                if (game.Clearing != 0) { Commands.Despawn(batch.Entity(i)); continue; }
+                if (game.Lives == 0) break;
                 ref var drop = ref drops[i];
                 drop.Y += speeds[i].Y * time.DeltaSeconds;
                 if (drop.Y < -280) { Commands.Despawn(batch.Entity(i)); continue; }
-                if (Abs(drop.Y - Ground) > 18 || Abs(drop.X - x) > 30) continue;
+                if (Abs(drop.Y - Ground) > 18 || Abs(drop.X - game.ShipX) > 30) continue;
                 bool hazard = speeds[i].Hazard == 1;
-                if (!hazard) score += 10;
-                else if (clock >= grace) { --lives; grace = clock + 1; }
+                if (!hazard) game.Score += 10;
+                else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + 1; }
                 Commands.Despawn(batch.Entity(i));
                 for (int j = 0; j < 8; ++j)
                 {
                     float angle = j * PI / 4;
                     Commands.Spawn(At(drop.X, drop.Y, 6), Rect(7, 3, hazard ? Coral : Gold, angle),
-                        new Spark { X = 120 * Cos(angle), Y = 120 * Sin(angle), Until = clock + 0.32f });
+                        new Spark { X = 120 * Cos(angle), Y = 120 * Sin(angle), Until = game.Clock + 0.32f });
                 }
             }
         }
     }
 
     [System(Schedule.Update)]
-    public static void C_Sparks(Query<Write<Transform>, Read<Spark>> query, Time time)
+    public static void C_Sparks(Query<Write<Transform>, Read<Spark>> query, Res<GameState> state, Time time)
     {
+        ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var p = batch.Write<Transform>();
             var v = batch.Read<Spark>();
             for (int i = 0; i < p.Length; ++i)
             {
-                if (clearing || v[i].Until <= clock) Commands.Despawn(batch.Entity(i));
+                if (game.Clearing != 0 || v[i].Until <= game.Clock) Commands.Despawn(batch.Entity(i));
                 else { p[i].X += v[i].X * time.DeltaSeconds; p[i].Y += v[i].Y * time.DeltaSeconds; }
             }
         }
     }
 
     [System(Schedule.Update)]
-    public static void D_Wings(Query<Write<Transform>, Read<Wing>> query, Time time)
+    public static void D_Wings(Query<Write<Transform>, Read<Wing>> query, Res<GameState> state)
     {
+        ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var p = batch.Write<Transform>();
             var wings = batch.Read<Wing>();
             for (int i = 0; i < p.Length; ++i)
             {
-                p[i].X = x + wings[i].Dx;
-                p[i].Y = clock < grace && (int)(clock * 12) % 2 == 0 ? -400 : Ground + wings[i].Dy;
+                p[i].X = game.ShipX + wings[i].Dx;
+                p[i].Y = game.Clock < game.Grace && (int)(game.Clock * 12) % 2 == 0 ? -400 : Ground + wings[i].Dy;
             }
         }
     }
 
     [System(Schedule.Update)]
-    public static void E_Status(Query<Write<Transform>, Read<Life>> query, Time time)
+    public static void E_Status(Query<Write<Transform>, Read<Life>> query, Res<GameState> state)
     {
+        ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var p = batch.Write<Transform>();
             var markers = batch.Read<Life>();
-            for (int i = 0; i < p.Length; ++i) p[i].Y = markers[i].Number <= lives ? 242 : 400;
+            for (int i = 0; i < p.Length; ++i) p[i].Y = markers[i].Number <= game.Lives ? 242 : 400;
         }
-        Host.Title(lives == 0 ? $"STARFALL   /   {score} points   /   SPACE to restart" :
-            $"STARFALL   /   {score} points   /   {lives} lives   /   A & D to move   /   Catch gold, dodge pink");
+    }
+
+    [System(Schedule.Update)]
+    public static void F_Title(Res<GameState> state)
+    {
+        ref readonly var game = ref state.Value;
+        Host.Title(game.Lives == 0 ? $"STARFALL   /   {game.Score} points   /   SPACE to restart" :
+            $"STARFALL   /   {game.Score} points   /   {game.Lives} lives   /   A & D to move   /   Catch gold, dodge pink");
     }
 }

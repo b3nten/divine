@@ -7,6 +7,16 @@ namespace RustCS.Ecs
     public sealed class ComponentAttribute : global::System.Attribute { }
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class NativeComponentAttribute : global::System.Attribute { }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
+    public sealed class ResourceAttribute : global::System.Attribute { }
+    public readonly ref struct Res<T> where T : unmanaged
+    {
+        public ref readonly T Value => throw new global::System.NotSupportedException();
+    }
+    public readonly ref struct ResMut<T> where T : unmanaged
+    {
+        public ref T Value => throw new global::System.NotSupportedException();
+    }
     public enum Schedule { Startup, Update }
     [global::System.AttributeUsage(global::System.AttributeTargets.Method)]
     public sealed class SystemAttribute : global::System.Attribute
@@ -31,6 +41,7 @@ namespace RustCS.Ecs
     }
     public static class Commands
     {
+        public static void InsertResource<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void Spawn(params object[] components) => throw new global::System.NotSupportedException();
         public static void Despawn(Entity entity) => throw new global::System.NotSupportedException();
         public static void Insert(Entity entity, params object[] components) => throw new global::System.NotSupportedException();
