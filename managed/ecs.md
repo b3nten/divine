@@ -1,4 +1,4 @@
-# C#-declared components, resources and systems (bridge v13)
+# C#-declared components, resources and systems (bridge v14)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -22,10 +22,10 @@ public static class Gameplay {
 
 ## Manifest and reload
 
-Op 9 of `DispatchV13` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+Op 9 of `DispatchV14` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
 
-- Declare schemas in ordinal simple-name order across all kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md), `R` for a script resource and `M` for a message. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
-- System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
+- Declare schemas in ordinal simple-name order across all kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md), `R` for a script resource, `M` for a message and `E` for an event. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
+- Observer lines precede scheduled systems. System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
 - For a required write followed by a required read with Time, the query fields hold the two component names. All other queries put `@` followed by one to eight pipe-separated terms in the first field and leave the second empty. Each term is a one-character mode followed by a simple component name. Modes are `W` write, `R` read, `w` optional write, `r` optional read, `+` with and `-` without. Require unique registered names and at least one `W`, `R` or `+`.
 - Append one field per resource in parameter order. Prefix a writable name with `+` and a read-only name with `-`. Repeating a type is invalid. With resources or an extended query, append a final `T` when Time is present. For a standalone method with neither resources nor query append `V` and optionally `T`. The original two-name query with no resources implicitly receives Time. Append `I` after the time field if the method takes an Input parameter. Each update method accepts at most one Input.
 
@@ -76,3 +76,11 @@ Append a tab-separated field for each message parameter in declaration order aft
 Op 12 replaces one reader's inbox. Two i32-length-prefixed UTF-8 strings identify the system key and full message descriptor. The remaining bytes are zero or more packed records of exactly that layout. Reject unknown readers and partial records. Each system prepares fresh inboxes before any query calls.
 
 Op 7 extends the [command stream](mixed.md) with tag 5 for publication (length-prefixed name and length-prefixed record) and tag 6 for consumption (length-prefixed name). Validate access and sizes before committing. After all tables succeed, advance only acknowledged cursors and publish writes in order to Bevy's `Messages<ScriptMessage>`. A read drains the current inbox across all tables. No acknowledgements or writes from a failed system survive. Earlier successful publications are independent of deferred structural commands.
+
+## Events and observers
+
+After the schema declarations, emit one `O` line per observer in ordinal order by fully qualified method name. The fields following `O` are the method name, simple event name and zero or more distinct message writer fields. For example, `O\tCombat.Reward\tHit\t>Points\n`. Method keys are unique across observers and scheduled systems.
+
+Command tag 7 queues a trigger with an i32-length-prefixed event name followed by a length-prefixed event record. The adapter checks the layout and releases its instance lock and all ECS borrows before calling Bevy's `World::trigger`. Native code can trigger the same `ScriptEvent` directly.
+
+Op 13 dispatches one observer. The payload contains two i32-length-prefixed UTF-8 strings (method key and full event descriptor), then exactly one packed event record. The bridge validates the key, descriptor and byte count before constructing `On<T>`. Observer output uses the op 7 command stream, with no reader acknowledgements. The Bevy observer queues each successful callback's actions for deferred application. A failed callback returns an error independently. The adapter caps nested script triggers at 32 levels.

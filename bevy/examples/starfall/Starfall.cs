@@ -9,6 +9,7 @@ using static System.MathF;
 [Component] public struct Spark { public float Until; }
 [Component] public struct Life { public int Number; }
 
+[Event] public struct Impact { public float X; public float Y; public float Until; public uint Tint; }
 [Message] public struct Points { public int Amount; }
 
 [Resource]
@@ -135,14 +136,23 @@ public static class Starfall
                 if (!hazard) points.Write(new Points { Amount = 10 });
                 else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + hazards[i].Cooldown; }
                 Commands.Despawn(batch.Entity(i));
-                for (int j = 0; j < 8; ++j)
-                {
-                    float angle = j * PI / 4;
-                    Commands.Spawn(At(drop.X, drop.Y, 6), Rect(7, 3, hazard ? Coral : Gold, angle),
-                        new Velocity { X = 120 * Cos(angle), Y = 120 * Sin(angle) },
-                        new Spark { Until = game.Clock + 0.32f });
-                }
+                Commands.Trigger(new Impact {
+                    X = drop.X, Y = drop.Y, Until = game.Clock + 0.32f, Tint = hazard ? Coral : Gold
+                });
             }
+        }
+    }
+
+    [Observer]
+    public static void Burst(On<Impact> impact)
+    {
+        var hit = impact.Value;
+        for (int j = 0; j < 8; ++j)
+        {
+            float angle = j * PI / 4;
+            Commands.Spawn(At(hit.X, hit.Y, 6), Rect(7, 3, hit.Tint, angle),
+                new Velocity { X = 120 * Cos(angle), Y = 120 * Sin(angle) },
+                new Spark { Until = hit.Until });
         }
     }
 

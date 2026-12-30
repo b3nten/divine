@@ -10,6 +10,14 @@ namespace RustCS.Ecs
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class ResourceAttribute : global::System.Attribute { }
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
+    public sealed class EventAttribute : global::System.Attribute { }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Method)]
+    public sealed class ObserverAttribute : global::System.Attribute { }
+    public readonly struct On<T> where T : unmanaged
+    {
+        public T Value => throw new global::System.NotSupportedException();
+    }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class MessageAttribute : global::System.Attribute { }
     public readonly ref struct MessageReader<T> where T : unmanaged
     {
@@ -69,6 +77,7 @@ namespace RustCS.Ecs
     }
     public static class Commands
     {
+        public static void Trigger<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void InsertResource<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void Spawn(params object[] components) => throw new global::System.NotSupportedException();
         public static void Despawn(Entity entity) => throw new global::System.NotSupportedException();

@@ -54,7 +54,7 @@ impl Plugin {
         let data = host::call(&self.host.registry, Op::EcsManifest, id, &[], 0.)?.result;
         if data.is_empty() {
             return Err(Error::new(
-                "ECS scripts must declare components or resources and use the generated entry point",
+                "ECS scripts must declare a schema or system and use the generated entry point",
             ));
         }
         String::from_utf8(data).map_err(|_| Error::new("invalid ECS manifest encoding"))
@@ -73,7 +73,7 @@ impl Plugin {
                 let (a, b) = (old.next(), new.next());
                 if a != b || a.is_none() {
                     return Err(Error::new(format!(
-                        "ECS schema changed: expected `{}`, got `{}`; restart to change components, resources or system signatures",
+                        "ECS schema changed: expected `{}`, got `{}`; restart to change schemas, observers or system signatures",
                         a.unwrap_or("<none>"),
                         b.unwrap_or("<none>")
                     )));
@@ -116,6 +116,28 @@ impl Plugin {
             0.,
         )?;
         Ok(())
+    }
+
+    /// Dispatch one event to a registered observer and collect owned commands.
+    pub fn call_ecs_observer(
+        &mut self,
+        observer: &str,
+        descriptor: &str,
+        record: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let mut payload = Vec::new();
+        crate::interop::write_string(&mut payload, observer)?;
+        crate::interop::write_string(&mut payload, descriptor)?;
+        payload.extend_from_slice(record);
+        let out = host::call(
+            &self.host.registry,
+            Op::EcsObserver,
+            self.instance.id,
+            &payload,
+            0.,
+        )?;
+        self.instance.logs = out.logs;
+        Ok(out.result)
     }
 
     /// Execute the initial startup methods and collect owned spawn and resource requests.

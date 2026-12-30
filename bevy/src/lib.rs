@@ -4,6 +4,7 @@
 //! normal Bevy query owns all access and change detection; the adapter never
 //! stores a world pointer or mirrors an entity or component.
 mod dynamic;
+mod events;
 mod input;
 mod manifest;
 mod messages;
@@ -14,6 +15,7 @@ use bevy_ecs::{
     prelude::*,
 };
 pub use dynamic::{DynamicPlugin, ScriptComponents, ScriptResources};
+pub use events::{ScriptEvent, ScriptEvents};
 pub use messages::{ScriptMessage, ScriptMessages};
 pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};

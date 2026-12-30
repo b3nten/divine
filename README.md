@@ -254,6 +254,34 @@ public static class Rewards
 - Declare one reader or writer per message type per system. Payloads follow the same flat numeric layout rules as components. Changes to payload schemas or access require a restart. Compatible edits preserve cursors and buffered records.
 - Rust can read `MessageReader<ScriptMessage>` and inspect `name()`, `descriptor()` and `bytes()`. Use `world.resource::<ScriptMessages>().message("Points", 10_i32.to_ne_bytes())?` with `world.write_message` to publish. Supply fields packed in declaration order. The adapter checks names and byte counts.
 
+### Events and observers
+
+Use an event for a reaction that should run when Bevy triggers it. In [Starfall](bevy/examples/starfall/Starfall.cs), a collision triggers `Impact` and the `Burst` observer spawns particles. Observers can also send buffered messages to systems that need queries or resources.
+
+```csharp
+using RustCS.Ecs;
+
+[Event] public struct Hit { public int Damage; }
+[Message] public struct Points { public int Amount; }
+
+public static class Combat
+{
+    [System(Schedule.Update)]
+    static void Strike() => Commands.Trigger(new Hit { Damage = 5 });
+
+    [Observer]
+    static void Reward(On<Hit> hit, MessageWriter<Points> points) =>
+        points.Write(new Points { Amount = 2 * hit.Value.Damage });
+}
+```
+
+- `Commands.Trigger` queues a global event during an update or observer. Bevy dispatches system triggers in command order at the end of that schedule invocation, after every table borrow has ended. An `Update` trigger can feed a `PostUpdate` message reader.
+- C# observers are synchronous static void methods with `On<T>` first and optional distinct message writers. They run in ordinal order by fully qualified method name. They may issue entity commands and trigger further events. Observer actions use Bevy's deferred command queue. Chains of script triggers are limited to 32 levels.
+- A throwing observer reports its error through `ScriptReport` and loses its queued actions. Other observers still run. Event layouts and observer signatures are checked on reload. Body edits take effect without reinstalling observers.
+- Native observers can accept `On<ScriptEvent>`. To send an event from Rust, build it with `world.resource::<ScriptEvents>().event("Hit", 5_i32.to_ne_bytes())?` and call `world.trigger(event)`. This invokes observers immediately. Call `world.flush()` when manually driving a world to apply their queued actions.
+
+Event payloads follow the same numeric layout rules as messages. Entity-targeted propagation, startup triggers, and direct query or resource parameters on observers are outside this API.
+
 ### Keyboard, mouse and gamepad input
 
 Add an `Input` parameter to a C# system in any update schedule. It works with `DynamicPlugin::load` and the builder, alongside queries, resources and `Time`. Startup methods remain parameterless.

@@ -2,6 +2,7 @@
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport,
+    events::{EventDispatch, ScriptEvents},
     input::InputSampler,
     install_resources,
     manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
@@ -33,8 +34,8 @@ use std::{
 /// The IDs and schemas of the script components registered in this world.
 #[derive(Resource, Clone)]
 pub struct ScriptComponents {
-    world: WorldId,
-    schemas: BTreeMap<String, Schema>,
+    pub(crate) world: WorldId,
+    pub(crate) schemas: BTreeMap<String, Schema>,
     ids: BTreeMap<String, ComponentId>,
     transform: Option<ComponentId>,
 }
@@ -162,8 +163,9 @@ impl ScriptComponents {
             }
         }
     }
-    fn apply(&self, world: &mut World, command: Command) -> Result<(), Error> {
+    pub(crate) fn apply(&self, world: &mut World, command: Command) -> Result<(), Error> {
         match command {
+            Command::Trigger(..) => unreachable!("handled in event dispatch"),
             Command::WriteMessage(..) | Command::ReadMessages(_) => {
                 unreachable!("handled after each system")
             }
@@ -455,18 +457,35 @@ impl Plugin for DynamicPlugin {
         let fixed = has(Phase::FixedUpdate);
         let update = has(Phase::Update);
         let post = has(Phase::PostUpdate);
+        let dispatch = EventDispatch {
+            components: Arc::new(components),
+            events: ScriptEvents(Arc::new(manifest.events)),
+        };
         let runtime = Arc::new(Mutex::new(Runtime {
             input,
-            components,
             systems,
             script,
             watch,
             first: true,
             failed: false,
         }));
+        if !dispatch.events.0.is_empty() {
+            app.insert_resource(dispatch.events.clone());
+            dispatch.register(app, manifest.observers, messages, runtime.clone());
+        }
         let run = |phase: Phase| {
             let runtime = runtime.clone();
-            move |world: &mut World| runtime.lock().unwrap().run(world, &phase)
+            let dispatch = dispatch.clone();
+            move |world: &mut World| {
+                // Release the instance lock and every table borrow before a
+                // Bevy trigger can synchronously call back into this script.
+                let pending = runtime
+                    .lock()
+                    .unwrap()
+                    .run(world, &phase, &dispatch.components);
+                dispatch.apply(world, pending, 0);
+                world.flush();
+            }
         };
         app.add_systems(
             PreUpdate,
@@ -486,23 +505,26 @@ impl Plugin for DynamicPlugin {
     }
 }
 
-struct Runtime {
+pub(crate) struct Runtime {
     input: Option<InputSampler>,
-    components: ScriptComponents,
     systems: Vec<DynamicSystem>,
-    script: rust_cs::Plugin,
+    pub(crate) script: rust_cs::Plugin,
     watch: bool,
     first: bool,
     failed: bool,
 }
 
 impl Runtime {
-    fn run(&mut self, world: &mut World, phase: &Phase) {
+    fn run(
+        &mut self,
+        world: &mut World,
+        phase: &Phase,
+        components: &ScriptComponents,
+    ) -> Vec<Command> {
         let Self {
             input,
             script,
             systems,
-            components,
             watch,
             first,
             failed,
@@ -542,7 +564,7 @@ impl Runtime {
             }
         }
         if *failed {
-            return;
+            return Vec::new();
         }
         let dt = if *phase == Phase::FixedUpdate
             && let Some(clock) = world.get_resource::<Time<Fixed>>()
@@ -567,17 +589,12 @@ impl Runtime {
                 break;
             }
         }
-        // Only now may Bevy move entities or reallocate table storage.
-        for command in pending {
-            if let Err(err) = components.apply(world, command) {
-                frame.errors.push(err.to_string());
-            }
-        }
         let mut report = world.resource_mut::<ScriptReport>();
         report.batches += frame.batches;
         report.rows += frame.rows;
         report.logs.extend(frame.logs);
         report.errors.extend(frame.errors);
+        pending
     }
 }
 

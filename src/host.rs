@@ -125,11 +125,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV13",
+            "load RustCS.Bridge.DispatchV14",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV13")).as_ptr(),
+                native(OsStr::new("DispatchV14")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -230,6 +230,7 @@ pub(crate) enum Op {
     EcsStartup = 10,
     EcsInput = 11,
     EcsMessages = 12,
+    EcsObserver = 13,
 }
 
 thread_local! {

@@ -11,6 +11,8 @@ pub(crate) struct Manifest {
     pub components: BTreeMap<String, Schema>,
     pub resources: BTreeMap<String, Schema>,
     pub messages: BTreeMap<String, Schema>,
+    pub events: BTreeMap<String, Schema>,
+    pub observers: Vec<Observer>,
     pub systems: Vec<System>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,12 @@ pub(crate) enum Phase {
     PostUpdate,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Observer {
+    pub name: String,
+    pub event: String,
+    pub writers: BTreeMap<String, bool>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct System {
     pub phase: Phase,
@@ -83,6 +91,7 @@ pub(crate) enum Command {
     Remove(u64, String),
     WriteMessage(String, Vec<u8>),
     ReadMessages(String),
+    Trigger(String, Vec<u8>),
 }
 macro_rules! bail {
     ($($arg:tt)*) => { return Err(Error::new(format!($($arg)*))) };
@@ -169,16 +178,21 @@ impl Manifest {
         let (mut names, mut last) = (BTreeSet::new(), String::new());
         let mut resources = BTreeMap::new();
         let mut messages = BTreeMap::new();
+        let mut events = BTreeMap::new();
+        let mut observers: Vec<Observer> = Vec::new();
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            if let Some((kind @ ("C" | "N" | "R" | "M"), descriptor)) = line.split_once('\t') {
+            if let Some((kind @ ("C" | "N" | "R" | "M" | "E"), descriptor)) = line.split_once('\t')
+            {
                 ensure!(!systems_started => "manifest: component or resource after system");
                 let (name, schema) = parse_schema(descriptor, kind == "N")?;
-                ensure!(!components.contains_key(&name) && !resources.contains_key(&name) && !messages.contains_key(&name) => "duplicate component, resource or message {name:?}");
+                ensure!(!components.contains_key(&name) && !resources.contains_key(&name) && !messages.contains_key(&name) && !events.contains_key(&name) => "duplicate component, resource, message or event {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
-                let map = if kind == "M" {
+                let map = if kind == "E" {
+                    &mut events
+                } else if kind == "M" {
                     &mut messages
                 } else if kind == "R" {
                     &mut resources
@@ -186,6 +200,27 @@ impl Manifest {
                     &mut components
                 };
                 map.insert(name, schema);
+            } else if let Some(rest) = line.strip_prefix("O\t") {
+                systems_started = true;
+                ensure!(systems.is_empty() => "observer after system");
+                let mut fields = rest.split('\t');
+                let name = fields.next().unwrap();
+                let event = fields.next().unwrap_or_default();
+                ensure!(is_system_name(name) && names.insert(name.to_owned()) => "invalid or duplicate observer {name:?}");
+                ensure!(observers.last().is_none_or(|prev| prev.name.as_str() < name) => "unsorted observer {name:?}");
+                ensure!(events.contains_key(event) => "unknown event {event:?}");
+                let mut writers = BTreeMap::new();
+                for arg in fields {
+                    let Some(writer) = arg.strip_prefix('>') else {
+                        bail!("invalid observer writer {arg:?}")
+                    };
+                    ensure!(messages.contains_key(writer) && writers.insert(writer.to_owned(), true).is_none() => "unknown or duplicate observer writer {writer:?}");
+                }
+                observers.push(Observer {
+                    name: name.to_owned(),
+                    event: event.to_owned(),
+                    writers,
+                });
             } else if let Some((tag @ ("P" | "F" | "U" | "L"), rest)) = line.split_once('\t') {
                 let phase = match tag {
                     "P" => Phase::PreUpdate,
@@ -240,14 +275,16 @@ impl Manifest {
                     messages: message_access,
                 });
             } else {
-                bail!("manifest: expected a C, N, R or U/P/F/L line");
+                bail!("manifest: expected a C, N, R, M, E, O or U/P/F/L line");
             }
         }
-        ensure!(!components.is_empty() || !resources.is_empty() || !messages.is_empty() || !systems.is_empty() => "manifest: at least one component or resource");
+        ensure!(!components.is_empty() || !resources.is_empty() || !messages.is_empty() || !events.is_empty() || !systems.is_empty() => "manifest: expected at least one schema or system");
         Ok(Self {
             components,
             resources,
             messages,
+            events,
+            observers,
             systems,
         })
     }
@@ -306,6 +343,11 @@ pub(crate) fn commands(
             6 => Command::ReadMessages(
                 string(&mut r, "message name length", "message name")?.to_owned(),
             ),
+            7 => {
+                let name = string(&mut r, "event name length", "event name")?;
+                let len = length(&mut r, "event length")?;
+                Command::Trigger(name.to_owned(), take(&mut r, len, "event")?.to_vec())
+            }
             _ => bail!("unknown command tag {tag}"),
         };
         commands.push(command);
@@ -479,10 +521,37 @@ mod tests {
         assert!(m.components["Position"].native && m.systems.is_empty());
     }
     #[test]
+    fn validates_observers_message_access_and_command_lengths() {
+        let schema = "E\tHit{Damage:i}/4/0\nM\tPoints{Amount:i}/4/0\n";
+        let observer = "O\tGame.Award\tHit\t>Points\n";
+        let reader = "U\tGame.Score\t\t\tV\tI\t<Points\n";
+        let manifest = Manifest::parse(&format!("{schema}{observer}{reader}")).unwrap();
+        assert_eq!(manifest.observers[0].event, "Hit");
+        assert!(manifest.observers[0].writers["Points"]);
+        assert!(manifest.systems[0].input && !manifest.systems[0].messages["Points"]);
+        for bad in [
+            format!("{reader}{observer}"), format!("{observer}{observer}"),
+            observer.replace("Hit", "Points"), observer.replace(">Points", "<Points"),
+            observer.replace(">Points", ">Missing"), observer.replace(">Points", ">Points\t>Points"),
+            reader.replace("<Points", "<Hit"), reader.replace("<Points", "<Points\t>Points"),
+            reader.replace("<Points", "<Points\tI"),
+        ] {
+            assert!(Manifest::parse(&format!("{schema}{bad}")).is_err(), "{bad:?}");
+        }
+        for tag in [5, 6, 7] {
+            let mut record = cat(&[&ints(&[1]), &[tag], &ints(&[3]), b"Hit"]);
+            if tag != 6 { record.extend(ints(&[4, 123])); }
+            for end in 1..record.len() {
+                assert!(commands(&record[..end], &manifest.components).is_err());
+            }
+            assert!(commands(&record, &manifest.components).is_ok());
+        }
+    }
+    #[test]
     fn rejects_invalid_manifests() {
         for (text, needle) in [
             ("", "LF"), ("\u{feff}C\tA{X:f}/4/0\n", "BOM"), ("C\tA{X:f}/4/0", "LF"), ("C\tA{X:f}/4/0\r\n", "LF"),
-            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N, R or U"),
+            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N, R, M, E, O or U"),
             ("C\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"), ("C\tB{X:f}/4/0\nC\tA{X:f}/4/0\n", "sorted"),
             ("N\tA{X:f}/4/0\nN\tA{X:f}/4/0\n", "duplicate component"), ("N\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"),
             ("C\tB{X:f}/4/0\nN\tA{X:f}/4/0\n", "sorted"),

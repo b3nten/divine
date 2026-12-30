@@ -26,6 +26,18 @@ namespace RustCS.Ecs
     public sealed class ResourceAttribute : Attribute { }
 
     [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
+    public sealed class EventAttribute : Attribute { }
+
+    [AttributeUsage(AttributeTargets.Method, Inherited = false)]
+    public sealed class ObserverAttribute : Attribute { }
+
+    public readonly struct On<T> where T : unmanaged
+    {
+        public T Value { get; }
+        internal On(byte[] data) => Value = MemoryMarshal.Read<T>(data);
+    }
+
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
     public sealed class MessageAttribute : Attribute { }
 
     public readonly ref struct MessageReader<T> where T : unmanaged
@@ -119,6 +131,7 @@ namespace RustCS.Ecs
 
     public static class Commands
     {
+        public static void Trigger<T>(T value) where T : unmanaged => RustCS.Bridge.TriggerEvent(value);
         public static void InsertResource<T>(T value) where T : unmanaged => RustCS.Bridge.EcsInsertResource(value);
         public static void Spawn(params object[] components) => RustCS.Bridge.EcsSpawn(components);
         public static void Despawn(Entity entity) => RustCS.Bridge.EcsDespawn(entity);
@@ -327,6 +340,8 @@ namespace RustCS
 
         private sealed class EcsState
         {
+            public readonly Dictionary<Type, EcsComponent> Events = new();
+            public readonly Dictionary<string, EcsObserver> Observers = new(StringComparer.Ordinal);
             public Input? Input;
             public readonly Dictionary<(string System, string Descriptor), MessageAccess> Readers = new();
             public byte[] Manifest = Array.Empty<byte>();
@@ -372,11 +387,13 @@ namespace RustCS
 
         private sealed class CommandCollector
         {
+            public readonly Dictionary<Type, EcsComponent> Events;
             public readonly Dictionary<Type, EcsComponent> Components;
             public readonly List<byte[]> Commands = new();
             public readonly Dictionary<Type, MessageAccess> Messages;
             public CommandCollector(EcsState ecs, EcsUpdate update)
             {
+                Events = ecs.Events;
                 Components = ecs.Components;
                 Messages = update.Messages;
             }
@@ -435,7 +452,7 @@ namespace RustCS
             var plugin = starting ?? throw new InvalidOperationException("Register ECS components and systems during startup only.");
             if (plugin.Ecs != null) throw new InvalidOperationException("ECS discovery has already run for this script.");
             var types = assembly.GetTypes().OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
-            var byName = new Dictionary<string, EcsComponent>(StringComparer.Ordinal);
+            var byName = new SortedDictionary<string, (char Tag, EcsComponent Schema)>(StringComparer.Ordinal);
             var byType = new Dictionary<Type, EcsComponent>();
             var resources = new Dictionary<Type, EcsComponent>();
             var messages = new Dictionary<Type, EcsComponent>();
@@ -446,18 +463,26 @@ namespace RustCS
                 bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
                 bool resource = type.IsDefined(typeof(ResourceAttribute), false);
                 bool message = type.IsDefined(typeof(MessageAttribute), false);
-                if (!script && !native && !resource && !message) continue;
+                bool isEvent = type.IsDefined(typeof(EventAttribute), false);
+                if (!script && !native && !resource && !message && !isEvent) continue;
+                if (isEvent && (script || native || resource || message))
+                    throw new ArgumentException($"Event '{type}' cannot also be a component, resource or message.");
                 if (message && (script || native || resource))
                     throw new ArgumentException($"Message '{type}' cannot also be a component or resource.");
                 if (resource && (script || native))
                     throw new ArgumentException($"Resource '{type}' cannot also be a component.");
                 if (script && native)
                     throw new ArgumentException($"Component type '{type}' must not use both [Component] and [NativeComponent].");
-                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, message ? "Message" : resource ? "Resource" : "Component");
-                if (!byName.TryAdd(component.Name, component))
-                    throw new ArgumentException($"Duplicate component or resource name '{component.Name}'.");
-                (message ? messages : resource ? resources : byType).Add(type, component);
+                var (tag, kind, registry) = isEvent ? ('E', "Event", state.Events)
+                    : message ? ('M', "Message", messages)
+                    : resource ? ('R', "Resource", resources)
+                    : (native ? 'N' : 'C', "Component", byType);
+                var schema = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, kind);
+                if (!byName.TryAdd(schema.Name, (tag, schema)))
+                    throw new ArgumentException($"Duplicate component, resource, message or event name '{schema.Name}'.");
+                registry.Add(type, schema);
             }
+            var observers = new SortedDictionary<string, MethodInfo>(StringComparer.Ordinal);
             var systems = new Dictionary<string, Scheduled>(StringComparer.Ordinal);
             foreach (var type in types)
             {
@@ -467,14 +492,20 @@ namespace RustCS
                 foreach (var method in methods)
                 {
                     var attribute = method.GetCustomAttribute<SystemAttribute>(inherit: false);
-                    if (attribute == null)
+                    bool observer = method.IsDefined(typeof(ObserverAttribute), false);
+                    if (observer && (attribute != null || method.IsDefined(typeof(BeforeAttribute)) || method.IsDefined(typeof(AfterAttribute))))
+                        throw new ArgumentException($"Observer '{method.Name}' cannot be scheduled or ordered.");
+                    if (attribute == null && !observer)
                     {
                         if (method.IsDefined(typeof(BeforeAttribute)) || method.IsDefined(typeof(AfterAttribute)))
                             throw new ArgumentException($"Ordering on '{method.Name}' requires [System].");
                         continue;
                     }
                     string key = $"{type.FullName ?? type.Name}.{method.Name}";
-                    if (!systems.TryAdd(key, new Scheduled(key, attribute.Schedule, method))) throw new ArgumentException($"Duplicate system name '{key}'.");
+                    if (systems.ContainsKey(key) || observers.ContainsKey(key))
+                        throw new ArgumentException($"Duplicate system name '{key}'.");
+                    if (observer) observers.Add(key, method);
+                    else systems.Add(key, new Scheduled(key, attribute!.Schedule, method));
                     if (type.IsGenericType || type.ContainsGenericParameters || type.IsByRefLike)
                         throw new ArgumentException($"System '{key}' declaring type '{type}' must be a non-generic, non-ref-like type.");
                     if (method.IsGenericMethod || method.ContainsGenericParameters)
@@ -490,9 +521,10 @@ namespace RustCS
             }
             var startups = new List<Action>();
             var manifest = new StringBuilder();
-            foreach (var component in byName.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
-                manifest.Append(messages.ContainsKey(component.Type) ? "M\t" : resources.ContainsKey(component.Type) ? "R\t" : component.Native ? "N\t" : "C\t")
-                    .Append(component.Descriptor).Append('\n');
+            foreach (var (tag, schema) in byName.Values)
+                manifest.Append(tag).Append('\t').Append(schema.Descriptor).Append('\n');
+            foreach (var (key, method) in observers)
+                RegisterObserver(state, key, method, messages, manifest);
             foreach (var item in OrderSystems(systems))
             {
                 var parameters = item.Method.GetParameters();
@@ -573,7 +605,7 @@ namespace RustCS
                         throw new ArgumentException($"System '{key}' requests duplicate resource '{value}'.");
                     update.Resources.Add((generic == typeof(ResMut<>) ? '+' : '-', schema));
                 }
-                else throw new ArgumentException($"Update system '{key}' must take unique Query, Time, Input or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
+                else throw new ArgumentException($"Update system '{key}' must take unique Query, Time, Input, resource or message parameters; invalid '{parameter.Name}' of type '{type}'.");
             }
             if (queryType == null) return update;
             var types = new HashSet<Type>();
@@ -769,16 +801,95 @@ namespace RustCS
             try
             {
                 system(batch, dt, resources, ecs.Input);
-                if (collector.Commands.Count == 0) return;
-                using var stream = new MemoryStream();
-                using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
-                {
-                    writer.Write(collector.Commands.Count);
-                    foreach (byte[] command in collector.Commands) writer.Write(command);
-                }
-                EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+                EmitCommands(collector);
             }
             finally { commandCollector = null; }
+        }
+
+        private static void EmitCommands(CommandCollector collector)
+        {
+            if (collector.Commands.Count == 0) return;
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
+            {
+                writer.Write(collector.Commands.Count);
+                foreach (byte[] command in collector.Commands) writer.Write(command);
+            }
+            EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+        }
+
+        private sealed record EcsObserver(EcsComponent Event, EcsUpdate Access, Action<byte[]> Invoke);
+
+        private static void RegisterObserver(EcsState state, string key, MethodInfo method,
+            Dictionary<Type, EcsComponent> messages, StringBuilder manifest)
+        {
+            var parameters = method.GetParameters();
+            if (parameters.Length == 0 || !parameters[0].ParameterType.IsGenericType ||
+                parameters[0].ParameterType.GetGenericTypeDefinition() != typeof(On<>))
+                throw new ArgumentException($"Observer '{key}' requires On<T> as its first parameter.");
+            var on = parameters[0].ParameterType;
+            if (!state.Events.TryGetValue(on.GetGenericArguments()[0], out var schema))
+                throw new ArgumentException($"Observer '{key}' requires a registered [Event].");
+            var access = new EcsUpdate { Key = key, Method = method };
+            var adapter = new DynamicMethod(key, typeof(void), new[] { typeof(byte[]) },
+                method.Module, skipVisibility: true);
+            var il = adapter.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Newobj, on.GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance,
+                null, new[] { typeof(byte[]) }, null)!);
+            manifest.Append("O\t").Append(key).Append('\t').Append(schema.Name);
+            foreach (var parameter in parameters.Skip(1))
+            {
+                Type type = parameter.ParameterType;
+                if (!type.IsGenericType || type.GetGenericTypeDefinition() != typeof(MessageWriter<>))
+                    throw new ArgumentException($"Observer '{key}' only accepts message writers after On<T>.");
+                var value = type.GetGenericArguments()[0];
+                if (!messages.TryGetValue(value, out var message) ||
+                    !access.Messages.TryAdd(value, new MessageAccess('>', message)))
+                    throw new ArgumentException($"Observer '{key}' requires distinct registered message writers.");
+                manifest.Append("\t>").Append(message.Name);
+                il.Emit(OpCodes.Ldloc, il.DeclareLocal(type));
+            }
+            manifest.Append('\n');
+            il.Emit(OpCodes.Call, method);
+            il.Emit(OpCodes.Ret);
+            var invoke = adapter.CreateDelegate<Action<byte[]>>();
+            RuntimeHelpers.PrepareDelegate(invoke);
+            state.Observers.Add(key, new EcsObserver(schema, access, invoke));
+        }
+
+        private static void InvokeObserver(Plugin plugin, byte* payload, int len)
+        {
+            using var stream = Payload(payload, len);
+            using var reader = new BinaryReader(stream, ScriptHost.Utf8);
+            string key = ScriptHost.ReadString(reader);
+            string descriptor = ScriptHost.ReadString(reader);
+            var ecs = plugin.Ecs;
+            if (ecs == null || !ecs.Observers.TryGetValue(key, out var observer) ||
+                descriptor != observer.Event.Descriptor || stream.Length - stream.Position != observer.Event.Size)
+                throw new ArgumentException($"Invalid event or observer '{key}' for '{descriptor}'.");
+            var collector = new CommandCollector(ecs, observer.Access);
+            commandCollector = collector;
+            try
+            {
+                observer.Invoke(reader.ReadBytes(observer.Event.Size));
+                EmitCommands(collector);
+            }
+            finally { commandCollector = null; }
+        }
+
+        internal static void TriggerEvent<T>(T value) where T : unmanaged
+        {
+            var collector = RequireUpdateCommands("Trigger");
+            if (!collector.Events.TryGetValue(typeof(T), out var schema))
+                throw new ArgumentException($"Type '{typeof(T)}' is not a registered event.");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)7);
+                ScriptHost.WriteString(writer, schema.Name);
+                writer.Write(schema.Size);
+                schema.Write(writer.BaseStream, value);
+            }));
         }
 
         private static void SetMessages(Plugin plugin, byte* payload, int len)
@@ -877,7 +988,7 @@ namespace RustCS
                 return;
             }
             var collector = spawnCollector
-                ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup or an ECS update system.");
+                ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup or an ECS update system or observer.");
             collector.Entities.Add(EncodeEntity(components, collector.State.Components, "Spawn"));
         }
 
@@ -921,7 +1032,7 @@ namespace RustCS
         }
 
         private static CommandCollector RequireUpdateCommands(string command) =>
-            commandCollector ?? throw new InvalidOperationException($"Commands.{command} is only allowed during an ECS update system.");
+            commandCollector ?? throw new InvalidOperationException($"Commands.{command} is only allowed during an ECS update system or observer.");
 
         private static ulong EntityId(Entity entity, string command)
         {

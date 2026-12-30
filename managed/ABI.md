@@ -1,10 +1,10 @@
-# Script bridge ABI v13
+# Script bridge ABI v14
 
-The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV13` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
+The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV14` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
 
 ```cs
 [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-public static unsafe long DispatchV13(int op, long id, byte* payload, int len, float dt, void* context,
+public static unsafe long DispatchV14(int op, long id, byte* payload, int len, float dt, void* context,
     delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
     delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
     void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)
@@ -26,6 +26,7 @@ All calls are synchronous. Rust serializes entry across the process; no same-thr
 | 10: [ECS startup](ecs.md) | plugin ID | 0 with a kind-2 buffer of initial spawn requests and resource values |
 | 11: [ECS input](ecs.md#frame-input) | plugin ID and one versioned frame snapshot | 0 after validation and installation for that instance |
 | 12: [ECS messages](ecs.md#buffered-messages) | plugin ID, system, descriptor and packed records | 0 after replacing the selected inbox |
+| 13: [ECS observer](ecs.md#events-and-observers) | plugin ID, observer name, event descriptor and one record | 0 with optional kind-2 commands |
 
 Only op 7 uses the last six arguments. The read-only pointer array `columns` contains `width` entries in query order. The host passes null for filters and absent optional columns. A query-free call uses zero columns and rows. Ordinary typed batches always pass two entries in writable, readable order. Dynamic calls may supply `count` borrowed, read-only entity tokens and receive [deferred command bytes](mixed.md) via kind 2. Other calls supply null pointers and zero. The host must keep all column, entity and resource pointers alive and uphold their Rust borrows until dispatch returns. The resource array is read-only. Each entry points to one checked value with the declared access mode. An error does not roll back writes.
 
