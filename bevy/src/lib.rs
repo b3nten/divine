@@ -5,12 +5,14 @@
 //! stores a world pointer or mirrors an entity or component.
 mod dynamic;
 mod manifest;
+mod native;
 use bevy_app::{App, First, Plugin, Update};
 use bevy_ecs::{
     component::{Mutable, StorageType},
     prelude::*,
 };
 pub use dynamic::{DynamicPlugin, ScriptComponents};
+pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};
 

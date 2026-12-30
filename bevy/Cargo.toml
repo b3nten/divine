@@ -7,8 +7,10 @@ edition = "2024"
 rust-cs = { path = ".." }
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_transform = { version = "0.20.1", default-features = false, features = ["std", "bevy-support"] }
 
 [dev-dependencies]
+bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [[bench]]

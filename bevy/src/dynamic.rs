@@ -1,8 +1,9 @@
 //! Script-defined Bevy table columns. Only fully initialized, padding-free
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
-    CSharpUpdate, ScriptDelta, ScriptReport, install_resources,
-    manifest::{Manifest, Schema, Spawn},
+    CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport, install_resources,
+    manifest::{self, Command, Manifest, Schema, Spawn},
+    native::{Native, Transform},
 };
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::{
@@ -10,24 +11,40 @@ use bevy_ecs::{
     prelude::*,
     ptr::OwningPtr,
     query::QueryBuilder,
-    world::WorldId,
+    world::{EntityWorldMut, WorldId},
 };
+use bevy_transform::components::Transform as BevyTransform;
 use rust_cs::{CSharp, DynamicBatch, Error};
 use std::{
     collections::BTreeMap, mem::MaybeUninit, path::Path, ptr::NonNull, sync::Mutex, time::Duration,
 };
 
 /// The IDs and schemas of the script components registered in this world.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct ScriptComponents {
     world: WorldId,
-    columns: BTreeMap<String, (ComponentId, Schema)>,
+    schemas: BTreeMap<String, Schema>,
+    ids: BTreeMap<String, ComponentId>,
+    transform: Option<ComponentId>,
 }
 
 impl ScriptComponents {
-    fn register(world: &mut World, schemas: BTreeMap<String, Schema>) -> Self {
-        let mut columns = BTreeMap::new();
-        for (name, schema) in schemas {
+    fn register(
+        world: &mut World,
+        schemas: BTreeMap<String, Schema>,
+        native: BTreeMap<String, Native>,
+    ) -> Self {
+        let mut ids = BTreeMap::new();
+        let mut transform = None;
+        for (name, schema) in &schemas {
+            if let Some(binding) = native.get(name) {
+                let id = (binding.register)(world);
+                if binding.transform {
+                    transform = Some(id);
+                }
+                ids.insert(name.clone(), id);
+                continue;
+            }
             // SAFETY: these are opaque numeric records with no padding, references,
             // destructors, hooks or relationships. All bit patterns are valid and
             // Send + Sync. Access uses only this world's ID and this exact layout.
@@ -44,17 +61,19 @@ impl ScriptComponents {
                 )
             };
             let id = world.register_component_with_descriptor(descriptor);
-            columns.insert(name, (id, schema));
+            ids.insert(name.clone(), id);
         }
         Self {
             world: world.id(),
-            columns,
+            ids,
+            schemas,
+            transform,
         }
     }
 
     /// Look up a Bevy component ID by its simple C# name.
     pub fn id(&self, name: &str) -> Option<ComponentId> {
-        self.columns.get(name).map(|(id, _)| *id)
+        self.ids.get(name).copied()
     }
 
     /// Inspect an individual `float` field without a Rust copy of its type.
@@ -68,8 +87,8 @@ impl ScriptComponents {
         if self.world != world.id() {
             return Err(Error::new("component registry belongs to another world"));
         }
-        let (id, schema) = self
-            .columns
+        let schema = self
+            .schemas
             .get(name)
             .ok_or_else(|| Error::new(format!("unknown component {name}")))?;
         let member = schema
@@ -77,8 +96,15 @@ impl ScriptComponents {
             .get(field)
             .filter(|f| f.tag == b'f')
             .ok_or_else(|| Error::new(format!("{name}.{field} is not a registered float field")))?;
+        let id = self.ids[name];
+        if Some(id) == self.transform {
+            let value = world
+                .get::<BevyTransform>(entity)
+                .ok_or_else(|| Error::new("entity lacks Transform"))?;
+            return Ok(value.translation.to_array()[member.offset / size_of::<f32>()]);
+        }
         let data = world
-            .get_by_id(entity, *id)
+            .get_by_id(entity, id)
             .ok_or_else(|| Error::new(format!("entity lacks {name}")))?;
         // SAFETY: ID and layout originate from the same world, and the parser
         // checked the field's type, alignment and extent inside this component.
@@ -86,9 +112,24 @@ impl ScriptComponents {
     }
 
     fn spawn(&self, world: &mut World, spawn: Spawn) {
-        let mut entity = world.spawn_empty();
+        self.insert(&mut world.spawn_empty(), spawn);
+    }
+
+    fn insert(&self, entity: &mut EntityWorldMut<'_>, spawn: Spawn) {
         for (name, bytes) in spawn {
-            let (id, schema) = &self.columns[&name];
+            let id = self.ids[&name];
+            let schema = &self.schemas[&name];
+            if Some(id) == self.transform {
+                // The wire value is the three-float projection, not the Bevy component.
+                let [x, y, z] =
+                    std::array::from_fn(|i| f32::from_ne_bytes(bytes.as_chunks::<4>().0[i]));
+                if let Some(mut value) = entity.get_mut::<BevyTransform>() {
+                    Transform { x, y, z }.apply(&mut value);
+                } else {
+                    entity.insert(BevyTransform::from_xyz(x, y, z));
+                }
+                continue;
+            }
             // A Vec<u8> is not guaranteed to be sufficiently aligned. Provide
             // storage aligned for the widest supported field (64 bits).
             let mut storage = vec![MaybeUninit::<u64>::uninit(); bytes.len().div_ceil(8)];
@@ -102,13 +143,32 @@ impl ScriptComponents {
             unsafe {
                 ptr.as_ptr()
                     .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                entity.insert_by_id(*id, OwningPtr::new(ptr));
+                entity.insert_by_id(id, OwningPtr::new(ptr));
             }
         }
     }
+    fn apply(&self, world: &mut World, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Spawn(spawn) => self.spawn(world, spawn),
+            Command::Despawn(bits) => target(world, bits)?.despawn(),
+            Command::Insert(bits, values) => self.insert(&mut target(world, bits)?, values),
+            Command::Remove(bits, name) => {
+                target(world, bits)?.remove_by_id(self.ids[&name]);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn target(world: &mut World, bits: u64) -> Result<EntityWorldMut<'_>, Error> {
+    let id = Entity::try_from_bits(bits).ok_or_else(|| Error::new("invalid entity handle"))?;
+    world
+        .get_entity_mut(id)
+        .map_err(|_| Error::new(format!("stale entity handle {id:?}")))
 }
 
 struct Loaded {
+    native: BTreeMap<String, Native>,
     script: rust_cs::Plugin,
     manifest: Manifest,
     batches: Vec<DynamicBatch>,
@@ -127,14 +187,26 @@ impl DynamicPlugin {
     /// Trust every script and future edit to respect synchronous span borrows:
     /// no escaping references, writes to read-only columns, out-of-bounds access,
     /// or competing aliases (including via host callbacks).
-    pub unsafe fn load(mut host: CSharp, path: impl AsRef<Path>) -> Result<Self, Error> {
-        host.enable_ecs();
-        let mut script = host.load(path)?;
+    pub unsafe fn load(host: CSharp, path: impl AsRef<Path>) -> Result<Self, Error> {
+        // SAFETY: same script contract as the builder.
+        unsafe { Self::builder(host).load(path) }
+    }
+}
+
+impl DynamicBuilder {
+    /// Validate all native bindings and collect spawns before modifying any world.
+    ///
+    /// # Safety
+    /// All scripts, including future hot reloads, must honor the span borrow
+    /// contract documented on [`DynamicPlugin::load`].
+    pub unsafe fn load(self, path: impl AsRef<Path>) -> Result<DynamicPlugin, Error> {
+        let mut script = self.host.load(path)?;
         let manifest = Manifest::parse(
             script
                 .ecs_manifest()
                 .ok_or_else(|| Error::new("missing ECS manifest"))?,
         )?;
+        self.validate(&manifest)?;
         let mut batches = Vec::new();
         for system in &manifest.systems {
             batches.push(script.dynamic_batch(
@@ -144,7 +216,8 @@ impl DynamicPlugin {
             )?);
         }
         let spawns = manifest.spawns(&script.ecs_startup()?)?;
-        Ok(Self(Mutex::new(Some(Loaded {
+        Ok(DynamicPlugin(Mutex::new(Some(Loaded {
+            native: self.native,
             script,
             manifest,
             batches,
@@ -152,7 +225,9 @@ impl DynamicPlugin {
             watch: false,
         }))))
     }
+}
 
+impl DynamicPlugin {
     /// Reload code only; a different component layout or update signature
     /// requires a new world. Startup commands are never replayed on reload.
     pub fn watch(mut self, interval: Duration, debounce: Duration) -> Self {
@@ -166,6 +241,7 @@ impl DynamicPlugin {
 impl Plugin for DynamicPlugin {
     fn build(&self, app: &mut App) {
         let Loaded {
+            native,
             mut script,
             manifest,
             batches,
@@ -179,14 +255,15 @@ impl Plugin for DynamicPlugin {
             .expect("script already installed");
         install_resources(app);
         let world = app.world_mut();
-        let components = ScriptComponents::register(world, manifest.components);
+        let components = ScriptComponents::register(world, manifest.components, native);
         for spawn in spawns {
             components.spawn(world, spawn);
         }
         let mut systems = Vec::new();
         for (system, batch) in manifest.systems.into_iter().zip(batches) {
-            let write = components.columns[&system.write].0;
-            let read = components.columns[&system.read].0;
+            let write = components.ids[&system.write];
+            let read = components.ids[&system.read];
+            assert_ne!(write, read, "ECS system cannot alias a writable column");
             let query = QueryBuilder::<Entity>::new(world)
                 .mut_id(write)
                 .ref_id(read)
@@ -197,13 +274,23 @@ impl Plugin for DynamicPlugin {
                 batch,
                 write,
                 read,
+                transform: components.transform,
+                projected: Vec::new(),
+                entities: Vec::new(),
             });
         }
-        world.insert_resource(components);
+        // Retain the original validated schema-to-ID mapping privately. User
+        // resources may be removed or replaced, even from another world.
+        world.insert_resource(components.clone());
         let mut first = true;
         // One exclusive system for now: runtime IDs cannot be represented by
         // the typed adapter's static Query parameter. Run methods in manifest order.
         let run = move |world: &mut World| {
+            assert_eq!(
+                world.id(),
+                components.world,
+                "script bound to a different world"
+            );
             let dt = world.resource::<ScriptDelta>().0;
             let mut report = world.resource_mut::<ScriptReport>();
             if first {
@@ -221,10 +308,25 @@ impl Plugin for DynamicPlugin {
                 }
             }
             let mut frame = ScriptReport::default();
+            let mut pending = Vec::new();
             for system in &mut systems {
-                if let Err(err) = system.run(world, &mut script, dt, &mut frame) {
+                if let Err(err) = system.run(
+                    world,
+                    &mut script,
+                    dt,
+                    &mut frame,
+                    &mut pending,
+                    &components,
+                ) {
                     frame.errors.push(format!("{}: {err}", system.name));
+                    pending.clear();
                     break;
+                }
+            }
+            // Only now may Bevy move entities or reallocate table storage.
+            for command in pending {
+                if let Err(err) = components.apply(world, command) {
+                    frame.errors.push(err.to_string());
                 }
             }
             let mut report = world.resource_mut::<ScriptReport>();
@@ -243,6 +345,9 @@ struct DynamicSystem {
     batch: DynamicBatch,
     write: ComponentId,
     read: ComponentId,
+    transform: Option<ComponentId>,
+    projected: Vec<Transform>,
+    entities: Vec<u64>,
 }
 
 impl DynamicSystem {
@@ -252,6 +357,8 @@ impl DynamicSystem {
         script: &mut rust_cs::Plugin,
         dt: f32,
         report: &mut ScriptReport,
+        pending: &mut Vec<Command>,
+        components: &ScriptComponents,
     ) -> Result<(), Error> {
         let tick = world.change_tick();
         // QueryState enforces world identity, updates for new archetypes, applies
@@ -270,21 +377,52 @@ impl DynamicSystem {
             if location.table_row.index() != 0 || table.entities().len() != entities.len() {
                 return Err(Error::new("expected a complete dense Bevy table"));
             }
-            // SAFETY: exclusive &mut World and distinct, registered table IDs.
-            // The only outstanding query borrow is of entity IDs. Bevy columns
-            // store contiguous, equally many initialized records, with stride
-            // exactly the validated Layout size. No structural changes, aliases
-            // or retained pointers are allowed during the synchronous call.
-            unsafe {
-                let writable = table
-                    .get_component(self.write, location.table_row)
-                    .unwrap()
-                    .assert_unique();
-                let readable = table.get_component(self.read, location.table_row).unwrap();
-                // Like ContiguousMut, mark the entire writable column before
-                // calling foreign code. These descriptors disable summary ticks.
+            self.entities.clear();
+            self.entities.extend(entities.iter().map(|e| e.to_bits()));
+            // SAFETY: exclusive world, distinct IDs from this world's validated
+            // bindings, and only the entity IDs are borrowed by QueryState.
+            // Direct columns have exactly the preflighted POD layout. The
+            // Transform ID was registered via register_component::<Transform>;
+            // the native column is accessed only as its true Rust type. Scripts
+            // may not retain aliases; structural changes are deferred.
+            let result = unsafe {
+                let write_projection = Some(self.write) == self.transform;
+                let read_projection = Some(self.read) == self.transform;
+                let transforms = if write_projection || read_projection {
+                    let values = table
+                        .get_data_slice_for::<BevyTransform>(self.transform.unwrap())
+                        .unwrap();
+                    self.projected.clear();
+                    self.projected
+                        .extend(values.iter().map(|cell| Transform::from(&*cell.get())));
+                    values
+                } else {
+                    &[]
+                };
+                let writable = if write_projection {
+                    self.projected.as_mut_ptr().cast()
+                } else {
+                    table
+                        .get_component(self.write, location.table_row)
+                        .unwrap()
+                        .assert_unique()
+                        .as_ptr()
+                };
+                let readable = if read_projection {
+                    self.projected.as_ptr().cast()
+                } else {
+                    table
+                        .get_component(self.read, location.table_row)
+                        .unwrap()
+                        .as_ptr()
+                };
+                // Mark the whole writable range, including summary and caller
+                // metadata for native components, even on partial writes.
                 for changed in table.get_changed_ticks_slice_for(self.write).unwrap() {
                     *changed.get() = tick;
+                }
+                if let Some(summary) = table.get_summary_tick(self.write) {
+                    summary.set(tick);
                 }
                 if let Some(Some(locations)) =
                     table.get_changed_by_slice_for(self.write).into_option()
@@ -295,14 +433,18 @@ impl DynamicSystem {
                 }
                 report.rows += entities.len();
                 report.batches += 1;
-                script.call_dynamic_batch(
-                    &self.batch,
-                    writable.as_ptr(),
-                    readable.as_ptr(),
-                    entities.len(),
-                    dt,
-                )?;
-            }
+                let result =
+                    script.call_ecs_batch(&self.batch, writable, readable, &self.entities, dt);
+                // Match direct-column exception semantics: writes before a throw
+                // are observable, even though structural commands are discarded.
+                if write_projection {
+                    for (cell, value) in transforms.iter().zip(&self.projected) {
+                        value.apply(&mut *cell.get());
+                    }
+                }
+                result
+            };
+            pending.extend(manifest::commands(&result?, &components.schemas)?);
             report.logs.extend_from_slice(script.logs());
         }
         Ok(())
