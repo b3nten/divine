@@ -7,7 +7,7 @@ cargo run -- examples/hello.cs
 cargo run -- examples/gameplay
 ```
 
-The second command runs a two-file C# program and prints `Spawned player` and `Player X: 1.00` (decimal separator depends on locale). The CLI runs startup plus **one** 1/60-second frame. An embedding application owns the loop:
+The second command runs a two-file C# program and prints `Spawned player` and `Player X: 1.00` (decimal separator depends on locale). An ordinary CLI run executes startup plus **one** 1/60-second frame. An embedding application owns the loop:
 
 ```rust
 use rust_cs::Plugin;
@@ -35,8 +35,31 @@ Host.OnUpdate(dt => Host.Log($"frame {++frames}: {dt} seconds"));
 
 - A file is compiled alone. A directory becomes one assembly with one entry point: put top-level statements in one file and helpers in any number of others. Discovery is recursive and sorted, skipping `bin`, `obj`, `.git`, `.rust-cs` and symlinks inside the tree. No project evaluation, implicit usings or NuGet restore.
 - Register synchronous update callbacks during startup. `Host.Log` sends UTF-8 text back to Rust during a host call; `logs()` holds just the latest successful call's output. `Console.WriteLine` goes straight to stdout.
-- Call `gameplay.reload()` at a frame boundary to recompile. If compilation or startup fails the original callbacks and state stay live. A successful reload starts fresh; external effects such as file writes are not rolled back. No automatic file watching or state migration yet.
+- Call `gameplay.reload()` to force a fresh load, even if the files are unchanged. Only a successful startup replaces the current instance. External effects such as file writes are not rolled back.
 - All instances share one runtime. Calls are serialized, including compilation. Dropping a plugin requests unload of its collectible assembly context. Unload is cooperative: background work and external references can keep an old context alive.
+
+## Hot reload
+
+```sh
+cargo run -- --watch examples/watch.cs
+```
+
+Edit the message and save. A successful reload runs startup again and resets the counter. Try a syntax error: the old counter keeps advancing and the diagnostics appear once for that revision. Fix it and the CLI picks up the new version. Ctrl+C stops the loop. Directories work too. The initial load must succeed. If an **update** throws, the CLI pauses updates but keeps watching for a fix.
+
+In an embedding application, call `poll_reload()` at a frame boundary. It's opt-in: `update()` alone never checks the filesystem.
+
+```rust
+match gameplay.poll_reload() {
+    Ok(true) => println!("Reloaded, cache hit: {}", gameplay.cache_hit()),
+    Ok(false) => {} // No replacement this frame.
+    Err(error) => eprintln!("Keeping previous instance: {error}"),
+}
+gameplay.update(dt)?;
+```
+
+- By default, the host scans at most every 200 ms and waits for a changed snapshot to remain stable across polls for at least 150 ms. `set_reload_timing(interval, debounce)` takes two `Duration`s. Polling reads the full source set and hashes contents, not timestamps. Identical rewrites don't restart scripts. There is no background thread: scanning, compilation on cache misses and startup are synchronous, so development builds may hitch on save.
+- A second edit between the scan and the load cancels that candidate before its startup runs. A failed compilation or startup leaves the original callbacks, exports and state live. To retry an unchanged broken revision explicitly, call `reload()`. Successful replacement does not migrate C# state.
+- Each process caches up to 16 successful compilations (16 MiB combined assembly and debug symbol bytes, oldest first). The key covers generated bindings, source paths and decoded text. Hits skip Roslyn, not startup: every load gets a new collectible context. Nothing is cached on disk.
 
 ## Calling in both directions
 
