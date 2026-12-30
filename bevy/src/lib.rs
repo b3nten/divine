@@ -6,6 +6,7 @@
 mod dynamic;
 mod input;
 mod manifest;
+mod messages;
 mod native;
 use bevy_app::{App, First, Plugin, Update};
 use bevy_ecs::{
@@ -13,6 +14,7 @@ use bevy_ecs::{
     prelude::*,
 };
 pub use dynamic::{DynamicPlugin, ScriptComponents, ScriptResources};
+pub use messages::{ScriptMessage, ScriptMessages};
 pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};

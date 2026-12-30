@@ -5,6 +5,7 @@ use crate::{
     input::InputSampler,
     install_resources,
     manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
+    messages::{MessageBindings, ScriptMessage, ScriptMessages},
     native::{Native, Transform},
 };
 use bevy_app::{App, FixedUpdate, Plugin, PostUpdate, PreUpdate, Update};
@@ -163,6 +164,9 @@ impl ScriptComponents {
     }
     fn apply(&self, world: &mut World, command: Command) -> Result<(), Error> {
         match command {
+            Command::WriteMessage(..) | Command::ReadMessages(_) => {
+                unreachable!("handled after each system")
+            }
             Command::Spawn(spawn) => self.spawn(world, spawn),
             Command::Despawn(bits) => target(world, bits)?.despawn(),
             Command::Insert(bits, values) => self.insert(&mut target(world, bits)?, values),
@@ -372,6 +376,11 @@ impl Plugin for DynamicPlugin {
             .take()
             .expect("script already installed");
         install_resources(app);
+        let messages = ScriptMessages(Arc::new(manifest.messages));
+        if !messages.0.is_empty() {
+            app.add_message::<ScriptMessage>()
+                .insert_resource(messages.clone());
+        }
         let world = app.world_mut();
         let components = ScriptComponents::register(world, manifest.components, native);
         let resources = ScriptResources::install(world, manifest.resources, startup.resources);
@@ -427,6 +436,7 @@ impl Plugin for DynamicPlugin {
                 .collect();
             systems.push(DynamicSystem {
                 phase: system.phase,
+                messages: MessageBindings::new(system.messages, messages.clone()),
                 name: system.name,
                 columns,
                 batch,
@@ -544,7 +554,13 @@ impl Runtime {
         let mut frame = ScriptReport::default();
         let mut pending = Vec::new();
         for system in systems.iter_mut().filter(|s| s.phase == *phase) {
-            if let Err(err) = system.run(world, script, dt, &mut frame, &mut pending, components) {
+            let mut commands = Vec::new();
+            let result = system
+                .messages
+                .prepare(world, script, &system.name)
+                .and_then(|()| system.run(world, script, dt, &mut frame, &mut commands, components))
+                .and_then(|()| system.messages.finish(world, commands, &mut pending));
+            if let Err(err) = result {
                 frame.errors.push(format!("{}: {err}", system.name));
                 pending.clear();
                 *failed = true;
@@ -610,6 +626,7 @@ unsafe fn borrow_resources(
 }
 
 struct DynamicSystem {
+    messages: MessageBindings,
     phase: Phase,
     name: String,
     columns: Option<TableQuery>,

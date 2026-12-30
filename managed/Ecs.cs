@@ -25,6 +25,19 @@ namespace RustCS.Ecs
     [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
     public sealed class ResourceAttribute : Attribute { }
 
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
+    public sealed class MessageAttribute : Attribute { }
+
+    public readonly ref struct MessageReader<T> where T : unmanaged
+    {
+        public ReadOnlySpan<T> Read() => RustCS.Bridge.ReadMessages<T>();
+    }
+
+    public readonly ref struct MessageWriter<T> where T : unmanaged
+    {
+        public void Write(T value) => RustCS.Bridge.WriteMessage(value);
+    }
+
     public readonly ref struct Res<T> where T : unmanaged
     {
         private readonly ReadOnlySpan<T> data;
@@ -315,10 +328,16 @@ namespace RustCS
         private sealed class EcsState
         {
             public Input? Input;
+            public readonly Dictionary<(string System, string Descriptor), MessageAccess> Readers = new();
             public byte[] Manifest = Array.Empty<byte>();
             public List<Action> Startups = new();
             public Dictionary<Type, EcsComponent> Components = new();
             public Dictionary<Type, EcsComponent> Resources = new();
+        }
+
+        private sealed record MessageAccess(char Mode, EcsComponent Schema)
+        {
+            public byte[] Records = Array.Empty<byte>();
         }
 
         private sealed class EcsUpdate
@@ -338,6 +357,7 @@ namespace RustCS
                 return ("@" + string.Join("|", Columns.Select(c => c.Mode + Text(c.Schema))), "");
             }
             public readonly List<(char Mode, EcsComponent Schema)> Resources = new();
+            public readonly Dictionary<Type, MessageAccess> Messages = new();
             public bool HasTime;
             public bool HasInput;
         }
@@ -354,7 +374,12 @@ namespace RustCS
         {
             public readonly Dictionary<Type, EcsComponent> Components;
             public readonly List<byte[]> Commands = new();
-            public CommandCollector(Dictionary<Type, EcsComponent> components) => Components = components;
+            public readonly Dictionary<Type, MessageAccess> Messages;
+            public CommandCollector(EcsState ecs, EcsUpdate update)
+            {
+                Components = ecs.Components;
+                Messages = update.Messages;
+            }
         }
 
         [ThreadStatic] private static SpawnCollector? spawnCollector;
@@ -413,20 +438,25 @@ namespace RustCS
             var byName = new Dictionary<string, EcsComponent>(StringComparer.Ordinal);
             var byType = new Dictionary<Type, EcsComponent>();
             var resources = new Dictionary<Type, EcsComponent>();
+            var messages = new Dictionary<Type, EcsComponent>();
+            var state = new EcsState();
             foreach (var type in types)
             {
                 bool script = type.GetCustomAttribute<ComponentAttribute>(inherit: false) != null;
                 bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
                 bool resource = type.IsDefined(typeof(ResourceAttribute), false);
-                if (!script && !native && !resource) continue;
+                bool message = type.IsDefined(typeof(MessageAttribute), false);
+                if (!script && !native && !resource && !message) continue;
+                if (message && (script || native || resource))
+                    throw new ArgumentException($"Message '{type}' cannot also be a component or resource.");
                 if (resource && (script || native))
                     throw new ArgumentException($"Resource '{type}' cannot also be a component.");
                 if (script && native)
                     throw new ArgumentException($"Component type '{type}' must not use both [Component] and [NativeComponent].");
-                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, resource ? "Resource" : "Component");
+                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, message ? "Message" : resource ? "Resource" : "Component");
                 if (!byName.TryAdd(component.Name, component))
                     throw new ArgumentException($"Duplicate component or resource name '{component.Name}'.");
-                (resource ? resources : byType).Add(type, component);
+                (message ? messages : resource ? resources : byType).Add(type, component);
             }
             var systems = new Dictionary<string, Scheduled>(StringComparer.Ordinal);
             foreach (var type in types)
@@ -461,7 +491,7 @@ namespace RustCS
             var startups = new List<Action>();
             var manifest = new StringBuilder();
             foreach (var component in byName.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
-                manifest.Append(resources.ContainsKey(component.Type) ? "R\t" : component.Native ? "N\t" : "C\t")
+                manifest.Append(messages.ContainsKey(component.Type) ? "M\t" : resources.ContainsKey(component.Type) ? "R\t" : component.Native ? "N\t" : "C\t")
                     .Append(component.Descriptor).Append('\n');
             foreach (var item in OrderSystems(systems))
             {
@@ -478,7 +508,7 @@ namespace RustCS
                     Schedule.Update => 'U', Schedule.PostUpdate => 'L',
                     _ => throw new ArgumentException($"System '{item.Key}' has unsupported schedule '{item.Phase}'."),
                 };
-                var update = ParseUpdateSystem(item.Key, item.Method, parameters, byType, resources);
+                var update = ParseUpdateSystem(item.Key, item.Method, parameters, byType, resources, messages);
                 var (first, second) = update.Signature(false);
                 manifest.Append(phase).Append('\t').Append(update.Key).Append('\t')
                     .Append(first).Append('\t').Append(second);
@@ -487,18 +517,21 @@ namespace RustCS
                 if (update.Resources.Count == 0 && update.Columns.Count == 0) manifest.Append("\tV");
                 if ((update.Resources.Count != 0 || !update.Pair) && update.HasTime) manifest.Append("\tT");
                 if (update.HasInput) manifest.Append("\tI");
+                foreach (var access in update.Messages.Values)
+                {
+                    manifest.Append('\t').Append(access.Mode).Append(access.Schema.Name);
+                    if (access.Mode == '<') state.Readers.Add((update.Key, access.Schema.Descriptor), access);
+                }
                 manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
                 RegisterEcsBatch(plugin, update);
             }
-            plugin.Ecs = new EcsState
-            {
-                Manifest = ScriptHost.Utf8.GetBytes(manifest.ToString()),
-                Startups = startups,
-                Components = byType,
-                Resources = resources,
-            };
+            state.Manifest = ScriptHost.Utf8.GetBytes(manifest.ToString());
+            state.Startups = startups;
+            state.Components = byType;
+            state.Resources = resources;
+            plugin.Ecs = state;
         }
 
         private static bool IsQuery(Type? type) =>
@@ -507,7 +540,8 @@ namespace RustCS
             type == typeof(Query<,,,,,,>) || type == typeof(Query<,,,,,,,>);
 
         private static EcsUpdate ParseUpdateSystem(string key, MethodInfo method, ParameterInfo[] parameters,
-            Dictionary<Type, EcsComponent> components, Dictionary<Type, EcsComponent> resources)
+            Dictionary<Type, EcsComponent> components, Dictionary<Type, EcsComponent> resources,
+            Dictionary<Type, EcsComponent> messages)
         {
             var update = new EcsUpdate { Key = key, Method = method };
             Type? queryType = null;
@@ -522,6 +556,14 @@ namespace RustCS
                     update.HasInput = true;
                 else if (IsQuery(generic) && queryType == null)
                     queryType = type;
+                else if (generic == typeof(MessageWriter<>) || generic == typeof(MessageReader<>))
+                {
+                    var value = type.GetGenericArguments()[0];
+                    if (!messages.TryGetValue(value, out var schema))
+                        throw new ArgumentException($"System '{key}' requests unregistered message '{value}'.");
+                    if (!update.Messages.TryAdd(value, new MessageAccess(generic == typeof(MessageWriter<>) ? '>' : '<', schema)))
+                        throw new ArgumentException($"System '{key}' requests duplicate message '{value}'.");
+                }
                 else if (generic == typeof(Res<>) || generic == typeof(ResMut<>))
                 {
                     var value = type.GetGenericArguments()[0];
@@ -677,6 +719,13 @@ namespace RustCS
                 }
                 else if (type == typeof(Input))
                     il.Emit(OpCodes.Ldarg_3);
+                else if (type.GetGenericTypeDefinition() == typeof(MessageReader<>) ||
+                         type.GetGenericTypeDefinition() == typeof(MessageWriter<>))
+                {
+                    // Stack-only tokens. Operations check the current system's declaration.
+                    var token = il.DeclareLocal(type);
+                    il.Emit(OpCodes.Ldloc, token);
+                }
                 else if (IsQuery(type.GetGenericTypeDefinition()))
                 {
                     il.Emit(OpCodes.Ldarg_0);
@@ -698,25 +747,24 @@ namespace RustCS
             // its query will be empty on the first frame.
             RuntimeHelpers.PrepareDelegate(system);
             var terms = update.Columns.Select(c => new QueryColumn(c.Schema.Type, c.Mode, c.Schema.Size)).ToArray();
-            bool needsInput = update.HasInput;
             BatchInvoker invoke = (columns, count, dt, entities, resources) =>
-                InvokeEcsUpdate(plugin, system, new Batch(terms, columns, count, entities), dt, resources, entities != null, needsInput);
+                InvokeEcsUpdate(plugin, system, new Batch(terms, columns, count, entities), dt, resources, entities != null, update);
             var (first, second) = update.Signature(true);
             plugin.BatchExports.Add(update.Key, new BatchExport(invoke, first, second, 0, 0,
                 update.Resources.Select(r => r.Mode + r.Schema.Descriptor).ToArray(), terms));
         }
 
         private static void InvokeEcsUpdate(Plugin plugin, EcsInvoker system, Batch batch,
-            float dt, void** resources, bool hasEntities, bool needsInput)
+            float dt, void** resources, bool hasEntities, EcsUpdate update)
         {
             var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
-            if (needsInput && ecs.Input == null) throw new InvalidOperationException("Missing input snapshot.");
+            if (update.HasInput && ecs.Input == null) throw new InvalidOperationException("Missing input snapshot.");
             if (!hasEntities && resources == null)
             {
                 system(batch, dt, resources, ecs.Input);
                 return;
             }
-            var collector = new CommandCollector(ecs.Components);
+            var collector = new CommandCollector(ecs, update);
             commandCollector = collector;
             try
             {
@@ -731,6 +779,49 @@ namespace RustCS
                 EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
             }
             finally { commandCollector = null; }
+        }
+
+        private static void SetMessages(Plugin plugin, byte* payload, int len)
+        {
+            using var stream = Payload(payload, len);
+            using var reader = new BinaryReader(stream, ScriptHost.Utf8);
+            string system = ScriptHost.ReadString(reader);
+            string descriptor = ScriptHost.ReadString(reader);
+            if (plugin.Ecs == null || !plugin.Ecs.Readers.TryGetValue((system, descriptor), out var access))
+                throw new ArgumentException($"Unknown message reader '{system}' for '{descriptor}'.");
+            int remaining = checked((int)(stream.Length - stream.Position));
+            if (remaining % access.Schema.Size != 0) throw new ArgumentException("Truncated message payload.");
+            access.Records = reader.ReadBytes(remaining);
+        }
+
+        internal static ReadOnlySpan<T> ReadMessages<T>() where T : unmanaged
+        {
+            var collector = RequireUpdateCommands("Read");
+            if (!collector.Messages.TryGetValue(typeof(T), out var access) || access.Mode != '<')
+                throw new InvalidOperationException($"Undeclared message reader for '{typeof(T)}'.");
+            var records = access.Records;
+            if (records.Length == 0) return default;
+            access.Records = Array.Empty<byte>();
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)6);
+                ScriptHost.WriteString(writer, access.Schema.Name);
+            }));
+            return MemoryMarshal.Cast<byte, T>(records.AsSpan());
+        }
+
+        internal static void WriteMessage<T>(T value) where T : unmanaged
+        {
+            var collector = RequireUpdateCommands("Write");
+            if (!collector.Messages.TryGetValue(typeof(T), out var access) || access.Mode != '>')
+                throw new InvalidOperationException($"Undeclared message writer for '{typeof(T)}'.");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)5);
+                ScriptHost.WriteString(writer, access.Schema.Name);
+                writer.Write(access.Schema.Size);
+                access.Schema.Write(writer.BaseStream, value);
+            }));
         }
 
         private static void EmitEcsManifest(Plugin plugin)

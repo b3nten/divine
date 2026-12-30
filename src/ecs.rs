@@ -96,6 +96,28 @@ impl Plugin {
         Ok(())
     }
 
+    /// Replace the unread records for a declared system reader. The full
+    /// descriptor and packed byte length are checked before any script runs.
+    pub fn set_ecs_messages(
+        &mut self,
+        system: &str,
+        descriptor: &str,
+        records: &[u8],
+    ) -> Result<(), Error> {
+        let mut payload = Vec::new();
+        crate::interop::write_string(&mut payload, system)?;
+        crate::interop::write_string(&mut payload, descriptor)?;
+        payload.extend_from_slice(records);
+        host::call(
+            &self.host.registry,
+            Op::EcsMessages,
+            self.instance.id,
+            &payload,
+            0.,
+        )?;
+        Ok(())
+    }
+
     /// Execute the initial startup methods and collect owned spawn and resource requests.
     /// Managed reloads do not call this automatically.
     pub fn ecs_startup(&mut self) -> Result<Vec<u8>, Error> {

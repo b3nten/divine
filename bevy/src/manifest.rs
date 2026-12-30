@@ -10,6 +10,7 @@ pub(crate) type Spawn = Vec<(String, Vec<u8>)>;
 pub(crate) struct Manifest {
     pub components: BTreeMap<String, Schema>,
     pub resources: BTreeMap<String, Schema>,
+    pub messages: BTreeMap<String, Schema>,
     pub systems: Vec<System>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub(crate) enum Phase {
 pub(crate) struct System {
     pub phase: Phase,
     pub input: bool,
+    pub messages: BTreeMap<String, bool>, // true for writers
     pub name: String,
     pub columns: Vec<Term>,
     pub resources: Vec<ResourceAccess>,
@@ -79,6 +81,8 @@ pub(crate) enum Command {
     Despawn(u64),
     Insert(u64, Spawn),
     Remove(u64, String),
+    WriteMessage(String, Vec<u8>),
+    ReadMessages(String),
 }
 macro_rules! bail {
     ($($arg:tt)*) => { return Err(Error::new(format!($($arg)*))) };
@@ -164,16 +168,19 @@ impl Manifest {
         let (mut components, mut systems) = (BTreeMap::new(), Vec::new());
         let (mut names, mut last) = (BTreeSet::new(), String::new());
         let mut resources = BTreeMap::new();
+        let mut messages = BTreeMap::new();
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            if let Some((kind @ ("C" | "N" | "R"), descriptor)) = line.split_once('\t') {
+            if let Some((kind @ ("C" | "N" | "R" | "M"), descriptor)) = line.split_once('\t') {
                 ensure!(!systems_started => "manifest: component or resource after system");
                 let (name, schema) = parse_schema(descriptor, kind == "N")?;
-                ensure!(!components.contains_key(&name) && !resources.contains_key(&name) => "duplicate component or resource {name:?}");
+                ensure!(!components.contains_key(&name) && !resources.contains_key(&name) && !messages.contains_key(&name) => "duplicate component, resource or message {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
-                let map = if kind == "R" {
+                let map = if kind == "M" {
+                    &mut messages
+                } else if kind == "R" {
                     &mut resources
                 } else {
                     &mut components
@@ -194,6 +201,19 @@ impl Manifest {
                 let columns = parse_terms(write, read, &components)?;
                 let mut accesses = Vec::new();
                 let mut seen = BTreeSet::new();
+                let mut message_access = BTreeMap::new();
+                let end = 3 + f[3..]
+                    .iter()
+                    .take_while(|arg| !arg.starts_with(['<', '>']))
+                    .count();
+                for arg in &f[end..] {
+                    let Some(message) = arg.strip_prefix(['<', '>']) else {
+                        bail!("invalid message access {arg:?}");
+                    };
+                    ensure!(messages.contains_key(message) => "unknown message {message:?}");
+                    ensure!(message_access.insert(message.to_owned(), arg.starts_with('>')).is_none() => "duplicate message {message:?}");
+                }
+                let f = &f[..end];
                 let input = f.last() == Some(&"I") && f.len() > 3;
                 let args = &f[3..f.len() - usize::from(input)];
                 let args = args.strip_suffix(&["T"]).unwrap_or(args);
@@ -217,15 +237,17 @@ impl Manifest {
                     name: name.to_owned(),
                     columns,
                     resources: accesses,
+                    messages: message_access,
                 });
             } else {
                 bail!("manifest: expected a C, N, R or U/P/F/L line");
             }
         }
-        ensure!(!components.is_empty() || !resources.is_empty() || !systems.is_empty() => "manifest: at least one component or resource");
+        ensure!(!components.is_empty() || !resources.is_empty() || !messages.is_empty() || !systems.is_empty() => "manifest: at least one component or resource");
         Ok(Self {
             components,
             resources,
+            messages,
             systems,
         })
     }
@@ -276,6 +298,14 @@ pub(crate) fn commands(
             2 => Command::Despawn(entity_id(&mut r)?),
             3 => Command::Insert(entity_id(&mut r)?, entity(&mut r, schemas)?),
             4 => Command::Remove(entity_id(&mut r)?, component_name(&mut r, schemas)?),
+            5 => {
+                let name = string(&mut r, "message name length", "message name")?;
+                let len = length(&mut r, "message length")?;
+                Command::WriteMessage(name.to_owned(), take(&mut r, len, "message")?.to_vec())
+            }
+            6 => Command::ReadMessages(
+                string(&mut r, "message name length", "message name")?.to_owned(),
+            ),
             _ => bail!("unknown command tag {tag}"),
         };
         commands.push(command);
@@ -621,7 +651,7 @@ mod tests {
         for (bytes, needle) in [
             (&[0][..], "truncated command count"), (&ints(&[-1]), "negative command count"),
             (&ints(&[i32::MAX]), "exceeds payload"), (&ints(&[1]), "exceeds payload"),
-            (&ints(&[1, 5]), "unknown command tag 5"), (&two_cmds_short, "truncated command tag"),
+            (&ints(&[1, 99]), "unknown command tag 99"), (&two_cmds_short, "truncated command tag"),
             (&short_id, "truncated entity id"), (&insert_short_id, "truncated entity id"),
             (&insert_no_record, "truncated component count"), (&spawn_empty, "no components"),
             (&spawn_negative_count, "negative component count"), (&spawn_too_many, "exceeds the 2 declared"),

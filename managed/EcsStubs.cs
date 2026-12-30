@@ -9,6 +9,16 @@ namespace RustCS.Ecs
     public sealed class NativeComponentAttribute : global::System.Attribute { }
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class ResourceAttribute : global::System.Attribute { }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
+    public sealed class MessageAttribute : global::System.Attribute { }
+    public readonly ref struct MessageReader<T> where T : unmanaged
+    {
+        public global::System.ReadOnlySpan<T> Read() => throw new global::System.NotSupportedException();
+    }
+    public readonly ref struct MessageWriter<T> where T : unmanaged
+    {
+        public void Write(T value) => throw new global::System.NotSupportedException();
+    }
     public readonly ref struct Res<T> where T : unmanaged
     {
         public ref readonly T Value => throw new global::System.NotSupportedException();

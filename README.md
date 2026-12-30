@@ -225,6 +225,35 @@ Catch gold and avoid pink. Steer with **A/D**, **←/→**, a left mouse drag, t
 
 [Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides frame time, the window title and a `Visual` component for drawing. Starfall reads input and maps controls directly in C#. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
 
+### Buffered messages
+
+In [Starfall](bevy/examples/starfall/Starfall.cs), collision detection writes a `Points` message. A separate system applies rewards before the title updates. Use the same pattern when several systems need to react independently.
+
+```csharp
+using RustCS;
+using RustCS.Ecs;
+
+[Message] public struct Points { public int Amount; }
+
+public static class Rewards
+{
+    [System(Schedule.Update)]
+    static void Award(MessageWriter<Points> points) =>
+        points.Write(new Points { Amount = 10 });
+
+    [System(Schedule.Update), After(nameof(Award))]
+    static void Score(MessageReader<Points> points)
+    {
+        foreach (var reward in points.Read()) Host.Log($"+{reward.Amount}");
+    }
+}
+```
+
+- Each reader has its own Bevy cursor. `Read()` returns a read-only span and consumes all unread records, even if the loop exits early. Later calls, including on other tables in the same invocation, see an empty span. Skipping the call or matching no tables leaves records unread until Bevy expires them.
+- Writes become visible after the writing system completes all tables. Order the reader after the writer for same-tick delivery. An earlier reader can see the records on its next run within Bevy's normal two-buffer retention window. A failing system commits neither reads nor writes. Earlier successful systems keep theirs.
+- Declare one reader or writer per message type per system. Payloads follow the same flat numeric layout rules as components. Changes to payload schemas or access require a restart. Compatible edits preserve cursors and buffered records.
+- Rust can read `MessageReader<ScriptMessage>` and inspect `name()`, `descriptor()` and `bytes()`. Use `world.resource::<ScriptMessages>().message("Points", 10_i32.to_ne_bytes())?` with `world.write_message` to publish. Supply fields packed in declaration order. The adapter checks names and byte counts.
+
 ### Keyboard, mouse and gamepad input
 
 Add an `Input` parameter to a C# system in any update schedule. It works with `DynamicPlugin::load` and the builder, alongside queries, resources and `Time`. Startup methods remain parameterless.
@@ -439,7 +468,7 @@ In this mode use declarations rather than a `Main` or top-level code. The adapte
 
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
-- Scheduled methods can take a [query](#querying-multiple-components), resources, `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
+- Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 

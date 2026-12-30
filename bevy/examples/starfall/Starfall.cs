@@ -9,6 +9,8 @@ using static System.MathF;
 [Component] public struct Spark { public float Until; }
 [Component] public struct Life { public int Number; }
 
+[Message] public struct Points { public int Amount; }
+
 [Resource]
 public struct GameState
 {
@@ -113,7 +115,7 @@ public static class Starfall
     [After(nameof(Pilot))]
     public static void Fall(
         Query<Write<Transform>, Read<Velocity>, Optional<Read<Hazard>>, Without<Spark>> query,
-        ResMut<GameState> state, Time time)
+        ResMut<GameState> state, Time time, MessageWriter<Points> points)
     {
         ref var game = ref state.Value;
         foreach (var batch in query.Batches())
@@ -130,7 +132,7 @@ public static class Starfall
                 if (drop.Y < -280) { Commands.Despawn(batch.Entity(i)); continue; }
                 if (Abs(drop.Y - Ground) > 18 || Abs(drop.X - game.ShipX) > 30) continue;
                 bool hazard = !hazards.IsEmpty;
-                if (!hazard) game.Score += 10;
+                if (!hazard) points.Write(new Points { Amount = 10 });
                 else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + hazards[i].Cooldown; }
                 Commands.Despawn(batch.Entity(i));
                 for (int j = 0; j < 8; ++j)
@@ -193,7 +195,14 @@ public static class Starfall
     }
 
     [System(Schedule.Update)]
-    [After(nameof(Status))]
+    [After(nameof(Fall))]
+    public static void Score(MessageReader<Points> points, ResMut<GameState> state)
+    {
+        foreach (var reward in points.Read()) state.Value.Score += reward.Amount;
+    }
+
+    [System(Schedule.Update)]
+    [After(nameof(Status)), After(nameof(Score))]
     public static void Title(Res<GameState> state)
     {
         ref readonly var game = ref state.Value;
