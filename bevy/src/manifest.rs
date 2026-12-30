@@ -1,4 +1,5 @@
-//! Strict parser for the ECS manifest (op 9) and startup spawns (op 10).
+//! Strict parser for the ECS manifest (op 9), startup spawns (op 10) and
+//! queued runtime commands (op 7).
 use crate::Error;
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +16,7 @@ pub(crate) struct Schema {
     pub descriptor: String,
     pub layout: Layout,
     pub fields: BTreeMap<String, Field>,
+    pub native: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Field {
@@ -26,6 +28,13 @@ pub(crate) struct System {
     pub name: String,
     pub write: String,
     pub read: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    Spawn(Spawn),
+    Despawn(u64),
+    Insert(u64, Spawn),
+    Remove(u64, String),
 }
 macro_rules! bail {
     ($($arg:tt)*) => { return Err(Error::new(format!($($arg)*))) };
@@ -44,9 +53,16 @@ impl Manifest {
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            if let Some(descriptor) = line.strip_prefix("C\t") {
+            let component = line
+                .strip_prefix("C\t")
+                .map(|descriptor| (false, descriptor))
+                .or_else(|| {
+                    line.strip_prefix("N\t")
+                        .map(|descriptor| (true, descriptor))
+                });
+            if let Some((native, descriptor)) = component {
                 ensure!(!systems_started => "manifest: component after system");
-                let (name, schema) = parse_schema(descriptor)?;
+                let (name, schema) = parse_schema(descriptor, native)?;
                 ensure!(!components.contains_key(&name) => "duplicate component {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
@@ -64,7 +80,7 @@ impl Manifest {
                 let (name, write, read) = (name.to_owned(), write.to_owned(), read.to_owned());
                 systems.push(System { name, write, read });
             } else {
-                bail!("manifest: expected a C or U line");
+                bail!("manifest: expected a C, N or U line");
             }
         }
         ensure!(!components.is_empty() => "manifest: at least one component");
@@ -81,30 +97,73 @@ impl Manifest {
         ensure!(entities <= r.len() / 4 => "entity count {entities} exceeds payload");
         let mut spawns = Vec::new();
         for _ in 0..entities {
-            let count = length(&mut r, "component count")?;
-            let declared = self.components.len();
-            ensure!(count > 0 => "entity has no components");
-            ensure!(count <= declared => "component count {count} exceeds the {declared} declared");
-            ensure!(count <= r.len() / 4 => "component count {count} exceeds payload");
-            let (mut entity, mut seen) = (Spawn::new(), BTreeSet::new());
-            for _ in 0..count {
-                let name = string(&mut r, "component name length", "component name")?;
-                let Some((key, schema)) = self.components.get_key_value(name) else {
-                    bail!("unknown component {name:?}");
-                };
-                ensure!(seen.insert(name) => "duplicate component {name:?} on one entity");
-                let len = length(&mut r, "component byte length")?;
-                let size = schema.layout.size();
-                ensure!(len == size => "component {name:?} has {len} bytes, expected {size}");
-                entity.push((key.clone(), take(&mut r, len, "component bytes")?.to_vec()));
-            }
-            spawns.push(entity);
+            spawns.push(entity(&mut r, &self.components)?);
         }
         ensure!(r.is_empty() => "trailing bytes in spawn payload");
         Ok(spawns)
     }
 }
-fn parse_schema(descriptor: &str) -> Result<(String, Schema), Error> {
+pub(crate) fn commands(
+    bytes: &[u8],
+    schemas: &BTreeMap<String, Schema>,
+) -> Result<Vec<Command>, Error> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut r = bytes;
+    let count = length(&mut r, "command count")?;
+    // Each command needs at least its 1-byte tag; nothing is allocated from a
+    // count until the bytes for it have been decoded.
+    ensure!(count <= r.len() => "command count {count} exceeds payload");
+    let mut commands = Vec::new();
+    for _ in 0..count {
+        let tag = take(&mut r, 1, "command tag")?[0];
+        let command = match tag {
+            1 => Command::Spawn(entity(&mut r, schemas)?),
+            2 => Command::Despawn(entity_id(&mut r)?),
+            3 => Command::Insert(entity_id(&mut r)?, entity(&mut r, schemas)?),
+            4 => Command::Remove(entity_id(&mut r)?, component_name(&mut r, schemas)?),
+            _ => bail!("unknown command tag {tag}"),
+        };
+        commands.push(command);
+    }
+    ensure!(r.is_empty() => "trailing bytes in command payload");
+    Ok(commands)
+}
+fn entity(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<Spawn, Error> {
+    let count = length(r, "component count")?;
+    // Each component needs at least its 4-byte name length; nothing is
+    // allocated from a count until the bytes for it have been decoded.
+    ensure!(count > 0 => "entity has no components");
+    ensure!(count <= schemas.len() => "component count {count} exceeds the {} declared", schemas.len());
+    ensure!(count <= r.len() / 4 => "component count {count} exceeds payload");
+    let (mut entity, mut seen) = (Spawn::new(), BTreeSet::new());
+    for _ in 0..count {
+        let name = string(r, "component name length", "component name")?;
+        let Some((key, schema)) = schemas.get_key_value(name) else {
+            bail!("unknown component {name:?}");
+        };
+        ensure!(seen.insert(name) => "duplicate component {name:?} on one entity");
+        let len = length(r, "component byte length")?;
+        let size = schema.layout.size();
+        ensure!(len == size => "component {name:?} has {len} bytes, expected {size}");
+        entity.push((key.clone(), take(r, len, "component bytes")?.to_vec()));
+    }
+    Ok(entity)
+}
+fn entity_id(r: &mut &[u8]) -> Result<u64, Error> {
+    let b = take(r, 8, "entity id")?;
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+fn component_name(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<String, Error> {
+    let name = string(r, "component name length", "component name")?;
+    ensure!(is_canonical_name(name) => "component name {name:?} is not [A-Z][A-Za-z0-9]*");
+    ensure!(schemas.contains_key(name) => "unknown component {name:?}");
+    Ok(name.to_owned())
+}
+fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Error> {
     let (name, rest) = descriptor.split_once('{').ok_or(Error::new("no '{'"))?;
     ensure!(is_canonical_name(name) => "component name {name:?} is not [A-Z][A-Za-z0-9]*");
     let (list, rest) = rest.split_once('}').ok_or(Error::new("no '}'"))?;
@@ -144,6 +203,7 @@ fn parse_schema(descriptor: &str) -> Result<(String, Schema), Error> {
         descriptor,
         layout,
         fields,
+        native,
     };
     Ok((name.to_owned(), schema))
 }
@@ -210,6 +270,7 @@ mod tests {
     fn parses_valid_manifests() {
         let m = Manifest::parse(&format!("{HEALTH}{REGEN}{RUN}")).unwrap();
         let h = &m.components["Health"];
+        assert!(!h.native);
         assert_eq!(h.descriptor, "Health{Current:f,Maximum:f}/8/0,4");
         assert_eq!(h.layout, Layout::from_size_align(8, 4).unwrap());
         assert_eq!((h.fields["Current"].tag, h.fields["Current"].offset), (b'f', 0));
@@ -225,18 +286,29 @@ mod tests {
         assert_eq!(["A", "B", "C", "D", "E", "F", "G"].map(|f| all.fields[f].tag), *b"iulLdff");
         let m = Manifest::parse(&format!("{HEALTH}{REGEN}U\tMy.Game+In.Tick\tHealth\tRegeneration\n")).unwrap();
         assert_eq!(m.systems[0].name, "My.Game+In.Tick");
+        let m = Manifest::parse(&format!("{HEALTH}N\tPosition{{X:f,Y:f}}/8/0,4\n{REGEN}{RUN}")).unwrap();
+        assert!(!m.components["Health"].native && m.components["Position"].native && !m.components["Regeneration"].native);
+        assert_eq!(m.components["Position"].descriptor, "Position{X:f,Y:f}/8/0,4");
+        assert_eq!(m.systems[0].read, "Regeneration");
+        let m = Manifest::parse("N\tA{X:f}/4/0\nC\tB{X:f}/4/0\n").unwrap();
+        assert!(m.components["A"].native && !m.components["B"].native);
+        let m = Manifest::parse("N\tPosition{X:f,Y:f}/8/0,4\n").unwrap();
+        assert!(m.components["Position"].native && m.systems.is_empty());
     }
     #[test]
     fn rejects_invalid_manifests() {
         for (text, needle) in [
             ("", "LF"), ("\u{feff}C\tA{X:f}/4/0\n", "BOM"), ("C\tA{X:f}/4/0", "LF"), ("C\tA{X:f}/4/0\r\n", "LF"),
-            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C or U"),
+            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N or U"),
             ("C\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"), ("C\tB{X:f}/4/0\nC\tA{X:f}/4/0\n", "sorted"),
+            ("N\tA{X:f}/4/0\nN\tA{X:f}/4/0\n", "duplicate component"), ("N\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"),
+            ("C\tB{X:f}/4/0\nN\tA{X:f}/4/0\n", "sorted"),
             ("C\tA{X:f}/4/0\nC\tB{X:f}/4/0\nU\tG.R\tA\tB\nC\tC{X:f}/4/0\n", "after system"),
-            ("C\thealth{X:f}/4/0\n", "component name"), ("C\tA{X_1:f}/4/0\n", "field name"),
+            ("C\tA{X:f}/4/0\nC\tB{X:f}/4/0\nU\tG.R\tA\tB\nN\tC{X:f}/4/0\n", "after system"),
+            ("C\thealth{X:f}/4/0\n", "component name"), ("N\thealth{X:f}/4/0\n", "component name"), ("C\tA{X_1:f}/4/0\n", "field name"),
             ("C\tA{A:f}/4/0\n", "conflicts"), ("C\tA{X:f,X:u}/8/0,4\n", "duplicate field"),
-            ("C\tA{X:u8}/4/0\n", "unsupported type"), ("C\tA{}/0/\n", "at least one field"),
-            ("C\tA{X:f}/0/0\n", "size"), ("C\tA{X:f}/4/4\n", "contiguous"), ("C\tA{X:f,Y:f}/8/0,0\n", "contiguous"),
+            ("C\tA{X:u8}/4/0\n", "unsupported type"), ("N\tA{X:u8}/4/0\n", "unsupported type"), ("C\tA{}/0/\n", "at least one field"),
+            ("C\tA{X:f}/0/0\n", "size"), ("N\tA{X:f}/0/0\n", "size"), ("C\tA{X:f}/4/4\n", "contiguous"), ("C\tA{X:f,Y:f}/8/0,0\n", "contiguous"),
             ("C\tA{X:f,Y:f}/8/0\n", "offsets"), ("C\tA{X:f,Y:f}/8/0,4,8\n", "offsets"),
             ("C\tA{X:f,Y:d}/16/0,8\n", "contiguous"), ("C\tA{X:f,Y:d}/16/0,4\n", "aligned"),
             ("C\tA{X:d,Y:f}/12/0,8\n", "alignment"), ("C\tA{X:f}/04/0\n", "decimal"),
@@ -301,6 +373,82 @@ mod tests {
             (&too_many, "exceeds the 2 declared"),
         ] {
             let message = err(m.spawns(bytes));
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
+    }
+    #[test]
+    fn decodes_commands() {
+        let m = Manifest::parse(&format!("{HEALTH}N\tPosition{{X:f,Y:f}}/8/0,4\n")).unwrap();
+        let health: Vec<u8> = [1.5f32, 2.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let position: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let record = payload(&[&[("Health", &health), ("Position", &position)]]);
+        let id = 0xfedc_ba98_7654_3210u64;
+        let id2 = 0x8000_0000_0000_0001u64;
+        let good = cat(&[
+            &ints(&[5]), &[1], &record[4..], &[2], &id.to_le_bytes(),
+            &[3], &id.to_le_bytes(), &record[4..], &[4], &id.to_le_bytes(), &ints(&[6]), b"Health",
+            &[4], &id2.to_le_bytes(), &ints(&[8]), b"Position",
+        ]);
+        let entity = vec![("Health".to_owned(), health), ("Position".to_owned(), position)];
+        assert_eq!(commands(&good, &m.components).unwrap(), vec![
+            Command::Spawn(entity.clone()), Command::Despawn(id), Command::Insert(id, entity.clone()),
+            Command::Remove(id, "Health".to_owned()), Command::Remove(id2, "Position".to_owned()),
+        ]);
+        assert!(commands(&[], &m.components).unwrap().is_empty());
+        assert!(commands(&ints(&[0]), &m.components).unwrap().is_empty());
+    }
+    #[test]
+    fn rejects_malformed_commands() {
+        let m = Manifest::parse(&format!("{HEALTH}{REGEN}")).unwrap();
+        let h = [0u8; 8];
+        let r = payload(&[&[("Health", &h)]]);
+        let record = &r[4..];
+        let id = 7u64.to_le_bytes();
+        let good = cat(&[&ints(&[1]), &[1], record]);
+        for len in 1..good.len() { assert!(commands(&good[..len], &m.components).is_err(), "prefix {len}"); }
+        let mut trailing = good.clone(); trailing.push(0);
+        let unknown_record = payload(&[&[("Unknown", &h)]]);
+        let duplicate_record = payload(&[&[("Health", &h), ("Health", &h)]]);
+        let wrong_record = payload(&[&[("Health", &[0u8; 4])]]);
+        let two_cmds_short = cat(&[&ints(&[2]), &[2], &id]);
+        let short_id = cat(&[&ints(&[1]), &[2], &id[..7]]);
+        let insert_short_id = cat(&[&ints(&[1]), &[3], &[0; 4]]);
+        let insert_no_record = cat(&[&ints(&[1]), &[3], &id]);
+        let spawn_empty = cat(&[&ints(&[1]), &[1], &ints(&[0])]);
+        let spawn_negative_count = cat(&[&ints(&[1]), &[1], &ints(&[-2])]);
+        let spawn_too_many = cat(&[&ints(&[1]), &[1], &ints(&[3])]);
+        let spawn_negative_name = cat(&[&ints(&[1]), &[1], &ints(&[1, -1])]);
+        let spawn_short_data = cat(&[&ints(&[1]), &[1], &ints(&[1, 6]), b"Health", &ints(&[8]), &[0, 0, 0]]);
+        let spawn_negative_data = cat(&[&ints(&[1]), &[1], &ints(&[1, 6]), b"Health", &ints(&[-1])]);
+        let spawn_wrong = cat(&[&ints(&[1]), &[1], &wrong_record[4..]]);
+        let spawn_duplicate = cat(&[&ints(&[1]), &[1], &duplicate_record[4..]]);
+        let spawn_unknown = cat(&[&ints(&[1]), &[1], &unknown_record[4..]]);
+        let insert_unknown = cat(&[&ints(&[1]), &[3], &id, &unknown_record[4..]]);
+        let insert_empty = cat(&[&ints(&[1]), &[3], &id, &ints(&[0])]);
+        let remove_short_id = cat(&[&ints(&[1]), &[4], &[0; 4]]);
+        let remove_negative_name = cat(&[&ints(&[1]), &[4], &id, &ints(&[-1])]);
+        let remove_empty_name = cat(&[&ints(&[1]), &[4], &id, &ints(&[0])]);
+        let remove_dotted = cat(&[&ints(&[1]), &[4], &id, &ints(&[15]), b"Gameplay.Health"]);
+        let remove_unknown = cat(&[&ints(&[1]), &[4], &id, &ints(&[7]), b"Missing"]);
+        let remove_short_name = cat(&[&ints(&[1]), &[4], &id, &ints(&[6]), &b"Health"[..3]]);
+        let remove_bad_utf8 = cat(&[&ints(&[1]), &[4], &id, &ints(&[2]), &[0xff, 0xfe]]);
+        for (bytes, needle) in [
+            (&[0][..], "truncated command count"), (&ints(&[-1]), "negative command count"),
+            (&ints(&[i32::MAX]), "exceeds payload"), (&ints(&[1]), "exceeds payload"),
+            (&ints(&[1, 5]), "unknown command tag 5"), (&two_cmds_short, "truncated command tag"),
+            (&short_id, "truncated entity id"), (&insert_short_id, "truncated entity id"),
+            (&insert_no_record, "truncated component count"), (&spawn_empty, "no components"),
+            (&spawn_negative_count, "negative component count"), (&spawn_too_many, "exceeds the 2 declared"),
+            (&spawn_negative_name, "negative component name length"), (&spawn_short_data, "truncated component bytes"),
+            (&spawn_negative_data, "negative component byte length"), (&spawn_wrong, "expected 8"),
+            (&spawn_duplicate, "duplicate component"), (&spawn_unknown, "unknown component"),
+            (&insert_unknown, "unknown component"), (&insert_empty, "no components"),
+            (&remove_short_id, "truncated entity id"), (&remove_negative_name, "negative component name length"),
+            (&remove_empty_name, "component name"), (&remove_dotted, "component name"),
+            (&remove_unknown, "unknown component"), (&remove_short_name, "truncated component name"),
+            (&remove_bad_utf8, "UTF-8"), (&trailing, "trailing bytes"), (&ints(&[0, 0]), "trailing bytes"),
+        ] {
+            let message = err(commands(bytes, &m.components));
             assert!(message.contains(needle), "{needle}: {message}");
         }
     }
