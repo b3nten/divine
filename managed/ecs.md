@@ -1,4 +1,4 @@
-# C#-declared components, resources and systems (bridge v16)
+# C#-declared components, resources and systems (bridge v17)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -22,7 +22,7 @@ public static class Gameplay {
 
 ## Manifest and reload
 
-Op 9 of `DispatchV16` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+Op 9 of `DispatchV17` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
 
 - Declare schemas in ordinal simple-name order across all kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md), `R` for a script resource, `S` for a Rust-owned resource, `M` for a message and `E` for an event. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
 - Observer lines precede scheduled systems. System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
@@ -48,6 +48,8 @@ Script-owned records use default sequential layout and public instance fields. N
 Boolean leaves use tag `b`, size and alignment 1, and bytes 0 or 1. Script-owned records containing flags or entity tokens use natural field alignment and round their stride up to the largest field alignment. The host derives offsets recursively and checks the transmitted values. Managed writers explicitly clear gaps and validate flags. Incoming observer and reader records are checked before use. Native PODs remain padding-free.
 
 Entity fields use tag `e`, size and alignment 8. Only the bridge's `RustCS.Ecs.Entity` is recognized as this scalar. Rust uses a transparent `EntityId` over u64 for shared memory, including zero for an empty reference. Resolve a nonempty token with Bevy's fallible bit conversion and check the entity generation in the originating world. A token never grants a borrow.
+
+A script enum leaf is `~<backing>:<name>;Member=value;...`. Flags use `^` instead of `~`. Members are sorted by ordinal name and use canonical decimal values. The backing tags are `c/C` (signed/unsigned 8-bit), `h/H` (16-bit), `i/u` (32-bit) and `l/L` (64-bit). Rust validates widths, ranges and ordering and exposes only the underlying integers. Enum fields permit natural alignment in script-owned records.
 
 ## Startup
 

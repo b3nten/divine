@@ -354,3 +354,49 @@ static class Game {
         .unwrap();
     assert_eq!(resolve_entity(app.world(), new_token), Some(replacement));
 }
+
+#[test]
+fn enum_backings_flags_and_discriminants_participate_in_reload() {
+    let source = r#"using RustCS; using RustCS.Ecs;
+public enum Mode : byte { Idle, Run = 10 }
+[System.Flags] public enum Actions : ushort { Move = 1, Jump = 256 }
+public enum Result : long { Lost = -2, Won = 99 }
+[Component] struct Player { public Mode State; public Actions Allowed; }
+[Resource] struct Round { public Result Last; public Mode Current; }
+static class Game {
+    [System(Schedule.Startup)] static void Start() {
+        Commands.Spawn(new Player { State = Mode.Run, Allowed = Actions.Move | Actions.Jump });
+        Commands.InsertResource(new Round { Last = Result.Lost });
+    }
+    [System(Schedule.Update)] static void Step(Query<Read<Player>> q, ResMut<Round> round) {
+        foreach (var b in q.Batches()) {
+            var player = b.Read<Player>()[0];
+            if ((player.Allowed & Actions.Jump) != 0) round.Value.Current = player.State;
+            Host.Log(round.Value.Last.ToString());
+        }
+    }
+}"#;
+    let (dir, mut app) = install(DynamicPlugin::builder(CSharp::new()), source);
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["Lost"], "{report:?}");
+    let resources = world.resource::<ScriptResources>().clone();
+    assert_eq!(resources.read::<u8>(world, "Round", "Current").unwrap(), 10);
+    assert!(resources.read::<i32>(world, "Round", "Current").is_err());
+    resources
+        .write(app.world_mut(), "Round", "Last", 99i64)
+        .unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        source.replace("Run = 10", "Run = 11"),
+    )
+    .unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(
+        !report.reloaded && report.errors[0].contains("schema changed"),
+        "{report:?}"
+    );
+    assert_eq!(report.logs, ["Won"]);
+}

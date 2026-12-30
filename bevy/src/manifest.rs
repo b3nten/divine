@@ -404,11 +404,48 @@ struct Record {
     layout: Layout,
     offsets: Vec<usize>,
     fields: BTreeMap<String, Field>,
+    flexible: bool,
 }
 
 enum FieldKind {
     Record(BTreeMap<String, Field>),
     Scalar(u8),
+}
+
+fn enum_type(text: &str) -> Result<(u8, usize), Error> {
+    let (code, body) = text
+        .split_once(':')
+        .ok_or(Error::new("invalid enum schema"))?;
+    ensure!(code.len() == 2 => "invalid enum representation");
+    let tag = code.as_bytes()[1];
+    let width = match tag {
+        b'C' | b'c' => 1,
+        b'H' | b'h' => 2,
+        b'i' | b'u' => 4,
+        b'l' | b'L' => 8,
+        _ => bail!("invalid enum representation"),
+    };
+    let mut parts = body.split(';');
+    ensure!(is_canonical_name(parts.next().unwrap()) => "invalid enum name");
+    let mut prev = "";
+    for member in parts {
+        let (name, number) = member
+            .split_once('=')
+            .ok_or(Error::new("invalid enum member"))?;
+        ensure!(is_canonical_name(name) && name > prev => "invalid or unsorted enum member");
+        let value = number
+            .parse::<i128>()
+            .map_err(|_| Error::new("invalid enum value"))?;
+        let range = 1i128 << (width * 8);
+        let low = if matches!(tag, b'c' | b'h' | b'i' | b'l') {
+            -range / 2
+        } else {
+            0
+        };
+        ensure!(number == value.to_string() && (low..low+range).contains(&value) => "enum value out of range");
+        prev = name;
+    }
+    Ok((tag, width))
 }
 
 fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, Error> {
@@ -420,6 +457,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
     let (mut fields, mut seen) = (BTreeMap::new(), BTreeSet::new());
     let mut offsets = Vec::new();
     let mut internal_padding = false;
+    let mut flexible = false;
     let (mut running, mut align) = (0usize, 1usize);
     loop {
         let (field, rest) = input.split_once(':').ok_or(Error::new("no ':'"))?;
@@ -430,6 +468,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
         let end = rest.find(['{', '}', ',']).ok_or(Error::new("no '}'"))?;
         let (width, alignment, children) = if rest.as_bytes()[end] == b'{' {
             let child = parse_record(input, depth + 1, native)?;
+            flexible |= child.flexible;
             (
                 child.layout.size(),
                 child.layout.align(),
@@ -437,14 +476,19 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             )
         } else {
             let ty = &rest[..end];
-            let width = match ty.as_bytes() {
-                [b'b'] => 1,
-                [b'i' | b'u' | b'f'] => 4,
-                [b'l' | b'L' | b'd' | b'e'] => 8,
+            let (tag, width) = match ty.as_bytes() {
+                [t @ b'b'] => (*t, 1),
+                [t @ (b'i' | b'u' | b'f')] => (*t, 4),
+                [t @ (b'l' | b'L' | b'd' | b'e')] => (*t, 8),
+                [b'~' | b'^', ..] if !native => {
+                    flexible = true;
+                    enum_type(ty)?
+                }
                 _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
             };
+            flexible |= matches!(tag, b'b' | b'e');
             *input = &rest[end..];
-            (width, width, FieldKind::Scalar(ty.as_bytes()[0]))
+            (width, width, FieldKind::Scalar(tag))
         };
         internal_padding |= !running.is_multiple_of(alignment);
         running = running
@@ -483,8 +527,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             .strip_prefix(',')
             .ok_or(Error::new("expected ',' or '}'"))?;
     }
-    let allow_gaps = !native && fields.values().any(|f| matches!(f.tag, b'b' | b'e'));
-    if allow_gaps {
+    if !native && flexible {
         running = running
             .checked_next_multiple_of(align)
             .ok_or(Error::new("size overflow"))?;
@@ -495,6 +538,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
     let layout = Layout::from_size_align(running, align).map_err(|_| Error::new("bad layout"))?;
     Ok(Record {
         name: name.to_owned(),
+        flexible,
         layout,
         offsets,
         fields,
@@ -508,6 +552,7 @@ fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Erro
         layout,
         offsets,
         fields,
+        ..
     } = parse_record(&mut tail, 0, native)?;
     let tail = tail.strip_prefix('/').ok_or(Error::new("expected /"))?;
     let (sz, offs) = tail.split_once('/').ok_or(Error::new("expected /"))?;

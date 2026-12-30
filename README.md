@@ -493,6 +493,17 @@ Initialize rotations with `Quaternion.Identity`. A default quaternion contains f
 
 For Rust-owned storage, derive `CSharpPod` on each nested value. Registering the outer type generates the inner definitions and checked C# layouts for runtime and editor use. Bridge macros accept nested POD types, including qualified paths. Use an adapter getter and setter to convert a library math type whose layout differs from your view.
 
+### Enums
+
+C# components, resources, messages and events accept enums with any standard C# integer backing type, including `[System.Flags]` combinations.
+
+```csharp
+public enum Team : byte { Neutral, Red, Blue }
+[Component] public struct PlayerTeam { public Team Side; }
+```
+
+Rust reads or writes the backing integer, for example `components.read::<u8>(world, player, "PlayerTeam", "Side")?`. The enum name, backing type, flags attribute, member names and values are part of the reload contract. Unnamed integer values are valid, as in C#. Rust PODs must use integer storage because arbitrary bytes can be invalid Rust enum discriminants.
+
 ### Boolean flags
 
 Use ordinary C# `bool` fields, including in nested records. A managed flag occupies one byte. Script-owned records containing flags may have natural alignment gaps, for example between `bool Visible` and `float Scale`. The bridge measures the actual CLR offsets and zeroes these gaps when sending owned records. Native message and event producers must supply the complete layout with flags encoded as 0 or 1.
@@ -661,7 +672,7 @@ app.update();
 
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates shared layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
+- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` [enums](#enums) or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.

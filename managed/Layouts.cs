@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -12,7 +13,7 @@ public static unsafe partial class Bridge
 {
     private sealed record RecordLayout(string Schema, int Size, int Alignment, string Offsets)
     {
-        public bool HasEntity;
+        public bool AllowsPadding;
         public readonly List<int> Booleans = new();
         public readonly List<int> Padding = new();
 
@@ -43,6 +44,36 @@ public static unsafe partial class Bridge
         il.Emit(OpCodes.Conv_I4);
         il.Emit(OpCodes.Ret);
         return method.CreateDelegate<Func<int>>()();
+    }
+
+    // Include every named value in the reload contract, even aliases. Like
+    // C#, the storage accepts all bit patterns of the backing integer.
+    private static RecordLayout EnumLayout(Type type, string path)
+    {
+        if (!IsCanonicalName(type.Name) || type.ContainsGenericParameters)
+            throw new ArgumentException($"{path} has an invalid enum name.");
+        Type underlying = Enum.GetUnderlyingType(type);
+        var (tag, width) = underlying == typeof(int) ? ('i', 4)
+            : underlying == typeof(uint) ? ('u', 4)
+            : underlying == typeof(long) ? ('l', 8)
+            : underlying == typeof(ulong) ? ('L', 8)
+            : underlying == typeof(byte) ? ('C', 1)
+            : underlying == typeof(sbyte) ? ('c', 1)
+            : underlying == typeof(short) ? ('h', 2)
+            : underlying == typeof(ushort) ? ('H', 2)
+            : throw new ArgumentException($"{path} has an unsupported enum representation.");
+        var schema = new StringBuilder(type.IsDefined(typeof(FlagsAttribute), false) ? "^" : "~")
+            .Append(tag).Append(':').Append(type.Name);
+        var fields = type.GetFields(BindingFlags.Public | BindingFlags.Static);
+        Array.Sort(fields, (a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+        foreach (var member in fields)
+        {
+            if (!IsCanonicalName(member.Name))
+                throw new ArgumentException($"{path} has invalid enum member '{member.Name}'.");
+            schema.Append(';').Append(member.Name).Append('=')
+                .Append(Convert.ToString(member.GetRawConstantValue(), CultureInfo.InvariantCulture));
+        }
+        return new RecordLayout(schema.ToString(), width, width, "") { AllowsPadding = true };
     }
 
     // Do not cache Type or FieldInfo across collectible plugin lifetimes.
@@ -84,8 +115,10 @@ public static unsafe partial class Bridge
             {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
                 if (tag == TagBool) value.Booleans.Add(0);
-                value.HasEntity = tag == TagEntity;
+                value.AllowsPadding = tag == TagEntity;
             }
+            else if (!native && field.FieldType.IsEnum)
+                value = EnumLayout(field.FieldType, path);
             else
                 value = InspectRecord(field.FieldType, path,
                     native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1);
@@ -102,10 +135,10 @@ public static unsafe partial class Bridge
         int expected = 0, alignment = 1;
         var padding = new List<int>();
         var booleans = new List<int>();
-        // Script structs can have natural alignment gaps around flags and entity fields.
+        // Script structs can have natural alignment gaps around flags, enums and entity fields.
         // Native PODs must always initialize every byte, including nested values.
-        bool hasEntity = ordered.Exists(item => item.Value.HasEntity);
-        bool allowGaps = !native && (hasEntity || ordered.Exists(item => item.Value.Booleans.Count != 0));
+        bool flexible = ordered.Exists(item => item.Value.AllowsPadding);
+        bool allowGaps = !native && (flexible || ordered.Exists(item => item.Value.Booleans.Count != 0));
         void Align(int width)
         {
             if (allowGaps)
@@ -132,7 +165,7 @@ public static unsafe partial class Bridge
         if (native && !string.Equals(pod!.Schema, canonical, StringComparison.Ordinal))
             throw new ArgumentException($"{context} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
         var result = new RecordLayout(canonical, stride, alignment, offsets.ToString());
-        result.HasEntity = hasEntity;
+        result.AllowsPadding = flexible;
         result.Padding.AddRange(padding);
         result.Booleans.AddRange(booleans);
         return result;
