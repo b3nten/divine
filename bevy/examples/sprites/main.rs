@@ -40,13 +40,13 @@ fn main() -> Result<(), Error> {
     let game = unsafe { builder.load(SCRIPTS)? };
     app.add_plugins(game);
     if headless {
-        let image = images.resolve(images.lookup("spark.png").unwrap()).unwrap();
+        let image = images.resolve(images.lookup("stars.png").unwrap()).unwrap();
         let start = Instant::now();
         loop {
             app.update();
             let report = app.world().resource::<ScriptReport>();
             assert!(report.errors.is_empty(), "{report:?}");
-            if report.logs.iter().any(|line| line == "spark ready") {
+            if report.logs.iter().any(|line| line == "stars ready") {
                 assert!(server.is_loaded_with_dependencies(image.id()));
                 break;
             }
@@ -63,8 +63,22 @@ fn main() -> Result<(), Error> {
             .next()
             .map(|(id, t)| (id, t.translation))
             .unwrap();
-        app.update();
+        let first_frame = world.get::<Sprite>(id).unwrap().rect.unwrap();
+        for _ in 0..8 {
+            app.update();
+            let report = app.world().resource::<ScriptReport>();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
         let world = app.world_mut();
+        assert_ne!(world.get::<Sprite>(id).unwrap().rect.unwrap(), first_frame);
+        assert_eq!(
+            world
+                .resource::<Assets<Image>>()
+                .get(&image)
+                .unwrap()
+                .size(),
+            UVec2::new(256, 128)
+        );
         assert_ne!(world.get::<Transform>(id).unwrap().translation, before);
         assert_eq!(world.query::<&Camera2d>().iter(world).count(), 1);
         let mut query = world.query::<(&Transform, &Sprite)>();
@@ -72,8 +86,12 @@ fn main() -> Result<(), Error> {
         for (transform, sprite) in query.iter(world) {
             assert!(transform.translation.length() >= 69.);
             assert_eq!(sprite.image, image);
+            let rect = sprite.rect.unwrap();
+            assert_eq!(rect.size(), Vec2::splat(64.));
+            assert!(rect.min.cmpge(Vec2::ZERO).all());
+            assert!(rect.max.cmple(Vec2::new(256., 128.)).all());
         }
-        println!("Loaded spark.png, 1 camera and 12 animated Bevy sprites");
+        println!("Loaded stars.png, 1 camera and 12 animated Bevy sprites");
     } else {
         app.run();
     }

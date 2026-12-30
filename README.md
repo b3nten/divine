@@ -214,7 +214,7 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 ### Built-in 2D graphics
 
-With the `graphics` feature, [Game.cs](bevy/examples/sprites/Game.cs) spawns a camera, requests a PNG and animates twelve native Bevy sprites. The [Rust host](bevy/examples/sprites/main.rs) installs the plugins and bindings.
+With the `graphics` feature, [Game.cs](bevy/examples/sprites/Game.cs) spawns a camera, loads an eight-frame sheet and switches from Loading to Playing to animate twelve native Bevy sprites. The [Rust host](bevy/examples/sprites/main.rs) installs the plugins and bindings.
 
 ```sh
 cargo run -p rust-cs-bevy --features graphics --example sprites
@@ -247,6 +247,33 @@ Commands.Spawn(
 - `Sprite.Tint` uses sRGBA channels in 0–1. Set alpha explicitly because a default C# color is transparent. Positive width and height override the image size. Leave the image empty for a solid rectangle. Native sprites keep unrelated fields such as flipping and atlas data. Unregistered native textures read as empty and survive tint or size edits. Use `images.insert(name, handle)` to expose them.
 - `Transform` exposes writable local X/Y/Z. `GlobalTransform` exposes read-only world translation after Bevy's transform propagation. `Visibility.Hidden` overrides `Visible`. Setting both false restores inherited visibility.
 - `Camera2d` is a marker. Its read-only `Present` field always reads true on matching rows. Change the required `Camera.Active` field to switch a camera on or off. The example uses `sync_script_delta` for windowed frame timing.
+
+#### Sprite sheets and animation
+
+`Sprite.Region` maps to Bevy's `Sprite.rect`. Set `X`, `Y`, `Width` and `Height` in source pixels, or assign `default` to clear the crop. The origin is the top left, relative to the atlas cell if a native sprite also has a texture atlas. `Sprite.Width` and `Height` still control the displayed size.
+
+```cs
+[System(Schedule.Startup)]
+static void Start() {
+    var sheet = new SpriteSheet(Assets.Load<Image>("stars.png"), 64, 64, columns: 4, rows: 2);
+    var animation = new SpriteAnimation(sheet, firstFrame: 0, frameCount: 8, fps: 12);
+    Commands.Spawn(animation.Prefab(width: 48, height: 48).With(new Transform()));
+}
+
+[System(Schedule.Update)]
+static void Animate(Query<Write<SpriteAnimation>, Write<Sprite>> query, Time time) {
+    foreach (var batch in query.Batches()) {
+        var clips = batch.Write<SpriteAnimation>();
+        var sprites = batch.Write<Sprite>();
+        for (int i = 0; i < clips.Length; i++)
+            clips[i].Tick(ref sprites[i], time.DeltaSeconds);
+    }
+}
+```
+
+- Frame indices start at zero and advance across each row. `sheet.Sprite(index)` creates a still sprite with opaque white tint. Provide the grid dimensions yourself, even when loading is pending. The helpers check the declared frame range and do not inspect decoded image dimensions.
+- `SpriteAnimation` is a built-in Bevy component when graphics is enabled. `Prefab()` includes both the clip and the sprite. Tick the clip explicitly in one system. It applies the image and crop while preserving tint and display size. Use `[RunIf]` to freeze playback with gameplay, or set `Paused` on individual clips.
+- Clips loop by default and catch up after long steps. With `loop: false`, `Finished` becomes true after the final frame's duration and that frame remains visible. `Restart()` resets the playhead while preserving pause. Replace the component value to switch clips. A compatible script reload preserves the frame and fractional time.
 
 ### Starfall: a playable mixed-component example
 

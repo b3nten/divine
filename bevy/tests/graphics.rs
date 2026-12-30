@@ -216,3 +216,94 @@ static class Game {
     assert!(images.resolve(ok).is_none());
     assert_ne!(images.lookup("ok.png").unwrap(), ok);
 }
+
+#[test]
+fn animation_uses_native_pixel_rects_and_retains_fractional_progress_on_reload() {
+    use rust_cs_bevy::ScriptDelta;
+    use std::time::Duration;
+
+    let mut app = app();
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    let images = builder
+        .register_graphics(app.world().resource::<AssetServer>())
+        .unwrap();
+    let image = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::default());
+    images.insert("grid", image.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Game.cs");
+    let source = r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    static void Check(bool ok) { if (!ok) throw new System.Exception("animation check failed"); }
+    [System(Schedule.Startup)] static void Start() {
+        var sheet = new SpriteSheet(Assets.Load<Image>("grid"), 16, 12, 3, 2);
+        Check(sheet.FrameCount == 6);
+        try { sheet.Region(-1); throw new System.Exception(); } catch (System.ArgumentOutOfRangeException) {}
+        try { sheet.Region(6); throw new System.Exception(); } catch (System.ArgumentOutOfRangeException) {}
+        try { new SpriteAnimation(sheet, 5, 2, 8); throw new System.Exception(); } catch (System.ArgumentOutOfRangeException) {}
+        try { new SpriteAnimation(sheet, 1, 2, 0); throw new System.Exception(); } catch (System.ArgumentOutOfRangeException) {}
+        var sprite = sheet.Sprite(0);
+        var once = new SpriteAnimation(sheet, 2, 3, 4, loop: false);
+        once.Paused = true;
+        once.Tick(ref sprite, 2);
+        Check(once.Frame == 2 && sprite.Region.X == 32 && sprite.Region.Y == 0);
+        once.Paused = false;
+        once.Tick(ref sprite, 0.5f);
+        Check(!once.Finished && once.Frame == 4 && sprite.Region.X == 16 && sprite.Region.Y == 12);
+        once.Tick(ref sprite, 0.25f);
+        Check(once.Finished && once.Frame == 4);
+        once.Tick(ref sprite, 2);
+        Check(once.Finished && once.Frame == 4);
+        once.Restart();
+        once.Tick(ref sprite, 0);
+        Check(!once.Finished && once.Frame == 2 && sprite.Region.Y == 0);
+        Commands.Spawn(new SpriteAnimation(sheet, 1, 4, 4).Prefab(32, 24));
+    }
+    [System(Schedule.Update)] static void Play(Query<Write<SpriteAnimation>, Write<Sprite>> q, Time time) {
+        foreach (var batch in q.Batches()) {
+            var sprites = batch.Write<Sprite>();
+            var clips = batch.Write<SpriteAnimation>();
+            for (int i = 0; i < clips.Length; i++) clips[i].Tick(ref sprites[i], time.DeltaSeconds);
+        }
+        Host.Log("before");
+    }
+}"#;
+    fs::write(&path, source).unwrap();
+    // SAFETY: all spans and sprite references stay within the callback.
+    let game = unsafe { builder.load(dir.path()) }.unwrap();
+    app.insert_resource(ScriptDelta(0.375))
+        .add_plugins(game.watch(Duration::ZERO, Duration::ZERO));
+    let world = app.world_mut();
+    let id = world
+        .query_filtered::<Entity, With<Sprite>>()
+        .single(world)
+        .unwrap();
+    let mut sprite = world.get_mut::<Sprite>(id).unwrap();
+    sprite.flip_x = true;
+    sprite.color = Color::srgba(1., 0.5, 0.25, 1.);
+    let check = |app: &App, x, y| {
+        let world = app.world();
+        let report = world.resource::<ScriptReport>();
+        assert!(report.errors.is_empty(), "{report:?}");
+        let sprite = world.get::<Sprite>(id).unwrap();
+        assert_eq!(sprite.rect, Some(Rect::new(x, y, x + 16., y + 12.)));
+        assert!(sprite.flip_x);
+        assert_eq!(sprite.color.to_srgba().green, 0.5);
+        assert_eq!(sprite.custom_size, Some(Vec2::new(32., 24.)));
+        assert_eq!(sprite.image, image);
+    };
+    check(&app, 16., 0.);
+    app.update();
+    check(&app, 32., 0.);
+    fs::write(&path, source.replace("before", "after")).unwrap();
+    app.world_mut().resource_mut::<ScriptDelta>().0 = 0.125;
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.reloaded && report.logs == ["after"], "{report:?}");
+    check(&app, 0., 12.);
+    app.world_mut().resource_mut::<ScriptDelta>().0 = 1.5;
+    app.update();
+    check(&app, 16., 0.);
+}

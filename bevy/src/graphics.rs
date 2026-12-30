@@ -2,7 +2,7 @@
 use crate::{DynamicBuilder, ScriptAssets};
 use bevy::prelude::{
     AssetServer, Camera as NativeCamera, Camera2d as NativeCamera2d, Color as NativeColor,
-    GlobalTransform as NativeGlobal, Image, Sprite as NativeSprite, Vec2,
+    GlobalTransform as NativeGlobal, Image, Rect, Sprite as NativeSprite, Vec2,
     Visibility as NativeVisibility,
 };
 use rust_cs::{AssetId, CSharpPod, Error, PodBool};
@@ -36,9 +36,19 @@ impl From<Color> for NativeColor {
 
 #[repr(C)]
 #[derive(Copy, Clone, CSharpPod)]
+struct SpriteRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, CSharpPod)]
 struct Sprite {
     pub image: AssetId,
     pub tint: Color,
+    pub region: SpriteRegion,
     pub width: f32,
     pub height: f32,
 }
@@ -46,9 +56,16 @@ struct Sprite {
 impl Sprite {
     fn read(sprite: &NativeSprite, images: &ScriptAssets<Image>) -> Self {
         let size = sprite.custom_size.unwrap_or_default();
+        let rect = sprite.rect.unwrap_or_default();
         Self {
             image: images.key_for(&sprite.image).unwrap_or_default(),
             tint: sprite.color.into(),
+            region: SpriteRegion {
+                x: rect.min.x,
+                y: rect.min.y,
+                width: rect.width(),
+                height: rect.height(),
+            },
             width: size.x,
             height: size.y,
         }
@@ -63,6 +80,9 @@ impl Sprite {
             sprite.image = Default::default();
         }
         sprite.color = self.tint.into();
+        let r = self.region;
+        sprite.rect = (r.width > 0. && r.height > 0.)
+            .then(|| Rect::new(r.x, r.y, r.x + r.width, r.y + r.height));
         sprite.custom_size =
             (self.width > 0. && self.height > 0.).then(|| Vec2::new(self.width, self.height));
     }
@@ -145,6 +165,9 @@ impl DynamicBuilder {
         )?;
 
         let images = self.register_asset_loader::<Image>(server, "image")?;
+        let lookup = images.clone();
+        self.host
+            .register_function("is_image", move |id: AssetId| lookup.resolve(id).is_some())?;
         self.host.add_binding_source(include_str!("Graphics.cs"));
         let read = images.clone();
         let write = images.clone();
