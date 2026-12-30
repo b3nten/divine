@@ -339,7 +339,7 @@ namespace RustCS
 {
     public static unsafe partial class Bridge
     {
-        private sealed record EcsComponent(Type Type, string Name, string Descriptor, int Size, Action<Stream, object> Write, bool Native);
+        private sealed record EcsComponent(Type Type, string Name, string Descriptor, int Size, Action<Stream, object> Write, bool Native, RecordLayout? Layout = null);
 
         private sealed class EcsState
         {
@@ -641,7 +641,7 @@ namespace RustCS
         private static EcsComponent CreateEcsComponent(Type type, string kind)
         {
             var layout = InspectRecord(type, kind, native: false);
-            return new EcsComponent(type, type.Name, layout.Descriptor, layout.Size, CreateComponentWriter(type), false);
+            return new EcsComponent(type, type.Name, layout.Descriptor, layout.Size, CreateComponentWriter(type, layout), false, layout);
         }
 
         private static EcsComponent CreateNativeEcsComponent(Type type)
@@ -666,7 +666,7 @@ namespace RustCS
         private static EcsComponent CreateNativeComponent<T>(Type type) where T : unmanaged
         {
             var (descriptor, size) = PodLayout<T>(type.Name, "native");
-            return new EcsComponent(type, type.Name, descriptor, size, ComponentWriter<T>(), true);
+            return new EcsComponent(type, type.Name, descriptor, size, ComponentWriter<T>(null), true);
         }
 
         private static int ManagedSize(Type type) =>
@@ -675,14 +675,21 @@ namespace RustCS
 
         private static int ManagedSizeOf<T>() where T : unmanaged => sizeof(T);
 
-        private static Action<Stream, object> CreateComponentWriter(Type type) =>
+        private static Action<Stream, object> CreateComponentWriter(Type type, RecordLayout layout) =>
             (Action<Stream, object>)typeof(Bridge).GetMethod(nameof(ComponentWriter), BindingFlags.NonPublic | BindingFlags.Static)!
-                .MakeGenericMethod(type).Invoke(null, null)!;
+                .MakeGenericMethod(type).Invoke(null, new object[] { layout })!;
 
-        private static Action<Stream, object> ComponentWriter<T>() where T : unmanaged => (stream, value) =>
+        private static Action<Stream, object> ComponentWriter<T>(RecordLayout? layout) where T : unmanaged => (stream, value) =>
         {
             T typed = (T)value;
-            stream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref typed, 1)));
+            var bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref typed, 1));
+            if (layout != null)
+            {
+                // Never export unspecified padding bytes from the CLR.
+                foreach (int gap in layout.Padding) bytes[gap] = 0;
+                layout.Validate(bytes);
+            }
+            stream.Write(bytes);
         };
 
         private delegate void EcsInvoker(Batch batch, float dt, void** resources, Input? input);
@@ -827,7 +834,9 @@ namespace RustCS
             commandCollector = collector;
             try
             {
-                observer.Invoke(reader.ReadBytes(observer.Event.Size));
+                var bytes = reader.ReadBytes(observer.Event.Size);
+                observer.Event.Layout!.Validate(bytes);
+                observer.Invoke(bytes);
                 EmitCommands(collector);
             }
             finally { commandCollector = null; }
@@ -857,7 +866,9 @@ namespace RustCS
                 throw new ArgumentException($"Unknown message reader '{system}' for '{descriptor}'.");
             int remaining = checked((int)(stream.Length - stream.Position));
             if (remaining % access.Schema.Size != 0) throw new ArgumentException("Truncated message payload.");
-            access.Records = reader.ReadBytes(remaining);
+            var records = reader.ReadBytes(remaining);
+            access.Schema.Layout!.Validate(records);
+            access.Records = records;
         }
 
         internal static ReadOnlySpan<T> ReadMessages<T>() where T : unmanaged

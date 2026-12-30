@@ -44,6 +44,7 @@ impl ScriptMessages {
         if bytes.len() != schema.layout.size() {
             return Err(Error::new(format!("wrong message size for {name}")));
         }
+        schema.validate_flags(&bytes)?;
         Ok(ScriptMessage {
             name: name.into(),
             descriptor: schema.descriptor.clone(),

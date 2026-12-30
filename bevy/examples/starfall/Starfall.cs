@@ -21,7 +21,7 @@ public struct GameState
     public float Clock;
     public float NextDrop;
     public float Grace;
-    public int Clearing;
+    public bool Clearing;
 }
 
 // The host draws Visual rectangles and displays the title. All rules,
@@ -59,12 +59,12 @@ public static class Starfall
     public static void Begin(ResMut<GameState> state, Time time, Input input)
     {
         ref var game = ref state.Value;
-        game.Clearing = 0;
+        game.Clearing = false;
         bool restart = input.JustPressed(KeyCode.Space) || input.JustPressed(MouseButton.Left);
         foreach (var pad in input.Gamepads)
             restart |= pad.JustPressed(GamepadButton.South);
         if (game.Lives == 0 && restart)
-            game = new GameState { Lives = 3, Clearing = 1 };
+            game = new GameState { Lives = 3, Clearing = true };
         if (game.Lives > 0) game.Clock += time.DeltaSeconds;
     }
 
@@ -91,14 +91,14 @@ public static class Starfall
         foreach (var batch in query.Batches())
         {
             ref var ship = ref batch.Write<Transform>()[0];
-            if (game.Clearing != 0) ship.X = 0;
+            if (game.Clearing) ship.X = 0;
             float dt = time.DeltaSeconds;
             float step = batch.Read<Pilot>()[0].Speed * dt;
             float dx = input.Pressed(MouseButton.Left) && input.CursorPosition is { } cursor
                 ? System.Math.Clamp(cursor.X - 400 - ship.X, -step, step)
                 : Steering(input) * step;
             ship.X = game.ShipX = System.Math.Clamp(ship.X + dx, -350, 350);
-            if (game.Clearing == 0 && game.Clock >= game.NextDrop)
+            if (!game.Clearing && game.Clock >= game.NextDrop)
             {
                 game.NextDrop = game.Clock + Max(0.18f, 0.52f - game.Clock * 0.006f);
                 bool danger = Random.Next(3) == 0;
@@ -126,7 +126,7 @@ public static class Starfall
             var hazards = batch.Read<Hazard>();
             for (int i = 0; i < drops.Length; ++i)
             {
-                if (game.Clearing != 0) { Commands.Despawn(batch.Entity(i)); continue; }
+                if (game.Clearing) { Commands.Despawn(batch.Entity(i)); continue; }
                 if (game.Lives == 0) break;
                 ref var drop = ref drops[i];
                 drop.Y += speeds[i].Y * time.DeltaSeconds;
@@ -168,7 +168,7 @@ public static class Starfall
             var sparks = batch.Read<Spark>();
             for (int i = 0; i < p.Length; ++i)
             {
-                if (game.Clearing != 0 || sparks[i].Until <= game.Clock) Commands.Despawn(batch.Entity(i));
+                if (game.Clearing || sparks[i].Until <= game.Clock) Commands.Despawn(batch.Entity(i));
                 else { p[i].X += v[i].X * time.DeltaSeconds; p[i].Y += v[i].Y * time.DeltaSeconds; }
             }
         }

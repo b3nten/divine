@@ -12,6 +12,17 @@ public static unsafe partial class Bridge
 {
     private sealed record RecordLayout(string Schema, int Size, int Alignment, string Offsets)
     {
+        public readonly List<int> Booleans = new();
+        public readonly List<int> Padding = new();
+
+        public void Validate(ReadOnlySpan<byte> bytes)
+        {
+            for (int start = 0; start < bytes.Length; start += Size)
+                foreach (int offset in Booleans)
+                    if (bytes[start + offset] > 1)
+                        throw new ArgumentException($"Invalid boolean byte in '{Schema}'.");
+        }
+
         public string Descriptor => $"{Schema}/{Size}/{Offsets}";
     }
 
@@ -69,7 +80,10 @@ public static unsafe partial class Bridge
                 throw new ArgumentException($"{path} is not canonical UpperCamelCase.");
             RecordLayout value;
             if (PodField(field.FieldType, out byte tag, out int size))
+            {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
+                if (tag == TagBool) value.Booleans.Add(0);
+            }
             else
                 value = InspectRecord(field.FieldType, path,
                     native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1);
@@ -84,22 +98,39 @@ public static unsafe partial class Bridge
         var schema = new StringBuilder(type.Name).Append('{');
         var offsets = new StringBuilder();
         int expected = 0, alignment = 1;
+        var padding = new List<int>();
+        var booleans = new List<int>();
+        // Script structs can have natural alignment gaps around flag fields.
+        // Native PODs must always initialize every byte, including nested values.
+        bool allowGaps = !native && ordered.Exists(item => item.Value.Booleans.Count != 0);
+        void Align(int width)
+        {
+            if (allowGaps)
+                while (expected % width != 0) padding.Add(expected++);
+        }
         foreach (var (offset, name, value) in ordered)
         {
+            Align(value.Alignment);
             if (offset != expected || offset % value.Alignment != 0)
                 throw new ArgumentException($"{context} '{type.Name}' field '{name}' offset {offset} is not contiguous or aligned (expected {expected}). Check padding and overlap.");
             if (expected != 0) { schema.Append(','); offsets.Append(','); }
             schema.Append(name).Append(':').Append(value.Schema);
             offsets.Append(offset);
+            foreach (int flag in value.Booleans) booleans.Add(checked(offset + flag));
+            foreach (int gap in value.Padding) padding.Add(checked(offset + gap));
             expected = checked(expected + value.Size);
             alignment = Math.Max(alignment, value.Alignment);
         }
         string canonical = schema.Append('}').ToString();
+        Align(alignment);
         int stride = ManagedSize(type);
         if (stride != expected || expected % alignment != 0 || (native && layout!.Size != expected))
             throw new ArgumentException($"{context} type '{type}' size mismatch: CLR stride {stride}, fields cover {expected} bytes. Check trailing padding.");
         if (native && !string.Equals(pod!.Schema, canonical, StringComparison.Ordinal))
             throw new ArgumentException($"{context} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
-        return new RecordLayout(canonical, stride, alignment, offsets.ToString());
+        var result = new RecordLayout(canonical, stride, alignment, offsets.ToString());
+        result.Padding.AddRange(padding);
+        result.Booleans.AddRange(booleans);
+        return result;
     }
 }

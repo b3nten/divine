@@ -223,6 +223,7 @@ public static unsafe partial class Bridge
     }
     private static bool PodField(Type type, out byte tag, out int size)
     {
+        if (type == typeof(bool)) { tag = TagBool; size = 1; return true; }
         tag = type == typeof(int) ? TagInt : type == typeof(uint) ? TagUInt : type == typeof(long) ? TagLong
             : type == typeof(ulong) ? TagULong : type == typeof(float) ? TagFloat : type == typeof(double) ? TagDouble : (byte)0;
         size = tag is TagInt or TagUInt or TagFloat ? 4 : tag is TagLong or TagULong or TagDouble ? 8 : 0;

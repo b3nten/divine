@@ -199,7 +199,7 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 });
 ```
 
-- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. The derive rejects padding, packed layouts, special alignment and invalid bit patterns such as `bool`. Ordinary `Plugin::call` still passes these structs by value.
+- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. Use `rust_cs::PodBool` for C# boolean fields. The derive rejects padding, packed layouts, special alignment and Rust `bool`, whose bit patterns are restricted. Ordinary `Plugin::call` still passes these structs by value.
 - This first batch shape requires equal-length contiguous columns, at most `i32::MAX` bytes each. Their strides may differ. Rust generates explicit offsets and size; the bridge checks the CLR layout at registration and compares both descriptors before building spans. See the [batch ABI](managed/batches.md).
 - **Safety:** `call_batch` is `unsafe` because Rust cannot enforce how foreign code uses borrowed memory. Only run trusted handlers (including reloaded code) that use the spans synchronously, stay in bounds, never retain pointers, never mutate the read-only input, and don't access the writable column through other aliases or callbacks. An exception returns an error **without rolling back writes**.
 - `cargo run --example batch -- --generate` emits the optional editor project and layout-aware stubs.
@@ -252,7 +252,7 @@ public static class Rewards
 - Each reader has its own Bevy cursor. `Read()` returns a read-only span and consumes all unread records, even if the loop exits early. Later calls, including on other tables in the same invocation, see an empty span. Skipping the call or matching no tables leaves records unread until Bevy expires them.
 - Writes become visible after the writing system completes all tables. Order the reader after the writer for same-tick delivery. An earlier reader can see the records on its next run within Bevy's normal two-buffer retention window. A failing system commits neither reads nor writes. Earlier successful systems keep theirs.
 - Declare one reader or writer per message type per system. Payloads follow the same shared layout rules as components. Changes to payload schemas or access require a restart. Compatible edits preserve cursors and buffered records.
-- Rust can read `MessageReader<ScriptMessage>` and inspect `name()`, `descriptor()` and `bytes()`. Use `world.resource::<ScriptMessages>().message("Points", 10_i32.to_ne_bytes())?` with `world.write_message` to publish. Supply fields packed in declaration order. The adapter checks names and byte counts.
+- Rust can read `MessageReader<ScriptMessage>` and inspect `name()`, `descriptor()` and `bytes()`. Use `world.resource::<ScriptMessages>().message("Points", 10_i32.to_ne_bytes())?` with `world.write_message` to publish. Supply fields in declaration order at their checked offsets. The adapter checks names and byte counts.
 
 ### Events and observers
 
@@ -493,6 +493,12 @@ Initialize rotations with `Quaternion.Identity`. A default quaternion contains f
 
 For Rust-owned storage, derive `CSharpPod` on each nested value. Registering the outer type generates the inner definitions and checked C# layouts for runtime and editor use. Bridge macros accept nested POD types, including qualified paths. Use an adapter getter and setter to convert a library math type whose layout differs from your view.
 
+### Boolean flags
+
+Use ordinary C# `bool` fields, including in nested records. A managed flag occupies one byte. Script-owned records containing flags may have natural alignment gaps, for example between `bool Visible` and `float Scale`. The bridge measures the actual CLR offsets and zeroes these gaps when sending owned records. Native message and event producers must supply the complete layout with flags encoded as 0 or 1.
+
+Rust can use `components.read::<bool>(world, entity, "Body", "State.Visible")?` or `resources.write(world, "Settings", "Active", true)?`. For Rust-owned PODs and generated adapter views, use the one-byte `rust_cs::PodBool` wrapper. Convert with `flag.into()` from a Rust boolean and `flag.get()` back. C# sees a normal `bool`. Rust PODs still require no padding, so group flag fields together or use a separate flags component.
+
 ### Bridging third-party Bevy types
 
 A dependency only needs to provide a Bevy component or resource with accessible fields or methods. Use `bridge_component!` and `bridge_resource!` to describe the parts C# should see. Neither macro requires reflection or changes to the dependency. Rust type-checks the paths and functions against the dependency when compiling the host.
@@ -632,10 +638,10 @@ app.update();
 
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
+- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
-- The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
+- The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 
 ### Rust-declared components and explicit batch exports

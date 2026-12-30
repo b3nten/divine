@@ -268,3 +268,47 @@ fn nested_pods_use_the_same_recursive_schema_for_values_and_batches() {
     assert_eq!(rows[0].rect.low, p_zero());
     assert_eq!(plugin.call::<Region>("echo", (rows[1],)).unwrap(), rows[1]);
 }
+
+#[test]
+fn byte_backed_flags_are_bool_in_csharp_batches_and_value_codecs() {
+    #[repr(C)]
+    #[derive(Clone, Copy, CSharpPod)]
+    struct State {
+        pub active: rust_cs::PodBool,
+        pub locked: rust_cs::PodBool,
+    }
+    let mut cs = CSharp::new();
+    cs.register_pod::<State>().unwrap();
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        r#"using RustCS;
+        Host.Export("echo", (State flags) => flags);
+        Host.ExportBatch<State, State>("flip", (rows, input, dt) => {
+            for (int i = 0; i < rows.Length; i++) rows[i].Active = !input[i].Locked;
+        });"#,
+    )
+    .unwrap();
+    let mut script = cs.load(dir.path()).unwrap();
+    let input = [
+        State {
+            active: false.into(),
+            locked: true.into(),
+        },
+        State {
+            active: false.into(),
+            locked: false.into(),
+        },
+    ];
+    let mut data = input;
+    // SAFETY: disjoint columns, borrowed synchronously.
+    unsafe { script.call_batch("flip", &mut data, &input, 0.) }.unwrap();
+    assert!(!data[0].active.get() && data[1].active.get());
+    assert!(
+        script
+            .call::<State>("echo", (data[0],))
+            .unwrap()
+            .locked
+            .get()
+    );
+}

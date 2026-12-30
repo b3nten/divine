@@ -39,6 +39,44 @@ pub struct ScriptComponents {
     adapters: BTreeMap<String, Adapter>,
 }
 
+fn field_offset<T: 'static>(
+    schema: &Schema,
+    kind: &str,
+    name: &str,
+    field: &str,
+) -> Result<usize, Error> {
+    let types = [
+        (b'b', TypeId::of::<bool>()),
+        (b'i', TypeId::of::<i32>()),
+        (b'u', TypeId::of::<u32>()),
+        (b'l', TypeId::of::<i64>()),
+        (b'L', TypeId::of::<u64>()),
+        (b'f', TypeId::of::<f32>()),
+        (b'd', TypeId::of::<f64>()),
+    ];
+    let member = schema
+        .fields
+        .get(field)
+        .filter(|f| types.contains(&(f.tag, TypeId::of::<T>())))
+        .ok_or_else(|| {
+            Error::new(format!(
+                "no {} {kind} field {name}.{field}",
+                std::any::type_name::<T>()
+            ))
+        })?;
+    Ok(member.offset)
+}
+
+// SAFETY: field_offset checked the exact Rust type, alignment and bounds.
+unsafe fn read_field<T: Copy + 'static>(ptr: *const u8) -> Result<T, Error> {
+    // A raw writer might have supplied a noncanonical byte. Never construct
+    // a Rust bool before checking its validity.
+    if TypeId::of::<T>() == TypeId::of::<bool>() && unsafe { ptr.read() } > 1 {
+        return Err(Error::new("invalid boolean byte"));
+    }
+    Ok(unsafe { ptr.cast::<T>().read() })
+}
+
 impl ScriptComponents {
     fn register(
         world: &mut World,
@@ -95,6 +133,17 @@ impl ScriptComponents {
         name: &str,
         field: &str,
     ) -> Result<f32, Error> {
+        self.read(world, entity, name, field)
+    }
+
+    /// Inspect a scalar field by exact Rust type, including nested dotted paths.
+    pub fn read<T: Copy + 'static>(
+        &self,
+        world: &World,
+        entity: Entity,
+        name: &str,
+        field: &str,
+    ) -> Result<T, Error> {
         if self.world != world.id() {
             return Err(Error::new("component registry belongs to another world"));
         }
@@ -102,11 +151,7 @@ impl ScriptComponents {
             .schemas
             .get(name)
             .ok_or_else(|| Error::new(format!("unknown component {name}")))?;
-        let member = schema
-            .fields
-            .get(field)
-            .filter(|f| f.tag == b'f')
-            .ok_or_else(|| Error::new(format!("{name}.{field} is not a registered float field")))?;
+        let offset = field_offset::<T>(schema, "component", name, field)?;
         let id = self.ids[name];
         let data = world
             .get_by_id(entity, id)
@@ -120,7 +165,7 @@ impl ScriptComponents {
         };
         // SAFETY: ID and layout originate from the same world, and the parser
         // checked the field's type, alignment and extent inside this component.
-        Ok(unsafe { ptr.add(member.offset).cast::<f32>().read() })
+        unsafe { read_field(ptr.add(offset)) }
     }
 
     fn spawn(&self, world: &mut World, spawn: Spawn) {
@@ -238,28 +283,11 @@ impl ScriptResources {
         let id = self
             .id(name)
             .ok_or_else(|| Error::new(format!("unknown resource {name}")))?;
-        let types = [
-            (b'i', TypeId::of::<i32>()),
-            (b'u', TypeId::of::<u32>()),
-            (b'l', TypeId::of::<i64>()),
-            (b'L', TypeId::of::<u64>()),
-            (b'f', TypeId::of::<f32>()),
-            (b'd', TypeId::of::<f64>()),
-        ];
-        let member = self.0.schemas[name]
-            .fields
-            .get(field)
-            .filter(|f| types.contains(&(f.tag, TypeId::of::<T>())))
-            .ok_or_else(|| {
-                Error::new(format!(
-                    "no {} resource field {name}.{field}",
-                    std::any::type_name::<T>()
-                ))
-            })?;
-        Ok((id, member.offset))
+        let member = field_offset::<T>(&self.0.schemas[name], "resource", name, field)?;
+        Ok((id, member))
     }
 
-    /// Read a numeric field using its exact Rust type (e.g. i32 for C# int).
+    /// Read a scalar field using its exact Rust type (e.g. i32 for C# int).
     pub fn read<T: Copy + 'static>(
         &self,
         world: &World,
@@ -280,10 +308,10 @@ impl ScriptResources {
             data.as_ptr()
         };
         // SAFETY: the checked field belongs to the view or directly shared POD.
-        Ok(unsafe { ptr.add(offset).cast::<T>().read() })
+        unsafe { read_field(ptr.add(offset)) }
     }
 
-    /// Write a numeric field and mark the resource changed. Clone the registry
+    /// Write a scalar field and mark the resource changed. Clone the registry
     /// before borrowing the world mutably.
     pub fn write<T: Copy + 'static>(
         &self,

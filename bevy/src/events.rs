@@ -51,6 +51,7 @@ impl ScriptEvents {
         if bytes.len() != schema.layout.size() {
             return Err(Error::new(format!("wrong event size for {name}")));
         }
+        schema.validate_flags(&bytes)?;
         Ok(ScriptEvent {
             name: name.into(),
             descriptor: schema.descriptor.clone(),

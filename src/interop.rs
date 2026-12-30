@@ -540,6 +540,21 @@ impl Wire for () {
 // `()` is a return value only; it deliberately does not implement `Arg`.
 impl Ret for () {}
 
+impl Wire for crate::PodBool {
+    const TAG: u8 = b'b';
+    const CSHARP: &'static str = "bool";
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.get().write(out)
+    }
+
+    fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
+        bool::read(cursor).map(Self::new)
+    }
+}
+impl Arg for crate::PodBool {}
+impl Ret for crate::PodBool {}
+
 impl Wire for bool {
     const TAG: u8 = b'b';
     const CSHARP: &'static str = "bool";

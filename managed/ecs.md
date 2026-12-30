@@ -45,6 +45,8 @@ The schema embeds each nested record inline, for example `Player{Local:Pose{Poin
 
 Script-owned records use default sequential layout and public instance fields. Nested generated PODs retain their checked explicit layout. The supported System.Numerics vector and quaternion types use their actual instance fields. The adapter never reinterprets a Bevy math type as its System.Numerics counterpart.
 
+Boolean leaves use tag `b`, size and alignment 1, and bytes 0 or 1. Script-owned records containing flags use natural field alignment and round their stride up to the largest field alignment. The host derives offsets recursively and checks the transmitted values. Managed writers explicitly clear gaps and validate flags. Incoming observer and reader records are checked before use. Native PODs remain padding-free.
+
 ## Startup
 
 Op 10 calls startup methods once during initial load. The kind-2 buffer starts with a little-endian i32 entity count and one record per spawn. Each record contains a positive i32 item count followed by each item's i32-length-prefixed UTF-8 name and i32-length-prefixed raw bytes. If the manifest declares any `R` resources, append exactly one further record containing every `R` resource once. Reject `S` entries in that record. Components and resources use separate schema maps. Validate names, sizes, uniqueness, completeness and end of input before touching the world.

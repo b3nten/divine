@@ -1,6 +1,6 @@
 # Borrowed batch calls (bridge v16)
 
-The first ECS-oriented call shape is one writable column and one read-only column, with the same element count and a float step. `#[repr(C)] #[derive(Clone, Copy, CSharpPod)]` on a nonempty named Rust struct also derives CSharpType. Use public i32, u32, i64, u64, f32, f64 or nested CSharpPod fields, with no padding or special alignment at any level. `cs.register_pod::<Position>()?` registers it; ordinary by-value calls still work. Generated C# uses Explicit StructLayout with Size and FieldOffset on all fields. IDE source has the same layout and API. Runtime structs also carry `[global::RustCS.RustPodAttribute("Position{X:f,Y:f}")]` with the exact existing `RustValueAttribute` schema, and the usual value codecs.
+The first ECS-oriented call shape is one writable column and one read-only column, with the same element count and a float step. `#[repr(C)] #[derive(Clone, Copy, CSharpPod)]` on a nonempty named Rust struct also derives CSharpType. Use public i32, u32, i64, u64, f32, f64 PodBool or nested CSharpPod fields, with no padding or special alignment at any level. `cs.register_pod::<Position>()?` registers it; ordinary by-value calls still work. Generated C# uses Explicit StructLayout with Size and FieldOffset on all fields. IDE source has the same layout and API. Runtime structs also carry `[global::RustCS.RustPodAttribute("Position{X:f,Y:f}")]` with the exact existing `RustValueAttribute` schema, and the usual value codecs.
 
 ```cs
 Host.ExportBatch<Position, Velocity>("move", (positions, velocities, dt) => {
@@ -15,3 +15,5 @@ Generated Host forwards to `ScriptHost.ExportBatch<W, R>(string name, System.Act
 **Op 8** validates the same three strings against the current plugin's registered batch without invoking it or supplying columns. `Plugin::require_batch` caches a successful contract and rechecks each candidate before replacing an instance. Rust checks the exact pair of type IDs before reusing the encoded request.
 
 Rust calls `unsafe { plugin.call_batch("move", &mut positions, &velocities, dt) }?;`. Both slices have equal lengths. Borrowed synchronous call only; no escape, no mutation of the read-only data, no aliasing or concurrent access contrary to Rust borrows (including via callbacks). Only run trusted scripts honoring these conditions. Direct writes are visible even if a handler throws; no rollback. No pinning, per-row serialization or copy of either column.
+
+Rust `PodBool` is a transparent byte wrapper. Its C# field is `bool` (schema `b`). All byte patterns are valid for the wrapper, and by-value codecs use canonical 0/1. Rust `bool` stays excluded from raw writable PODs.

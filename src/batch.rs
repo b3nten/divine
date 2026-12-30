@@ -42,6 +42,33 @@ use std::fmt::Write;
 /// ```
 pub unsafe trait CSharpPod: CSharpType + Copy {}
 
+/// One-byte boolean storage for shared structs. C# sees a normal bool.
+/// Unlike Rust bool, every bit pattern is valid in this transparent wrapper.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PodBool(u8);
+
+impl PodBool {
+    pub const fn new(value: bool) -> Self {
+        Self(value as u8)
+    }
+    pub const fn get(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl From<bool> for PodBool {
+    fn from(value: bool) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<PodBool> for bool {
+    fn from(value: PodBool) -> Self {
+        value.get()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PodLayout {
     pub size: usize,
@@ -52,6 +79,7 @@ pub struct PodLayout {
 // unsafe CSharpPod guarantee can participate, including through aliases.
 pub trait PodField {}
 impl<T: CSharpPod> PodField for T {}
+impl PodField for PodBool {}
 impl PodField for f32 {}
 impl PodField for f64 {}
 impl PodField for i32 {}

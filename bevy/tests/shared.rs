@@ -177,3 +177,85 @@ fn nested_reference_fields_and_invalid_layouts_fail_before_startup() {
         assert!(err.to_string().contains("Data"), "{err}");
     }
 }
+
+#[test]
+fn booleans_use_actual_managed_offsets_in_nested_and_padded_records() {
+    let (_dir, mut app) = install(
+        DynamicPlugin::builder(CSharp::new()),
+        r#"using RustCS;
+using RustCS.Ecs;
+public struct Flags { public bool Visible; public float Scale; public bool Solid; }
+[Component] struct Body { public Flags State; public bool Asleep; }
+[Resource] struct Settings { public bool Active; public Flags State; }
+[Message] struct Result { public bool Visible; public int Count; }
+[Event] struct Check { public bool Active; }
+static class Game {
+    [System(Schedule.Startup)] static void Init() {
+        Commands.Spawn(new Body { State = new Flags { Visible = true, Scale = 3, Solid = true } });
+        Commands.Spawn(new Body { State = new Flags { Scale = 6, Solid = true } });
+        Commands.InsertResource(new Settings { Active = true });
+    }
+    [System(Schedule.Update)] static void Test(Query<Write<Body>> q, ResMut<Settings> settings) {
+        foreach (var batch in q.Batches()) {
+            var bodies = batch.Write<Body>();
+            for (int i = 0; i < bodies.Length; i++) {
+                bodies[i].Asleep = !settings.Value.Active;
+                if (bodies[i].State.Visible) settings.Value.State = bodies[i].State;
+                Commands.Trigger(new Check { Active = bodies[i].State.Solid });
+            }
+        }
+    }
+    [Observer] static void OnCheck(On<Check> e, MessageWriter<Result> writer) =>
+        writer.Write(new Result { Visible = e.Value.Active, Count = 8 });
+    [System(Schedule.PostUpdate)] static void Finish(MessageReader<Result> reader) {
+        foreach (var msg in reader.Read()) Host.Log($"{msg.Visible} {msg.Count}");
+    }
+}"#,
+    );
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["True 8", "True 8"], "{report:?}");
+    let resources = world.resource::<ScriptResources>().clone();
+    assert_eq!(
+        resources
+            .read::<f32>(world, "Settings", "State.Scale")
+            .unwrap(),
+        3.
+    );
+    assert!(
+        resources
+            .read::<bool>(world, "Settings", "State.Solid")
+            .unwrap()
+    );
+    assert!(resources.read::<u32>(world, "Settings", "Active").is_err());
+    let events = world.resource::<rust_cs_bevy::ScriptEvents>();
+    assert!(events.event("Check", [2]).is_err());
+    let messages = world.resource::<rust_cs_bevy::ScriptMessages>();
+    assert!(messages.message("Result", [255; 8]).is_err());
+    let queue = world.resource::<bevy_ecs::message::Messages<rust_cs_bevy::ScriptMessage>>();
+    assert_eq!(
+        queue.get_cursor().read(queue).next().unwrap().bytes(),
+        [1, 0, 0, 0, 8, 0, 0, 0]
+    );
+    resources
+        .write(app.world_mut(), "Settings", "Active", false)
+        .unwrap();
+    app.update();
+    let world = app.world();
+    let components = world.resource::<ScriptComponents>();
+    let id = components.id("Body").unwrap();
+    let bodies = world
+        .archetypes()
+        .iter()
+        .find(|a| a.contains(id))
+        .unwrap()
+        .entities();
+    for body in bodies {
+        assert!(
+            components
+                .read::<bool>(world, body.id(), "Body", "Asleep")
+                .unwrap()
+        );
+    }
+}

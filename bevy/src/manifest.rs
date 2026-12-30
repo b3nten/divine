@@ -379,7 +379,9 @@ fn entity(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<Spawn, Er
         let len = length(r, "component byte length")?;
         let size = schema.layout.size();
         ensure!(len == size => "component {name:?} has {len} bytes, expected {size}");
-        entity.push((key.clone(), take(r, len, "component bytes")?.to_vec()));
+        let data = take(r, len, "component bytes")?;
+        schema.validate_flags(data)?;
+        entity.push((key.clone(), data.to_vec()));
     }
     Ok(entity)
 }
@@ -396,7 +398,7 @@ fn component_name(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<S
     Ok(name.to_owned())
 }
 // Nested records carry their canonical schema inline. Their offsets and
-// stride follow from the field layouts, with no implicit holes.
+// stride follow from the field layouts, with natural alignment for flags.
 struct Record {
     name: String,
     layout: Layout,
@@ -404,7 +406,12 @@ struct Record {
     fields: BTreeMap<String, Field>,
 }
 
-fn parse_record(input: &mut &str, depth: usize) -> Result<Record, Error> {
+enum FieldKind {
+    Record(BTreeMap<String, Field>),
+    Scalar(u8),
+}
+
+fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, Error> {
     ensure!(depth < 32 => "record nesting exceeds 32 levels");
     let (name, rest) = input.split_once('{').ok_or(Error::new("no '{'"))?;
     ensure!(is_canonical_name(name) => "component name {name:?} is not [A-Z][A-Za-z0-9]*");
@@ -412,6 +419,7 @@ fn parse_record(input: &mut &str, depth: usize) -> Result<Record, Error> {
     *input = rest;
     let (mut fields, mut seen) = (BTreeMap::new(), BTreeSet::new());
     let mut offsets = Vec::new();
+    let mut internal_padding = false;
     let (mut running, mut align) = (0usize, 1usize);
     loop {
         let (field, rest) = input.split_once(':').ok_or(Error::new("no ':'"))?;
@@ -419,36 +427,50 @@ fn parse_record(input: &mut &str, depth: usize) -> Result<Record, Error> {
         ensure!(field != name => "field name conflicts with component name");
         ensure!(seen.insert(field) => "component {name}: duplicate field {field:?}");
         *input = rest;
-        offsets.push(running);
         let end = rest.find(['{', '}', ',']).ok_or(Error::new("no '}'"))?;
-        let (width, alignment) = if rest.as_bytes()[end] == b'{' {
-            let child = parse_record(input, depth + 1)?;
-            for (path, mut leaf) in child.fields {
-                leaf.offset = leaf
-                    .offset
-                    .checked_add(running)
-                    .ok_or(Error::new("offset overflow"))?;
-                fields.insert(format!("{field}.{path}"), leaf);
-            }
-            (child.layout.size(), child.layout.align())
+        let (width, alignment, children) = if rest.as_bytes()[end] == b'{' {
+            let child = parse_record(input, depth + 1, native)?;
+            (
+                child.layout.size(),
+                child.layout.align(),
+                FieldKind::Record(child.fields),
+            )
         } else {
             let ty = &rest[..end];
-            let (tag, width) = match ty.as_bytes() {
-                [t @ (b'i' | b'u' | b'f')] => (*t, 4),
-                [t @ (b'l' | b'L' | b'd')] => (*t, 8),
+            let width = match ty.as_bytes() {
+                [b'b'] => 1,
+                [b'i' | b'u' | b'f'] => 4,
+                [b'l' | b'L' | b'd'] => 8,
                 _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
             };
-            fields.insert(
-                field.to_owned(),
-                Field {
-                    tag,
-                    offset: running,
-                },
-            );
             *input = &rest[end..];
-            (width, width)
+            (width, width, FieldKind::Scalar(ty.as_bytes()[0]))
         };
-        ensure!(running.is_multiple_of(alignment) => "contiguous offset {running} not aligned to {alignment}");
+        internal_padding |= !running.is_multiple_of(alignment);
+        running = running
+            .checked_next_multiple_of(alignment)
+            .ok_or(Error::new("offset overflow"))?;
+        offsets.push(running);
+        match children {
+            FieldKind::Record(children) => {
+                for (path, mut leaf) in children {
+                    leaf.offset = leaf
+                        .offset
+                        .checked_add(running)
+                        .ok_or(Error::new("offset overflow"))?;
+                    fields.insert(format!("{field}.{path}"), leaf);
+                }
+            }
+            FieldKind::Scalar(tag) => {
+                fields.insert(
+                    field.to_owned(),
+                    Field {
+                        tag,
+                        offset: running,
+                    },
+                );
+            }
+        }
         running = running
             .checked_add(width)
             .ok_or(Error::new("size overflow"))?;
@@ -461,7 +483,15 @@ fn parse_record(input: &mut &str, depth: usize) -> Result<Record, Error> {
             .strip_prefix(',')
             .ok_or(Error::new("expected ',' or '}'"))?;
     }
-    ensure!(running.is_multiple_of(align) => "component {name}: trailing padding for alignment {align}");
+    let allow_gaps = !native && fields.values().any(|f| f.tag == b'b');
+    if allow_gaps {
+        running = running
+            .checked_next_multiple_of(align)
+            .ok_or(Error::new("size overflow"))?;
+    } else {
+        ensure!(!internal_padding => "contiguous fields not aligned in {name}");
+        ensure!(running.is_multiple_of(align) => "component {name}: trailing padding for alignment {align}");
+    }
     let layout = Layout::from_size_align(running, align).map_err(|_| Error::new("bad layout"))?;
     Ok(Record {
         name: name.to_owned(),
@@ -478,7 +508,7 @@ fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Erro
         layout,
         offsets,
         fields,
-    } = parse_record(&mut tail, 0)?;
+    } = parse_record(&mut tail, 0, native)?;
     let tail = tail.strip_prefix('/').ok_or(Error::new("expected /"))?;
     let (sz, offs) = tail.split_once('/').ok_or(Error::new("expected /"))?;
     let size = parse_decimal(sz)?;
@@ -498,6 +528,17 @@ fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Erro
             native,
         },
     ))
+}
+
+impl Schema {
+    pub fn validate_flags(&self, bytes: &[u8]) -> Result<(), Error> {
+        for (name, field) in &self.fields {
+            if field.tag == b'b' {
+                ensure!(matches!(bytes.get(field.offset), Some(0 | 1)) => "invalid boolean byte for {name}");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn parse_decimal(text: &str) -> Result<usize, Error> {
