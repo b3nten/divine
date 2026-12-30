@@ -208,6 +208,45 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 
 Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks equivalent results for native Rust, per-row `Plugin::call` and one `call_batch` on the same input. It reports median nanoseconds per row after warmup, excluding startup and input setup. Multiply by the entity count to get the time for one full update. These are repeated updates of contiguous arrays, **not** a frame-time prediction: no ECS query, gathering, change tracking, scheduling or rendering is included.
 
+## Headless Bevy integration
+
+`rust-cs-bevy` is a separate workspace crate using `bevy_app` and `bevy_ecs` 0.20.1 without the renderer. The core `rust-cs` library doesn't depend on Bevy.
+
+```sh
+cargo run -p rust-cs-bevy --example movement
+cargo run -p rust-cs-bevy --example movement -- --watch
+cargo run -p rust-cs-bevy --example movement -- --generate
+cargo bench -p rust-cs-bevy --bench movement
+```
+
+[The Rust host](bevy/examples/movement/main.rs) declares two `#[repr(C)]` types deriving `Component, Copy, Clone, CSharpPod`. [The script](bevy/examples/movement/Main.cs) requests two entities and registers a `Movement` function with `Host.ExportBatch<Position, Velocity>`. `Host.Spawn` is an example-specific Rust binding: it queues the initial values for Bevy's `Startup` schedule and returns `false` once the queue closes. Edits in watch mode replace the movement code without duplicating entities. The host prints the resulting positions from a Rust system using `Changed<Position>`.
+
+To use the adapter with an existing world and a batch export named `Movement`:
+
+```rust
+use bevy_app::{App, Update};
+use bevy_ecs::prelude::*;
+use rust_cs::CSharp;
+use rust_cs_bevy::{CSharpPlugin, CSharpUpdate, ScriptDelta};
+
+// SAFETY: the trusted handler and future edits must respect the span borrows.
+let movement = unsafe {
+    CSharpPlugin::<Position, Velocity>::load(CSharp::new(), "scripts", "Movement")?
+};
+let mut app = App::new();
+app.insert_resource(ScriptDelta(1.0 / 60.0))
+    .add_plugins(movement)
+    .add_systems(Update, observe.after(CSharpUpdate));
+```
+
+- `load` runs script startup once and checks the named batch signature **without calling it**. Opt into hot reload with `.watch(interval, debounce)` using `Duration`s. A missing or incompatible batch rejects the candidate even with no matching entities. As with ordinary scripts, external startup effects aren't rolled back.
+- Each `Update` runs `Host.OnUpdate` once, then a scheduled `Query<(&mut W, &R)>` passes one pair of borrowed slices per nonempty matching Bevy table. There is no staging world, manual tick manipulation or raw table access. The two types must be distinct and table-stored. Bevy's default filters still apply. A sparse default filter can make a query non-dense; this is reported rather than bypassed.
+- Bevy marks **all writable rows in a dispatched batch** changed, not just rows assigned by the script. Read-only columns and nonmatching rows aren't marked. If C# throws, writes remain visible, that script skips the rest of its tables and retries next frame.
+- `ScriptDelta` defaults to 1/60 second. To use a real clock, set it before `CSharpUpdate`. `ScriptReport` holds per-frame logs, errors, attempted rows and batches, and reload status, aggregated across plugins. Order observers `.after(CSharpUpdate)`. Each plugin has its own script instance. The shared report and runtime serialize script systems; no relative order between them is promised.
+- This first adapter uses Rust-declared POD components and one writable/readable pair per plugin. C#-only component declarations, arbitrary query signatures, automatic `[System]` discovery and direct access to non-POD Bevy types are not implemented.
+
+The [Bevy benchmark](bevy/benches/movement.rs) measures warmed, full headless `App::update` calls on 100,000 entities in one table and four tables. Both versions use contiguous queries and normal change tracking. It checks results and batch counts outside the timing window. Spawning, compilation, watching and rendering aren't timed.
+
 ## Optional editor setup
 
 `cargo run -- --generate examples/gameplay` generates `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` for the built-in host. For custom functions, **generate from the application's registry** after registration: `cs.generate_project("scripts")?`. Try `cargo run --example interop -- --generate` for the combat project's full API.
@@ -237,6 +276,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. A future Bevy adapter still needs to establish query access, contiguous ranges and change detection.
+The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. The Bevy adapter uses `Query::contiguous_iter_mut` for the latter.
 
-A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT, Bevy bindings and managed DLL input are not implemented here.
+A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT and managed DLL input are not implemented here.
