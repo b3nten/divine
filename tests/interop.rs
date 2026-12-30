@@ -179,3 +179,58 @@ fn reload_preserves_bindings_and_replaces_exports_only_on_success() {
     assert!(game.call::<i32>("old", ()).is_err());
     assert_eq!(game.call::<i32>("new", ()).unwrap(), 43);
 }
+
+#[test]
+fn invalid_script_registrations_fail_during_startup() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("Register.cs");
+    for (code, reason) in [
+        (
+            r#"Host.Export("f", () => 0); Host.Export("f", () => 1);"#,
+            "already registered",
+        ),
+        (r#"Host.Export("f", (decimal x) => x);"#, "unsupported"),
+        (
+            r#"Host.Export("f", (int a, int b, int c, int d, int e) => 0);"#,
+            "at most 4",
+        ),
+        (
+            r#"System.Action<float> f = async dt => await System.Threading.Tasks.Task.Yield();
+            f += dt => { }; Host.OnUpdate(f);"#,
+            "synchronous",
+        ),
+        (
+            r#"System.Action f = async () => await System.Threading.Tasks.Task.Yield();
+            f += () => { }; Host.Export("f", f);"#,
+            "synchronous",
+        ),
+    ] {
+        fs::write(&script, format!("using RustCS;\n{code}")).unwrap();
+        let error = Plugin::load(&script).unwrap_err().to_string();
+        assert!(error.contains(reason), "{code}: {error}");
+    }
+}
+
+#[test]
+fn roslyn_checks_generated_signatures_before_running_startup() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("Setup.cs");
+    let mut cs = CSharp::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let captured = calls.clone();
+    cs.register_function("reset", move |_: i32| {
+        captured.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    fs::write(
+        &script,
+        "using RustCS;\nHost.Reset(2);\nHost.Reset(\"oops\");",
+    )
+    .unwrap();
+    let err = cs.load(&script).unwrap_err().to_string();
+    assert!(
+        err.contains("Setup.cs(3,") && err.contains("CS1503"),
+        "{err}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}

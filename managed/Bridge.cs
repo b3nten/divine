@@ -46,11 +46,17 @@ public static unsafe class Bridge
     [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit;
     [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invokeFn;
     [ThreadStatic] private static bool active, emitting, invoking;
+
+    // Delegate.Method reports only the last member of a multicast delegate.
+    // An async void handler anywhere in the chain could outlive the native call.
+    private static bool HasAsyncHandler(Delegate callback) => callback.GetInvocationList()
+        .Any(handler => handler.Method.IsDefined(typeof(AsyncStateMachineAttribute)));
+
     internal static void RegisterUpdate(Action<float> callback)
     {
         var plugin = starting ?? throw new InvalidOperationException("Register update handlers during startup only.");
         ArgumentNullException.ThrowIfNull(callback);
-        if (callback.Method.IsDefined(typeof(AsyncStateMachineAttribute)))
+        if (HasAsyncHandler(callback))
             throw new InvalidOperationException("ScriptHost.OnUpdate requires a synchronous handler.");
         plugin.Update += callback;
     }
@@ -66,7 +72,7 @@ public static unsafe class Bridge
 
     private static Export CreateExport(string name, Delegate callback)
     {
-        if (callback.Method.IsDefined(typeof(AsyncStateMachineAttribute)))
+        if (HasAsyncHandler(callback))
             throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
         var invoke = callback.GetType().GetMethod("Invoke")
             ?? throw new ArgumentException($"Export '{name}' does not have a delegate Invoke method.", nameof(callback));
