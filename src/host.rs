@@ -57,8 +57,8 @@ type Dispatch = unsafe extern "C" fn(
     Handle,
     Emit,
     Invoke,
-    *mut c_void,
-    *const c_void,
+    *const *mut u8,
+    i32,
     i32,
     *const u64,
     *const *mut u8,
@@ -125,11 +125,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV10",
+            "load RustCS.Bridge.DispatchV11",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV10")).as_ptr(),
+                native(OsStr::new("DispatchV11")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -248,8 +248,8 @@ pub(crate) fn call(
 
 #[derive(Default)]
 struct Columns {
-    writable: *mut c_void,
-    readable: *const c_void,
+    data: *const *mut u8,
+    width: i32,
     count: i32,
     entities: *const u64,
     resources: *const *mut u8,
@@ -266,23 +266,27 @@ pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
     writable: &mut [W],
     readable: &[R],
 ) -> Result<Outcome, Error> {
+    let data = [
+        writable.as_mut_ptr().cast(),
+        readable.as_ptr().cast_mut().cast(),
+    ];
     let columns = Columns {
-        writable: writable.as_mut_ptr().cast(),
-        readable: readable.as_ptr().cast(),
+        data: data.as_ptr(),
+        width: 2,
         count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
         ..Columns::default()
     };
     dispatch(registry, Op::Batch, id, bytes, dt, columns)
 }
 
-/// Caller guarantees both pointers cover `count` contiguous elements of the
-/// layouts encoded in `bytes`, with exclusive access to writable for this call.
+/// Caller guarantees each present column covers all rows of the declared layout,
+/// and all column and resource accesses respect the checked borrow modes.
 pub(crate) unsafe fn dynamic_batch(
     registry: &Registry,
     id: i64,
     bytes: &[u8],
     dt: f32,
-    addresses: (*mut u8, *const u8),
+    addresses: &[*mut u8],
     rows: (i32, *const u64),
     resources: &[*mut u8],
 ) -> Result<Outcome, Error> {
@@ -293,8 +297,12 @@ pub(crate) unsafe fn dynamic_batch(
         bytes,
         dt,
         Columns {
-            writable: addresses.0.cast(),
-            readable: addresses.1.cast(),
+            data: if addresses.is_empty() {
+                ptr::null()
+            } else {
+                addresses.as_ptr()
+            },
+            width: i32::try_from(addresses.len()).map_err(|_| Error("too many columns".into()))?,
             count: rows.0,
             entities: rows.1,
             resources: if resources.is_empty() {
@@ -356,8 +364,8 @@ fn dispatch(
             (&raw mut ctx).cast(),
             emit,
             invoke,
-            columns.writable,
-            columns.readable,
+            columns.data,
+            columns.width,
             columns.count,
             columns.entities,
             columns.resources,

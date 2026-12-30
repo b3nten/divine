@@ -2,7 +2,7 @@
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport, install_resources,
-    manifest::{self, Command, Manifest, Phase, Schema, Spawn, Startup},
+    manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
     native::{Native, Transform},
 };
 use bevy_app::{App, FixedUpdate, Plugin, PostUpdate, PreUpdate, Update};
@@ -318,12 +318,7 @@ impl DynamicBuilder {
         self.validate(&manifest)?;
         let mut batches = Vec::new();
         for system in &manifest.systems {
-            let (write, read) = system.columns.as_ref().map_or(("", ""), |c| {
-                (
-                    manifest.components[&c.write].descriptor.as_str(),
-                    manifest.components[&c.read].descriptor.as_str(),
-                )
-            });
+            let (write, read) = system.descriptors(&manifest.components);
             let resources: Vec<_> = system
                 .resources
                 .iter()
@@ -331,8 +326,8 @@ impl DynamicBuilder {
                 .collect();
             batches.push(script.dynamic_batch_with_resources(
                 &system.name,
-                write,
-                read,
+                &write,
+                &read,
                 &resources,
             )?);
         }
@@ -383,15 +378,33 @@ impl Plugin for DynamicPlugin {
         }
         let mut systems = Vec::new();
         for (system, batch) in manifest.systems.into_iter().zip(batches) {
-            let columns = system.columns.map(|pair| {
-                let write = components.ids[&pair.write];
-                let read = components.ids[&pair.read];
-                assert_ne!(write, read, "ECS system cannot alias a writable column");
-                let query = QueryBuilder::<Entity>::new(world)
-                    .mut_id(write)
-                    .ref_id(read)
-                    .build();
-                TableQuery { query, write, read }
+            let columns = (!system.columns.is_empty()).then(|| {
+                let mut builder = QueryBuilder::<Entity>::new(world);
+                let mut terms = Vec::new();
+                for term in system.columns {
+                    let id = components.ids[&term.name];
+                    assert!(
+                        !terms.iter().any(|&(other, _)| other == id),
+                        "aliased query binding"
+                    );
+                    match term.mode {
+                        Mode::Write => builder.mut_id(id),
+                        Mode::Read => builder.ref_id(id),
+                        Mode::OptionalWrite => builder.optional(|b| {
+                            b.mut_id(id);
+                        }),
+                        Mode::OptionalRead => builder.optional(|b| {
+                            b.ref_id(id);
+                        }),
+                        Mode::With => builder.with_id(id),
+                        Mode::Without => builder.without_id(id),
+                    };
+                    terms.push((id, term.mode));
+                }
+                TableQuery {
+                    query: builder.build(),
+                    terms,
+                }
             });
             let bindings = system
                 .resources
@@ -528,8 +541,7 @@ impl Runtime {
 
 struct TableQuery {
     query: QueryState<Entity>,
-    write: ComponentId,
-    read: ComponentId,
+    terms: Vec<(ComponentId, Mode)>,
 }
 
 struct ResourceBinding {
@@ -596,7 +608,7 @@ impl DynamicSystem {
         let world = world.as_unsafe_world_cell();
         let Some(columns) = &mut self.columns else {
             // SAFETY: no entity borrows. Each checked resource is unique and
-            // remains live through this synchronous once-per-frame invocation.
+            // remains live through this synchronous schedule invocation.
             let result = unsafe {
                 let resources = borrow_resources(world, &self.bindings)?;
                 script.call_ecs_system(
@@ -642,63 +654,67 @@ impl DynamicSystem {
             // the native column is accessed only as its true Rust type. Scripts
             // may not retain aliases; structural changes are deferred.
             let result = unsafe {
-                let write_projection = Some(columns.write) == self.transform;
-                let read_projection = Some(columns.read) == self.transform;
-                let transforms = if write_projection || read_projection {
-                    let values = table
-                        .get_data_slice_for::<BevyTransform>(self.transform.unwrap())
-                        .unwrap();
-                    self.projected.clear();
-                    self.projected
-                        .extend(values.iter().map(|cell| Transform::from(&*cell.get())));
-                    values
-                } else {
-                    &[]
-                };
-                let writable = if write_projection {
-                    self.projected.as_mut_ptr().cast()
-                } else {
-                    table
-                        .get_component(columns.write, location.table_row)
-                        .unwrap()
-                        .assert_unique()
-                        .as_ptr()
-                };
-                let readable = if read_projection {
-                    self.projected.as_ptr().cast()
-                } else {
-                    table
-                        .get_component(columns.read, location.table_row)
-                        .unwrap()
-                        .as_ptr()
-                };
-                // Mark the whole writable range, including summary and caller
-                // metadata for native components, even on partial writes.
-                for changed in table.get_changed_ticks_slice_for(columns.write).unwrap() {
-                    *changed.get() = tick;
-                }
-                if let Some(summary) = table.get_summary_tick(columns.write) {
-                    summary.set(tick);
-                }
-                if let Some(Some(locations)) =
-                    table.get_changed_by_slice_for(columns.write).into_option()
-                {
-                    for caller in locations {
-                        *caller.get() = std::panic::Location::caller();
+                // Local to this call. Never retain Bevy pointers in system state.
+                let mut pointers = [std::ptr::null_mut(); 8];
+                let mut write_projection = None;
+                for (slot, &(id, mode)) in pointers.iter_mut().zip(&columns.terms) {
+                    if matches!(mode, Mode::With | Mode::Without) {
+                        continue;
+                    }
+                    if !table.has_column(id) {
+                        if matches!(mode, Mode::OptionalRead | Mode::OptionalWrite) {
+                            continue;
+                        }
+                        return Err(Error::new(
+                            "required query column absent from matched table",
+                        ));
+                    }
+                    let writable = matches!(mode, Mode::Write | Mode::OptionalWrite);
+                    *slot = if Some(id) == self.transform {
+                        let values = table.get_data_slice_for::<BevyTransform>(id).unwrap();
+                        self.projected.clear();
+                        self.projected
+                            .extend(values.iter().map(|cell| Transform::from(&*cell.get())));
+                        if writable {
+                            write_projection = Some(values);
+                        }
+                        self.projected.as_mut_ptr().cast()
+                    } else {
+                        let ptr = table.get_component(id, location.table_row).unwrap();
+                        if writable {
+                            ptr.assert_unique().as_ptr()
+                        } else {
+                            ptr.as_ptr().cast_mut()
+                        }
+                    };
+                    if writable {
+                        for changed in table.get_changed_ticks_slice_for(id).unwrap() {
+                            *changed.get() = tick;
+                        }
+                        if let Some(summary) = table.get_summary_tick(id) {
+                            summary.set(tick);
+                        }
+                        if let Some(Some(locations)) =
+                            table.get_changed_by_slice_for(id).into_option()
+                        {
+                            for caller in locations {
+                                *caller.get() = std::panic::Location::caller();
+                            }
+                        }
                     }
                 }
                 report.rows += entities.len();
                 report.batches += 1;
-                let result = script.call_ecs_system(
+                let result = script.call_ecs_query(
                     &self.batch,
-                    (writable, readable),
+                    &pointers[..columns.terms.len()],
                     &self.entities,
                     resources.as_deref().unwrap(),
                     dt,
                 );
                 // Match direct-column exception semantics: writes before a throw
                 // are observable, even though structural commands are discarded.
-                if write_projection {
+                if let Some(transforms) = write_projection {
                     for (cell, value) in transforms.iter().zip(&self.projected) {
                         value.apply(&mut *cell.get());
                     }

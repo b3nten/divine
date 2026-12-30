@@ -5,9 +5,25 @@ use crate::{
     host::{self, Op},
 };
 
-/// A preflighted pair of dynamic column descriptors, without any data pointers.
+/// A preflighted dynamic query and resource contract, without any data pointers.
 pub struct DynamicBatch {
     payload: Vec<u8>,
+    shape: QueryShape,
+}
+
+enum QueryShape {
+    Empty,
+    Pair,
+    Extended,
+}
+
+impl DynamicBatch {
+    fn check_pair(&self) -> Result<(), Error> {
+        if matches!(self.shape, QueryShape::Extended) {
+            return Err(Error::new("extended queries require call_ecs_query"));
+        }
+        Ok(())
+    }
 }
 
 impl CSharp {
@@ -107,7 +123,16 @@ impl Plugin {
             crate::interop::write_string(&mut payload, &format!("{mode}{descriptor}"))?;
         }
         host::validate_batch(&self.host.registry, self.instance.id, &payload)?;
-        Ok(DynamicBatch { payload })
+        Ok(DynamicBatch {
+            payload,
+            shape: if write.starts_with('@') {
+                QueryShape::Extended
+            } else if write.is_empty() && read.is_empty() {
+                QueryShape::Empty
+            } else {
+                QueryShape::Pair
+            },
+        })
     }
 
     /// Run a dynamic ECS batch with one generation-aware entity token per
@@ -139,6 +164,39 @@ impl Plugin {
         &mut self,
         batch: &DynamicBatch,
         columns: (*mut u8, *const u8),
+        entities: &[u64],
+        resources: &[*mut u8],
+        dt: f32,
+    ) -> Result<Vec<u8>, Error> {
+        batch.check_pair()?;
+        let data = [columns.0, columns.1.cast_mut()];
+        // SAFETY: caller provides the checked pair or an empty query.
+        unsafe {
+            self.call_ecs_query(
+                batch,
+                if matches!(batch.shape, QueryShape::Empty) {
+                    &[]
+                } else {
+                    &data
+                },
+                entities,
+                resources,
+                dt,
+            )
+        }
+    }
+
+    /// Run a preflighted query with one address per term, in signature order.
+    ///
+    /// # Safety
+    /// Each data pointer must cover exactly the checked layout for every row,
+    /// aligned and live during dispatch. Pass null for filters and absent optional
+    /// columns. Writable columns and resources must be exclusive. All views,
+    /// including entity IDs, must obey the synchronous borrows of [`Self::call_ecs_system`].
+    pub unsafe fn call_ecs_query(
+        &mut self,
+        batch: &DynamicBatch,
+        columns: &[*mut u8],
         entities: &[u64],
         resources: &[*mut u8],
         dt: f32,
@@ -178,6 +236,7 @@ impl Plugin {
         rows: usize,
         dt: f32,
     ) -> Result<(), Error> {
+        batch.check_pair()?;
         let count = i32::try_from(rows).map_err(|_| Error::new("too many rows for ECS batch"))?;
         // SAFETY: caller supplies the exact live columns matching the payload.
         let out = unsafe {
@@ -186,7 +245,7 @@ impl Plugin {
                 self.instance.id,
                 &batch.payload,
                 dt,
-                (write, read),
+                &[write, read.cast_mut()],
                 (count, std::ptr::null()),
                 &[],
             )

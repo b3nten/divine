@@ -78,6 +78,10 @@ namespace RustCS.Ecs
     {
     }
 
+    public readonly struct Optional<T> { }
+    public readonly struct With<T> { }
+    public readonly struct Without<T> { }
+
     public readonly struct Time
     {
         public float DeltaSeconds { get; }
@@ -114,42 +118,83 @@ namespace RustCS.Ecs
         public static void Register(Assembly assembly) => RustCS.Bridge.RegisterEcs(assembly);
     }
 
-    // One borrowed table row range for a single update system invocation.
+    public readonly ref struct Query<A>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
     public readonly ref struct Query<W, R>
     {
-        private readonly Batch<W, R> batch;
-
-        internal Query(Span<byte> writable, ReadOnlySpan<byte> readable, ReadOnlySpan<ulong> entities, int count, Type writableType, Type readableType)
-            => batch = new Batch<W, R>(writable, readable, entities, count, writableType, readableType);
-
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
         public BatchEnumerable<W, R> Batches() => new(batch);
     }
 
-    public readonly ref struct Batch<W, R>
+    public readonly ref struct Query<A, B, C>
     {
-        private readonly Span<byte> writable;
-        private readonly ReadOnlySpan<byte> readable;
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    public readonly ref struct Query<A, B, C, D>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    public readonly ref struct Query<A, B, C, D, E>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F, G>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F, G, H>
+    {
+        private readonly Batch batch;
+        internal Query(Batch batch) => this.batch = batch;
+        public BatchEnumerable Batches() => new(batch);
+    }
+
+    internal sealed record QueryColumn(Type Type, char Mode, int Size);
+
+    public readonly unsafe ref struct Batch
+    {
+        private readonly ReadOnlySpan<QueryColumn> terms;
+        private readonly ReadOnlySpan<nint> columns;
         private readonly ReadOnlySpan<ulong> entities;
-        private readonly Type writableType;
-        private readonly Type readableType;
-        private readonly int count;
+        public int Length { get; }
 
-        internal Batch(Span<byte> writable, ReadOnlySpan<byte> readable, ReadOnlySpan<ulong> entities, int count, Type writableType, Type readableType)
+        internal Batch(QueryColumn[] terms, void** columns, int count, ulong* entities)
         {
-            this.writable = writable;
-            this.readable = readable;
-            this.entities = entities;
-            this.count = count;
-            this.writableType = writableType;
-            this.readableType = readableType;
+            this.terms = terms;
+            this.columns = new ReadOnlySpan<nint>(columns, terms.Length);
+            this.entities = entities == null ? default : new ReadOnlySpan<ulong>(entities, count);
+            Length = count;
         }
-
-        public int Length => count;
 
         public Entity Entity(int index)
         {
-            if ((uint)index >= (uint)count)
-                throw new ArgumentOutOfRangeException(nameof(index), index, $"Entity index is out of range for {count} row(s).");
+            if ((uint)index >= (uint)Length)
+                throw new ArgumentOutOfRangeException(nameof(index), index, $"Entity index is out of range for {Length} row(s).");
             if (entities.IsEmpty)
                 throw new InvalidOperationException("Entity IDs are only available during an ECS update.");
             ulong id = entities[index];
@@ -158,26 +203,83 @@ namespace RustCS.Ecs
             return new Entity(id);
         }
 
+        private int Index<T>()
+        {
+            for (int i = 0; i < terms.Length; i++)
+                if (terms[i].Type == typeof(T)) return i;
+            throw new InvalidOperationException($"Undeclared query component '{typeof(T)}'.");
+        }
+
+        public bool Has<T>() where T : struct
+        {
+            int i = Index<T>();
+            return terms[i].Mode == '+' || columns[i] != 0;
+        }
+
         public Span<T> Write<T>() where T : struct
         {
-            if (typeof(T) != writableType)
-                throw new InvalidOperationException($"Batch writable column is '{writableType}', not '{typeof(T)}'.");
-            return MemoryMarshal.Cast<byte, T>(writable);
+            int i = Index<T>();
+            if (terms[i].Mode is not ('W' or 'w'))
+                throw new InvalidOperationException($"'{typeof(T)}' is not a writable column.");
+            return columns[i] == 0 ? default : new Span<T>((void*)columns[i], Length);
         }
 
         public ReadOnlySpan<T> Read<T>() where T : struct
         {
-            if (typeof(T) != readableType)
-                throw new InvalidOperationException($"Batch readable column is '{readableType}', not '{typeof(T)}'.");
-            return MemoryMarshal.Cast<byte, T>(readable);
+            int i = Index<T>();
+            if (terms[i].Mode is not ('R' or 'r'))
+                throw new InvalidOperationException($"'{typeof(T)}' is not a readable column.");
+            return columns[i] == 0 ? default : new ReadOnlySpan<T>((void*)columns[i], Length);
         }
+    }
+
+    public readonly ref struct BatchEnumerable
+    {
+        private readonly Batch batch;
+
+        internal BatchEnumerable(Batch batch) => this.batch = batch;
+
+        public Enumerator GetEnumerator() => new(batch);
+
+        public ref struct Enumerator
+        {
+            private readonly Batch batch;
+            private bool moved;
+
+            internal Enumerator(Batch batch)
+            {
+                this.batch = batch;
+                moved = false;
+            }
+
+            public Batch Current => batch;
+
+            public bool MoveNext()
+            {
+                if (moved || batch.Length == 0) return false;
+                moved = true;
+                return true;
+            }
+        }
+    }
+
+    // Preserve explicit Batch<W, R> and BatchEnumerable<W, R> annotations.
+    public readonly ref struct Batch<W, R>
+    {
+        private readonly Batch batch;
+        internal Batch(Batch batch) => this.batch = batch;
+        public int Length => batch.Length;
+        public Entity Entity(int index) => batch.Entity(index);
+        public bool Has<T>() where T : struct => batch.Has<T>();
+        public Span<T> Write<T>() where T : struct => batch.Write<T>();
+        public ReadOnlySpan<T> Read<T>() where T : struct => batch.Read<T>();
     }
 
     public readonly ref struct BatchEnumerable<W, R>
     {
         private readonly Batch<W, R> batch;
 
-        internal BatchEnumerable(Batch<W, R> batch) => this.batch = batch;
+        internal BatchEnumerable(Batch batch) => this.batch = new(batch);
 
         public Enumerator GetEnumerator() => new(batch);
 
@@ -222,8 +324,18 @@ namespace RustCS
         {
             public string Key = "";
             public MethodInfo Method = null!;
-            public EcsComponent? Writable;
-            public EcsComponent? Readable;
+            public readonly List<(char Mode, EcsComponent Schema)> Columns = new();
+            public bool Pair => Columns.Count == 2 && Columns[0].Mode == 'W' && Columns[1].Mode == 'R';
+
+            // The original two-column wire signature stays valid.
+            public (string First, string Second) Signature(bool layout)
+            {
+                string Text(EcsComponent c) => layout ? c.Descriptor : c.Name;
+                if (Columns.Count == 0) return ("", "");
+                if (Pair && (layout || HasTime))
+                    return (Text(Columns[0].Schema), Text(Columns[1].Schema));
+                return ("@" + string.Join("|", Columns.Select(c => c.Mode + Text(c.Schema))), "");
+            }
             public readonly List<(char Mode, EcsComponent Schema)> Resources = new();
             public bool HasTime;
         }
@@ -365,12 +477,13 @@ namespace RustCS
                     _ => throw new ArgumentException($"System '{item.Key}' has unsupported schedule '{item.Phase}'."),
                 };
                 var update = ParseUpdateSystem(item.Key, item.Method, parameters, byType, resources);
+                var (first, second) = update.Signature(false);
                 manifest.Append(phase).Append('\t').Append(update.Key).Append('\t')
-                    .Append(update.Writable?.Name).Append('\t').Append(update.Readable?.Name);
+                    .Append(first).Append('\t').Append(second);
                 foreach (var (mode, schema) in update.Resources)
                     manifest.Append('\t').Append(mode).Append(schema.Name);
-                if (update.Resources.Count == 0 && update.Writable == null) manifest.Append("\tV");
-                if ((update.Resources.Count != 0 || update.Writable == null) && update.HasTime) manifest.Append("\tT");
+                if (update.Resources.Count == 0 && update.Columns.Count == 0) manifest.Append("\tV");
+                if ((update.Resources.Count != 0 || !update.Pair) && update.HasTime) manifest.Append("\tT");
                 manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
@@ -385,6 +498,11 @@ namespace RustCS
             };
         }
 
+        private static bool IsQuery(Type? type) =>
+            type == typeof(Query<>) || type == typeof(Query<,>) || type == typeof(Query<,,>) ||
+            type == typeof(Query<,,,>) || type == typeof(Query<,,,,>) || type == typeof(Query<,,,,,>) ||
+            type == typeof(Query<,,,,,,>) || type == typeof(Query<,,,,,,,>);
+
         private static EcsUpdate ParseUpdateSystem(string key, MethodInfo method, ParameterInfo[] parameters,
             Dictionary<Type, EcsComponent> components, Dictionary<Type, EcsComponent> resources)
         {
@@ -397,7 +515,7 @@ namespace RustCS
                 var generic = type.IsGenericType ? type.GetGenericTypeDefinition() : null;
                 if (type == typeof(Time) && !update.HasTime)
                     update.HasTime = true;
-                else if (generic == typeof(Query<,>) && queryType == null)
+                else if (IsQuery(generic) && queryType == null)
                     queryType = type;
                 else if (generic == typeof(Res<>) || generic == typeof(ResMut<>))
                 {
@@ -411,22 +529,26 @@ namespace RustCS
                 else throw new ArgumentException($"Update system '{key}' must take unique Query, Time or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
             }
             if (queryType == null) return update;
-            var args = queryType.GetGenericArguments();
-            if (!args[0].IsGenericType || args[0].GetGenericTypeDefinition() != typeof(Write<>)
-                || !args[1].IsGenericType || args[1].GetGenericTypeDefinition() != typeof(Read<>))
-                throw new ArgumentException($"Update system '{key}' query must be Query<Write<W>, Read<R>>.");
-            var writableType = args[0].GetGenericArguments()[0];
-            var readableType = args[1].GetGenericArguments()[0];
-            if (writableType.ContainsGenericParameters || readableType.ContainsGenericParameters)
-                throw new ArgumentException($"Update system '{key}' components must not be generic.");
-            if (!components.TryGetValue(writableType, out var writable))
-                throw new ArgumentException($"Update system '{key}' writable type '{writableType}' is not a registered component.");
-            if (!components.TryGetValue(readableType, out var readable))
-                throw new ArgumentException($"Update system '{key}' readable type '{readableType}' is not a registered component.");
-            if (writableType == readableType)
-                throw new ArgumentException($"Update system '{key}' must use distinct writable and readable components.");
-            update.Writable = writable;
-            update.Readable = readable;
+            var types = new HashSet<Type>();
+            foreach (var term in queryType.GetGenericArguments())
+            {
+                bool optional = term.IsGenericType && term.GetGenericTypeDefinition() == typeof(Optional<>);
+                var inner = optional ? term.GetGenericArguments()[0] : term;
+                var marker = inner.IsGenericType ? inner.GetGenericTypeDefinition() : null;
+                char mode = marker == typeof(Write<>) ? (optional ? 'w' : 'W')
+                    : marker == typeof(Read<>) ? (optional ? 'r' : 'R')
+                    : !optional && marker == typeof(With<>) ? '+'
+                    : !optional && marker == typeof(Without<>) ? '-'
+                    : throw new ArgumentException($"Invalid query term '{term}' in system '{key}'.");
+                var value = inner.GetGenericArguments()[0];
+                if (!components.TryGetValue(value, out var schema))
+                    throw new ArgumentException($"System '{key}' type '{value}' is not a registered component.");
+                if (!types.Add(value))
+                    throw new ArgumentException($"System '{key}' must use distinct query components; duplicate '{value}'.");
+                update.Columns.Add((mode, schema));
+            }
+            if (!update.Columns.Any(c => c.Mode is 'W' or 'R' or '+'))
+                throw new ArgumentException($"System '{key}' needs a required Read, Write or With term.");
             return update;
         }
 
@@ -529,12 +651,14 @@ namespace RustCS
             stream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref typed, 1)));
         };
 
+        private delegate void EcsInvoker(Batch batch, float dt, void** resources);
+
         // Query and resource views are stack-only and cannot be boxed for
         // MethodInfo.Invoke. Build one typed call site per collectible system.
         private static void RegisterEcsBatch(Plugin plugin, EcsUpdate update)
         {
             var adapter = new DynamicMethod(update.Key, typeof(void),
-                new[] { typeof(void*), typeof(void*), typeof(int), typeof(float), typeof(ulong*), typeof(void**) },
+                new[] { typeof(Batch), typeof(float), typeof(void**) },
                 update.Method.Module, skipVisibility: true);
             var il = adapter.GetILGenerator();
             int index = 0;
@@ -543,21 +667,18 @@ namespace RustCS
                 Type type = parameter.ParameterType;
                 if (type == typeof(Time))
                 {
-                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Ldarg_1);
                     il.Emit(OpCodes.Newobj, typeof(Time).GetConstructor(new[] { typeof(float) })!);
                 }
-                else if (type.GetGenericTypeDefinition() == typeof(Query<,>))
+                else if (IsQuery(type.GetGenericTypeDefinition()))
                 {
                     il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Ldarg_1);
-                    il.Emit(OpCodes.Ldarg_2);
-                    il.Emit(OpCodes.Ldarg_S, (byte)4);
-                    var create = typeof(Bridge).GetMethod(nameof(CreateQuery), BindingFlags.Static | BindingFlags.NonPublic)!;
-                    il.Emit(OpCodes.Call, create.MakeGenericMethod(update.Writable!.Type, update.Readable!.Type));
+                    il.Emit(OpCodes.Newobj, type.GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, new[] { typeof(Batch) }, null)!);
                 }
                 else
                 {
-                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldarg_2);
                     il.Emit(OpCodes.Ldc_I4, index++);
                     il.Emit(OpCodes.Newobj, type.GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance,
                         null, new[] { typeof(void**), typeof(int) }, null)!);
@@ -565,24 +686,24 @@ namespace RustCS
             }
             il.Emit(OpCodes.Call, update.Method);
             il.Emit(OpCodes.Ret);
-            var system = adapter.CreateDelegate<BatchInvoker>();
+            var system = adapter.CreateDelegate<EcsInvoker>();
             // Reject invalid call sites before installing a candidate, even if
             // its query will be empty on the first frame.
             RuntimeHelpers.PrepareDelegate(system);
-            BatchInvoker invoke = (write, read, count, dt, entities, resources) =>
-                InvokeEcsUpdate(plugin, system, write, read, count, dt, entities, resources);
-            plugin.BatchExports.Add(update.Key, new BatchExport(invoke,
-                update.Writable?.Descriptor ?? "", update.Readable?.Descriptor ?? "",
-                update.Writable?.Size ?? 0, update.Readable?.Size ?? 0,
-                update.Resources.Select(r => r.Mode + r.Schema.Descriptor).ToArray()));
+            var terms = update.Columns.Select(c => new QueryColumn(c.Schema.Type, c.Mode, c.Schema.Size)).ToArray();
+            BatchInvoker invoke = (columns, count, dt, entities, resources) =>
+                InvokeEcsUpdate(plugin, system, new Batch(terms, columns, count, entities), dt, resources, entities != null);
+            var (first, second) = update.Signature(true);
+            plugin.BatchExports.Add(update.Key, new BatchExport(invoke, first, second, 0, 0,
+                update.Resources.Select(r => r.Mode + r.Schema.Descriptor).ToArray(), terms));
         }
 
-        private static void InvokeEcsUpdate(Plugin plugin, BatchInvoker system, void* write, void* read,
-            int count, float dt, ulong* entities, void** resources)
+        private static void InvokeEcsUpdate(Plugin plugin, EcsInvoker system, Batch batch,
+            float dt, void** resources, bool hasEntities)
         {
-            if (entities == null && resources == null)
+            if (!hasEntities && resources == null)
             {
-                system(write, read, count, dt, entities, resources);
+                system(batch, dt, resources);
                 return;
             }
             var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
@@ -590,7 +711,7 @@ namespace RustCS
             commandCollector = collector;
             try
             {
-                system(write, read, count, dt, entities, resources);
+                system(batch, dt, resources);
                 if (collector.Commands.Count == 0) return;
                 using var stream = new MemoryStream();
                 using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
@@ -601,17 +722,6 @@ namespace RustCS
                 EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
             }
             finally { commandCollector = null; }
-        }
-
-        private static Query<Write<W>, Read<R>> CreateQuery<W, R>(void* writable, void* readable, int count, ulong* entities)
-            where W : unmanaged where R : unmanaged
-        {
-            var writableSpan = new Span<W>(writable, count);
-            var readableSpan = new ReadOnlySpan<R>(readable, count);
-            var entitySpan = entities == null ? default : new ReadOnlySpan<ulong>(entities, count);
-            return new Query<Write<W>, Read<R>>(
-                MemoryMarshal.AsBytes(writableSpan), MemoryMarshal.AsBytes(readableSpan),
-                entitySpan, count, typeof(W), typeof(R));
         }
 
         private static void EmitEcsManifest(Plugin plugin)

@@ -48,6 +48,10 @@ namespace RustCS.Ecs
     }
     public readonly struct Read<T> { }
     public readonly struct Write<T> { }
+    public readonly struct Optional<T> { }
+    public readonly struct With<T> { }
+    public readonly struct Without<T> { }
+
     public readonly struct Time
     {
         public float DeltaSeconds { get; }
@@ -61,12 +65,66 @@ namespace RustCS.Ecs
         public static void Insert(Entity entity, params object[] components) => throw new global::System.NotSupportedException();
         public static void Remove<T>(Entity entity) => throw new global::System.NotSupportedException();
     }
+    public readonly ref struct Query<A>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
     public readonly ref struct Query<W, R>
     {
         public BatchEnumerable<W, R> Batches() => throw new global::System.NotSupportedException();
     }
+
+    public readonly ref struct Query<A, B, C>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Query<A, B, C, D>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Query<A, B, C, D, E>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F, G>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Query<A, B, C, D, E, F, G, H>
+    {
+        public BatchEnumerable Batches() => throw new global::System.NotSupportedException();
+    }
+
+    public readonly ref struct Batch
+    {
+        public bool Has<T>() where T : struct => throw new global::System.NotSupportedException();
+        public int Length => throw new global::System.NotSupportedException();
+        public Entity Entity(int index) => throw new global::System.NotSupportedException();
+        public global::System.Span<T> Write<T>() where T : struct => throw new global::System.NotSupportedException();
+        public global::System.ReadOnlySpan<T> Read<T>() where T : struct => throw new global::System.NotSupportedException();
+    }
+    public readonly ref struct BatchEnumerable
+    {
+        public Enumerator GetEnumerator() => throw new global::System.NotSupportedException();
+        public ref struct Enumerator
+        {
+            public Batch Current => throw new global::System.NotSupportedException();
+            public bool MoveNext() => throw new global::System.NotSupportedException();
+        }
+    }
     public readonly ref struct Batch<W, R>
     {
+        public bool Has<T>() where T : struct => throw new global::System.NotSupportedException();
         public int Length => throw new global::System.NotSupportedException();
         public Entity Entity(int index) => throw new global::System.NotSupportedException();
         public global::System.Span<T> Write<T>() where T : struct => throw new global::System.NotSupportedException();

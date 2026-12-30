@@ -146,8 +146,8 @@ public static unsafe partial class Bridge
             name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
     private sealed record Export(Delegate Callback, ValueSpec Return, ValueSpec[] Args);
-    private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize, string[]? Resources = null);
-    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt, ulong* entities, void** resources);
+    private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize, string[]? Resources = null, Ecs.QueryColumn[]? Query = null);
+    private delegate void BatchInvoker(void** columns, int count, float dt, ulong* entities, void** resources);
     // Keep CLR type references scoped to their plugin or the current call.
     private readonly record struct ValueSpec(byte Tag, string? Schema, Type ClrType);
     private readonly record struct WireType(byte Tag, string? Schema)
@@ -205,8 +205,8 @@ public static unsafe partial class Bridge
             throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
         var (writable, writableSize) = PodLayout<W>(name, "writable");
         var (readable, readableSize) = PodLayout<R>(name, "readable");
-        BatchInvoker invoke = (writablePtr, readablePtr, count, dt, _, _) => callback(
-            new Span<W>(writablePtr, count), new ReadOnlySpan<R>(readablePtr, count), dt);
+        BatchInvoker invoke = (columns, count, dt, _, _) => callback(
+            new Span<W>(columns[0], count), new ReadOnlySpan<R>(columns[1], count), dt);
         plugin.BatchExports.Add(name, new BatchExport(invoke, writable, readable, writableSize, readableSize));
     }
     private static (string Descriptor, int Size) PodLayout<T>(string export, string column) where T : unmanaged
@@ -378,10 +378,10 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV10(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV11(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
-        void* writable, void* readable, int count, ulong* entities, void** resources, int resourceCount)
+        void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)
     {
         if (active)
         {
@@ -410,7 +410,7 @@ public static unsafe partial class Bridge
                     InvokeExport(GetPlugin(id), payload, len);
                     return 0;
                 case 7:
-                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count, entities, resources, resourceCount);
+                    InvokeBatch(GetPlugin(id), payload, len, dt, columns, width, count, entities, resources, resourceCount);
                     return 0;
                 case 8:
                     // Check the named batch signature without invoking its handler.
@@ -451,19 +451,37 @@ public static unsafe partial class Bridge
         }
         EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
     }
-    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count, ulong* entities, void** resources, int resourceCount)
+    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)
     {
         var export = DecodeBatch(plugin, payload, len);
         if (count < 0) throw new ArgumentException($"Batch element count must not be negative: {count}.");
-        CheckBuffer(writable, count, export.WritableSize, "writable");
-        CheckBuffer(readable, count, export.ReadableSize, "readable");
+        if (width != (export.Query?.Length ?? 2) || (width != 0 && columns == null))
+            throw new ArgumentException("Batch column count mismatch.");
+        if (export.Query is { } query)
+        {
+            if (width == 0 && count != 0)
+                throw new ArgumentException("Query-free system received entity rows.");
+            for (int i = 0; i < width; i++)
+            {
+                var term = query[i];
+                if (term.Mode is '+' or '-')
+                {
+                    if (columns[i] != null) throw new ArgumentException("Filter received a data pointer.");
+                }
+                else if (columns[i] != null || term.Mode is 'W' or 'R')
+                    CheckBuffer(columns[i], count, term.Size, term.Type.Name);
+            }
+        }
+        else
+        {
+            CheckBuffer(columns[0], count, export.WritableSize, "writable");
+            CheckBuffer(columns[1], count, export.ReadableSize, "readable");
+        }
         if (resourceCount != (export.Resources?.Length ?? 0) || (resourceCount > 0 && resources == null))
             throw new ArgumentException("Batch resource count mismatch.");
         for (int i = 0; i < resourceCount; i++)
             if (resources[i] == null) throw new ArgumentException($"Missing resource {i}.");
-        if (export.WritableSize == 0 && count != 0)
-            throw new ArgumentException("Resource-only system received entity rows.");
-        export.Invoke(writable, readable, count, dt, entities, resources);
+        export.Invoke(columns, count, dt, entities, resources);
     }
     private static void CheckBuffer(void* buffer, int count, int size, string column)
     {

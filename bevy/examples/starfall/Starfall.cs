@@ -4,8 +4,9 @@ using static System.MathF;
 
 [Component] public struct Pilot { public float Speed; }
 [Component] public struct Wing { public float Dx; public float Dy; }
-[Component] public struct Velocity { public float X; public float Y; public int Hazard; }
-[Component] public struct Spark { public float X; public float Y; public float Until; }
+[Component] public struct Velocity { public float X; public float Y; }
+[Component] public struct Hazard { public float Cooldown; }
+[Component] public struct Spark { public float Until; }
 [Component] public struct Life { public int Number; }
 
 [Resource]
@@ -77,21 +78,27 @@ public static class Starfall
                 game.NextDrop = game.Clock + Max(0.18f, 0.52f - game.Clock * 0.006f);
                 bool danger = Random.Next(3) == 0;
                 float size = danger ? 26 : 16;
-                Commands.Spawn(At(Random.Next(-3, 4) * 110, 280, 1), Rect(size, size, danger ? Coral : Gold, PI / 4),
-                    new Velocity { Y = -180 - Min(game.Clock * 4, 200), Hazard = danger ? 1 : 0 });
+                var position = At(Random.Next(-3, 4) * 110, 280, 1);
+                var shape = Rect(size, size, danger ? Coral : Gold, PI / 4);
+                var velocity = new Velocity { Y = -180 - Min(game.Clock * 4, 200) };
+                if (danger) Commands.Spawn(position, shape, velocity, new Hazard { Cooldown = 1 });
+                else Commands.Spawn(position, shape, velocity);
             }
         }
     }
 
     [System(Schedule.Update)]
     [After(nameof(Pilot))]
-    public static void Fall(Query<Write<Transform>, Read<Velocity>> query, ResMut<GameState> state, Time time)
+    public static void Fall(
+        Query<Write<Transform>, Read<Velocity>, Optional<Read<Hazard>>, Without<Spark>> query,
+        ResMut<GameState> state, Time time)
     {
         ref var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var drops = batch.Write<Transform>();
             var speeds = batch.Read<Velocity>();
+            var hazards = batch.Read<Hazard>();
             for (int i = 0; i < drops.Length; ++i)
             {
                 if (game.Clearing != 0) { Commands.Despawn(batch.Entity(i)); continue; }
@@ -100,15 +107,16 @@ public static class Starfall
                 drop.Y += speeds[i].Y * time.DeltaSeconds;
                 if (drop.Y < -280) { Commands.Despawn(batch.Entity(i)); continue; }
                 if (Abs(drop.Y - Ground) > 18 || Abs(drop.X - game.ShipX) > 30) continue;
-                bool hazard = speeds[i].Hazard == 1;
+                bool hazard = !hazards.IsEmpty;
                 if (!hazard) game.Score += 10;
-                else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + 1; }
+                else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + hazards[i].Cooldown; }
                 Commands.Despawn(batch.Entity(i));
                 for (int j = 0; j < 8; ++j)
                 {
                     float angle = j * PI / 4;
                     Commands.Spawn(At(drop.X, drop.Y, 6), Rect(7, 3, hazard ? Coral : Gold, angle),
-                        new Spark { X = 120 * Cos(angle), Y = 120 * Sin(angle), Until = game.Clock + 0.32f });
+                        new Velocity { X = 120 * Cos(angle), Y = 120 * Sin(angle) },
+                        new Spark { Until = game.Clock + 0.32f });
                 }
             }
         }
@@ -116,16 +124,17 @@ public static class Starfall
 
     [System(Schedule.Update)]
     [After(nameof(Fall))]
-    public static void Sparks(Query<Write<Transform>, Read<Spark>> query, Res<GameState> state, Time time)
+    public static void Sparks(Query<Write<Transform>, Read<Velocity>, Read<Spark>> query, Res<GameState> state, Time time)
     {
         ref readonly var game = ref state.Value;
         foreach (var batch in query.Batches())
         {
             var p = batch.Write<Transform>();
-            var v = batch.Read<Spark>();
+            var v = batch.Read<Velocity>();
+            var sparks = batch.Read<Spark>();
             for (int i = 0; i < p.Length; ++i)
             {
-                if (game.Clearing != 0 || v[i].Until <= game.Clock) Commands.Despawn(batch.Entity(i));
+                if (game.Clearing != 0 || sparks[i].Until <= game.Clock) Commands.Despawn(batch.Entity(i));
                 else { p[i].X += v[i].X * time.DeltaSeconds; p[i].Y += v[i].Y * time.DeltaSeconds; }
             }
         }

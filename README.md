@@ -293,6 +293,45 @@ let score = resources.read::<i32>(app.world(), "GameState", "Score")?;
 resources.write(app.world_mut(), "Settings", "Speed", 2.0_f32)?;
 ```
 
+### Querying multiple components
+
+Each system can take one `Query` with one to eight terms in any order. Use `Write<T>` for a writable span and `Read<T>` for a read-only span. The query can include multiple writable or read-only components. The following system updates position and velocity together and skips frozen objects.
+
+```csharp
+using RustCS.Ecs;
+
+[Component] public struct Position { public float X; }
+[Component] public struct Velocity { public float X; }
+[Component] public struct Thrust { public float Acceleration; }
+[Component] public struct Frozen { public float Until; }
+
+public static class Motion
+{
+    [System(Schedule.Update)]
+    public static void Move(
+        Query<Write<Position>, Write<Velocity>, Optional<Read<Thrust>>, Without<Frozen>> query,
+        Time time)
+    {
+        foreach (var batch in query.Batches())
+        {
+            var p = batch.Write<Position>();
+            var v = batch.Write<Velocity>();
+            var thrust = batch.Read<Thrust>();
+            for (int i = 0; i < batch.Length; ++i)
+            {
+                if (!thrust.IsEmpty) v[i].X += thrust[i].Acceleration * time.DeltaSeconds;
+                p[i].X += v[i].X * time.DeltaSeconds;
+            }
+        }
+    }
+}
+```
+
+- `Optional<Read<T>>` and `Optional<Write<T>>` return empty spans when a table lacks the column. Test `batch.Has<T>()` or `span.IsEmpty` once per batch. Present spans always have `batch.Length` rows.
+- `With<T>` requires a component and `Without<T>` excludes it. These terms only filter entities. Attempting to access their data throws. Every type must be registered and appear only once. Include at least one required `Read`, `Write` or `With` term.
+- Bevy applies its default filters. Each matching nonempty table gets one synchronous invocation. Every present writable column is marked changed for all rows in that table, even if the handler throws. Optional columns and filters participate in reload compatibility checks.
+- Combine queries with resource parameters and optional `Time`. See [Starfall](bevy/examples/starfall/Starfall.cs) for a native transform, shared velocity, optional hazard and spark exclusion in one query.
+
 ### Mixing Bevy and script components
 
 ```rust
@@ -300,7 +339,7 @@ let mut builder = rust_cs_bevy::DynamicPlugin::builder(rust_cs::CSharp::new());
 builder.register_transform()?;          // real Bevy Transform, translation adapter
 builder.register_native::<Visual>()?;   // your #[repr(C)] Component + CSharpPod
 // builder.generate_project("scripts")?;  // optional, before load
-// SAFETY: trusted code and future edits must respect the two span borrows.
+// SAFETY: trusted code and future edits must respect all declared borrows.
 let game = unsafe { builder.load("scripts")? };
 app.add_plugins(game);
 ```
@@ -365,7 +404,7 @@ In this mode use declarations rather than a `Main` or top-level code. The adapte
 
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
-- `[System(Schedule.Update)]` without resource parameters takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. The two types must be distinct, registered columns (script-defined or explicitly bound native types). The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
+- Scheduled methods can take a [query](#querying-multiple-components), resources and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 

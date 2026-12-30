@@ -36,7 +36,7 @@ pub(crate) enum Phase {
 pub(crate) struct System {
     pub phase: Phase,
     pub name: String,
-    pub columns: Option<Columns>,
+    pub columns: Vec<Term>,
     pub resources: Vec<ResourceAccess>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,10 +45,33 @@ pub(crate) struct ResourceAccess {
     pub mutable: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Columns {
-    pub write: String,
-    pub read: String,
+pub(crate) struct Term {
+    pub name: String,
+    pub mode: Mode,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Write,
+    Read,
+    OptionalWrite,
+    OptionalRead,
+    With,
+    Without,
+}
+
+impl Mode {
+    pub fn tag(self) -> char {
+        match self {
+            Self::Write => 'W',
+            Self::Read => 'R',
+            Self::OptionalWrite => 'w',
+            Self::OptionalRead => 'r',
+            Self::With => '+',
+            Self::Without => '-',
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Spawn(Spawn),
@@ -62,6 +85,75 @@ macro_rules! bail {
 macro_rules! ensure {
     ($cond:expr => $($arg:tt)*) => { if !$cond { bail!($($arg)*) } };
 }
+fn parse_terms(
+    first: &str,
+    second: &str,
+    schemas: &BTreeMap<String, Schema>,
+) -> Result<Vec<Term>, Error> {
+    if first.is_empty() && second.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(spec) = first.strip_prefix('@') {
+        ensure!(second.is_empty() => "unexpected second query field");
+        let mut terms = Vec::new();
+        let mut seen = BTreeSet::new();
+        for part in spec.split('|') {
+            ensure!(terms.len() < 8 => "too many query terms");
+            let mode = match part.as_bytes().first() {
+                Some(b'W') => Mode::Write,
+                Some(b'R') => Mode::Read,
+                Some(b'w') => Mode::OptionalWrite,
+                Some(b'r') => Mode::OptionalRead,
+                Some(b'+') => Mode::With,
+                Some(b'-') => Mode::Without,
+                _ => bail!("invalid query term {part:?}"),
+            };
+            let name = &part[1..];
+            ensure!(schemas.contains_key(name) => "unknown query component {name:?}");
+            ensure!(seen.insert(name) => "query aliases {name:?}");
+            terms.push(Term {
+                name: name.to_owned(),
+                mode,
+            });
+        }
+        ensure!(terms.iter().any(|term| matches!(term.mode, Mode::Write | Mode::Read | Mode::With)) => "query needs a required component");
+        return Ok(terms);
+    }
+    ensure!(schemas.contains_key(first) => "unknown writable component {first:?}");
+    ensure!(schemas.contains_key(second) => "unknown readable component {second:?}");
+    ensure!(first != second => "system aliases {first:?} as write and read");
+    Ok(vec![
+        Term {
+            name: first.to_owned(),
+            mode: Mode::Write,
+        },
+        Term {
+            name: second.to_owned(),
+            mode: Mode::Read,
+        },
+    ])
+}
+
+impl System {
+    pub fn descriptors(&self, schemas: &BTreeMap<String, Schema>) -> (String, String) {
+        match self.columns.as_slice() {
+            [] => (String::new(), String::new()),
+            [w, r] if w.mode == Mode::Write && r.mode == Mode::Read => (
+                schemas[&w.name].descriptor.clone(),
+                schemas[&r.name].descriptor.clone(),
+            ),
+            terms => {
+                let spec = terms
+                    .iter()
+                    .map(|term| format!("{}{}", term.mode.tag(), schemas[&term.name].descriptor))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                (format!("@{spec}"), String::new())
+            }
+        }
+    }
+}
+
 impl Manifest {
     pub(crate) fn parse(text: &str) -> Result<Self, Error> {
         ensure!(!text.starts_with('\u{feff}') => "manifest: UTF-8 BOM");
@@ -98,23 +190,13 @@ impl Manifest {
                 ensure!(f.len() >= 3 => "manifest: expected U, name and two column fields");
                 let (name, write, read) = (f[0], f[1], f[2]);
                 ensure!(is_system_name(name) => "invalid system name {name:?}");
-                let columns = if write.is_empty() && read.is_empty() {
-                    None
-                } else {
-                    ensure!(components.contains_key(write) => "unknown writable component {write:?}");
-                    ensure!(components.contains_key(read) => "unknown readable component {read:?}");
-                    ensure!(write != read => "system aliases {write:?} as write and read");
-                    Some(Columns {
-                        write: write.to_owned(),
-                        read: read.to_owned(),
-                    })
-                };
+                let columns = parse_terms(write, read, &components)?;
                 let mut accesses = Vec::new();
                 let mut seen = BTreeSet::new();
                 let args = &f[3..];
                 let args = args.strip_suffix(&["T"]).unwrap_or(args);
-                let standalone = columns.is_none() && args == ["V"];
-                for arg in args.iter().filter(|_| !standalone) {
+                let standalone = columns.is_empty() && args == ["V"];
+                for arg in if standalone { &[][..] } else { args } {
                     let Some(resource) = arg.strip_prefix(['+', '-']) else {
                         bail!("manifest: expected U resource access, got {arg:?}");
                     };
@@ -125,7 +207,7 @@ impl Manifest {
                         mutable: arg.starts_with('+'),
                     });
                 }
-                ensure!(standalone || !accesses.is_empty() || (columns.is_some() && f.len() == 3) => "missing resource access");
+                ensure!(standalone || !accesses.is_empty() || (!columns.is_empty() && (write.starts_with('@') || f.len() == 3)) => "missing resource access");
                 ensure!(names.insert(name.to_owned()) => "duplicate system {name:?}");
                 systems.push(System {
                     phase,
@@ -344,7 +426,7 @@ mod tests {
         assert_eq!((h.fields["Current"].tag, h.fields["Current"].offset), (b'f', 0));
         assert_eq!(h.fields["Maximum"].offset, 4);
         let s = &m.systems[0];
-        assert_eq!((s.name.as_str(), s.columns.as_ref().unwrap().write.as_str(), s.columns.as_ref().unwrap().read.as_str()), ("Gameplay.Regenerate", "Health", "Regeneration"));
+        assert_eq!((s.name.as_str(), s.columns[0].name.as_str(), s.columns[1].name.as_str()), ("Gameplay.Regenerate", "Health", "Regeneration"));
         let m = Manifest::parse("C\tPair{B:f,A:f}/8/0,4\n").unwrap();
         assert!(m.systems.is_empty());
         assert_eq!((m.components["Pair"].fields["A"].offset, m.components["Pair"].fields["B"].offset), (4, 0));
@@ -357,7 +439,7 @@ mod tests {
         let m = Manifest::parse(&format!("{HEALTH}N\tPosition{{X:f,Y:f}}/8/0,4\n{REGEN}{RUN}")).unwrap();
         assert!(!m.components["Health"].native && m.components["Position"].native && !m.components["Regeneration"].native);
         assert_eq!(m.components["Position"].descriptor, "Position{X:f,Y:f}/8/0,4");
-        assert_eq!(m.systems[0].columns.as_ref().unwrap().read, "Regeneration");
+        assert_eq!(m.systems[0].columns[1].name, "Regeneration");
         let m = Manifest::parse("N\tA{X:f}/4/0\nC\tB{X:f}/4/0\n").unwrap();
         assert!(m.components["A"].native && !m.components["B"].native);
         let m = Manifest::parse("N\tPosition{X:f,Y:f}/8/0,4\n").unwrap();
@@ -420,6 +502,15 @@ mod tests {
         assert!(m.startup(&startup(&[("B", value), ("B", value)])).is_err());
         assert!(m.startup(&startup(&[("A", value), ("C", value)])).is_err());
         assert!(m.startup(&payload(&[&[("B", value)]])).is_err());
+    }
+    #[test]
+    fn checks_all_query_terms_and_encodes_their_layouts() {
+        let text = format!("{HEAD}U\tGame.Run\t@WA|rB\t\tT\n");
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.systems[0].descriptors(&m.components), ("@WA{X:f}/4/0|rB{X:f}/4/0".into(), String::new()));
+        for spec in ["", "WA|RB|+A", "RA|wA", "RB|-C", "xA", "wA|-B", "+A|", "WA|+B|-B", "é"] {
+            assert!(Manifest::parse(&format!("{HEAD}F\tGame.Run\t@{spec}\t\n")).is_err(), "{spec}");
+        }
     }
     #[test]
     fn decodes_spawns() {
