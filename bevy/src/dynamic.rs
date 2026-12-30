@@ -1,7 +1,9 @@
 //! Script-defined Bevy table columns. Only fully initialized, padding-free
 //! numeric records are admitted; the manifest parser enforces this on Rust's side.
 use crate::{
-    CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport, install_resources,
+    CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport,
+    input::InputSampler,
+    install_resources,
     manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
     native::{Native, Transform},
 };
@@ -376,6 +378,11 @@ impl Plugin for DynamicPlugin {
         for spawn in startup.spawns {
             components.spawn(world, spawn);
         }
+        let input = manifest
+            .systems
+            .iter()
+            .any(|s| s.input)
+            .then(|| InputSampler::new(world));
         let mut systems = Vec::new();
         for (system, batch) in manifest.systems.into_iter().zip(batches) {
             let columns = (!system.columns.is_empty()).then(|| {
@@ -439,6 +446,7 @@ impl Plugin for DynamicPlugin {
         let update = has(Phase::Update);
         let post = has(Phase::PostUpdate);
         let runtime = Arc::new(Mutex::new(Runtime {
+            input,
             components,
             systems,
             script,
@@ -450,7 +458,12 @@ impl Plugin for DynamicPlugin {
             let runtime = runtime.clone();
             move |world: &mut World| runtime.lock().unwrap().run(world, &phase)
         };
-        app.add_systems(PreUpdate, run(Phase::PreUpdate).in_set(CSharpUpdate));
+        app.add_systems(
+            PreUpdate,
+            run(Phase::PreUpdate)
+                .after(bevy_input::InputSystems)
+                .in_set(CSharpUpdate),
+        );
         if fixed {
             app.add_systems(FixedUpdate, run(Phase::FixedUpdate).in_set(CSharpUpdate));
         }
@@ -464,6 +477,7 @@ impl Plugin for DynamicPlugin {
 }
 
 struct Runtime {
+    input: Option<InputSampler>,
     components: ScriptComponents,
     systems: Vec<DynamicSystem>,
     script: rust_cs::Plugin,
@@ -475,6 +489,7 @@ struct Runtime {
 impl Runtime {
     fn run(&mut self, world: &mut World, phase: &Phase) {
         let Self {
+            input,
             script,
             systems,
             components,
@@ -503,6 +518,17 @@ impl Runtime {
                     Ok(false) => {}
                     Err(error) => report.errors.push(format!("ECS reload: {error}")),
                 }
+            }
+            // Capture after reload so the newly installed instance also gets
+            // this frame's edges. All fixed ticks and table batches share it.
+            if let Some(sampler) = input
+                && let Err(err) = script.set_ecs_input(sampler.capture(world))
+            {
+                world
+                    .resource_mut::<ScriptReport>()
+                    .errors
+                    .push(format!("ECS input: {err}"));
+                *failed = true;
             }
         }
         if *failed {

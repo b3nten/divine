@@ -2,6 +2,7 @@
 //! deterministic smoke test, so gameplay can be exercised on a headless machine.
 use bevy_app::App;
 use bevy_ecs::prelude::*;
+use bevy_input::{ButtonInput, keyboard::KeyCode};
 use bevy_transform::components::Transform;
 use rust_cs::{CSharp, CSharpPod, Error};
 use rust_cs_bevy::{DynamicPlugin, ScriptDelta, ScriptReport};
@@ -19,26 +20,15 @@ struct Visual {
     pub tint: u32,
 }
 
-#[derive(Default)]
-struct Io {
-    axis: f32,
-    restart: bool,
-    title: String,
-}
-
 #[derive(Resource, Clone, Default)]
-struct Controls(Arc<Mutex<Io>>);
+struct WindowTitle(Arc<Mutex<String>>);
 
 fn main() -> Result<(), Error> {
-    let controls = Controls::default();
+    let title = WindowTitle::default();
     let mut cs = CSharp::new();
-    let input = controls.clone();
-    cs.register_function("axis", move || input.0.lock().unwrap().axis)?;
-    let input = controls.clone();
-    cs.register_function("restart", move || input.0.lock().unwrap().restart)?;
-    let output = controls.clone();
+    let output = title.clone();
     cs.register_function("title", move |text: String| {
-        output.0.lock().unwrap().title = text
+        *output.0.lock().unwrap() = text
     })?;
 
     let mut builder = DynamicPlugin::builder(cs);
@@ -58,7 +48,7 @@ fn main() -> Result<(), Error> {
         );
     }
     let mut app = App::new();
-    app.insert_resource(controls.clone());
+    app.insert_resource(title.clone());
     #[cfg(feature = "graphics")]
     if !args.iter().any(|s| s == "--headless") {
         graphics::run(app, game);
@@ -69,7 +59,17 @@ fn main() -> Result<(), Error> {
     app.add_plugins(game).insert_resource(ScriptDelta(1. / 60.));
     let mut peak = 0;
     for frame in 0..600 {
-        controls.0.lock().unwrap().axis = if (frame / 60) % 2 == 0 { 1. } else { -1. };
+        // Simulate the same Bevy keys the windowed version receives.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        if frame % 60 == 0 {
+            keys.release_all();
+            keys.press(if frame % 120 == 0 {
+                KeyCode::KeyD
+            } else {
+                KeyCode::KeyA
+            });
+        }
         app.update();
         let report = app.world().resource::<ScriptReport>();
         if !report.errors.is_empty() {
@@ -87,18 +87,15 @@ fn main() -> Result<(), Error> {
             .iter(world)
             .count()
     );
-    let state = controls.0.lock().unwrap();
-    assert!(peak > 1 && count > 1 && !state.title.is_empty());
-    println!(
-        "600 headless frames, {count} visuals, {peak} peak queried rows\n{}",
-        state.title
-    );
+    let title = title.0.lock().unwrap();
+    assert!(peak > 1 && count > 1 && !title.is_empty());
+    println!("600 headless frames, {count} visuals, {peak} peak queried rows\n{title}");
     Ok(())
 }
 
 #[cfg(feature = "graphics")]
 mod graphics {
-    use super::{Controls, DynamicPlugin, ScriptReport, Visual};
+    use super::{DynamicPlugin, ScriptReport, Visual, WindowTitle};
     use bevy::prelude::*;
     use rust_cs_bevy::{CSharpUpdate, sync_script_delta};
 
@@ -127,27 +124,16 @@ mod graphics {
         .add_systems(Startup, |mut commands: Commands| {
             commands.spawn(Camera2d);
         })
-        .add_systems(
-            PreUpdate,
-            (input.after(bevy::input::InputSystems), sync_script_delta).before(CSharpUpdate),
-        )
+        .add_systems(PreUpdate, sync_script_delta.before(CSharpUpdate))
         .add_systems(Update, present.after(CSharpUpdate))
         .run();
-    }
-
-    fn input(keys: Res<ButtonInput<KeyCode>>, io: Res<Controls>) {
-        let mut io = io.0.lock().unwrap();
-        let left = keys.pressed(KeyCode::ArrowLeft) || keys.pressed(KeyCode::KeyA);
-        let right = keys.pressed(KeyCode::ArrowRight) || keys.pressed(KeyCode::KeyD);
-        io.axis = i32::from(right) as f32 - i32::from(left) as f32;
-        io.restart = keys.just_pressed(KeyCode::Space);
     }
 
     fn present(
         mut commands: Commands,
         mut visuals: Query<(Entity, &Visual, &mut Transform), Without<Sprite>>,
         mut windows: Query<&mut Window>,
-        io: Res<Controls>,
+        title: Res<WindowTitle>,
         report: Res<ScriptReport>,
     ) {
         for (entity, visual, mut transform) in &mut visuals {
@@ -161,10 +147,10 @@ mod graphics {
         for message in &report.errors {
             eprintln!("{message}");
         }
-        let state = io.0.lock().unwrap();
+        let title = title.0.lock().unwrap();
         for mut window in &mut windows {
-            if window.title != state.title {
-                window.title.clone_from(&state.title);
+            if window.title != *title {
+                window.title.clone_from(&title);
             }
         }
     }

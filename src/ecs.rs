@@ -83,6 +83,19 @@ impl Plugin {
         Ok(())
     }
 
+    /// Install a checked frame snapshot for this instance's ECS systems.
+    /// See managed/ecs.md for the versioned binary input format.
+    pub fn set_ecs_input(&mut self, snapshot: &[u8]) -> Result<(), Error> {
+        host::call(
+            &self.host.registry,
+            Op::EcsInput,
+            self.instance.id,
+            snapshot,
+            0.,
+        )?;
+        Ok(())
+    }
+
     /// Execute the initial startup methods and collect owned spawn and resource requests.
     /// Managed reloads do not call this automatically.
     pub fn ecs_startup(&mut self) -> Result<Vec<u8>, Error> {

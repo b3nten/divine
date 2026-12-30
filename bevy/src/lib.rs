@@ -4,6 +4,7 @@
 //! normal Bevy query owns all access and change detection; the adapter never
 //! stores a world pointer or mirrors an entity or component.
 mod dynamic;
+mod input;
 mod manifest;
 mod native;
 use bevy_app::{App, First, Plugin, Update};

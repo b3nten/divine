@@ -314,6 +314,7 @@ namespace RustCS
 
         private sealed class EcsState
         {
+            public Input? Input;
             public byte[] Manifest = Array.Empty<byte>();
             public List<Action> Startups = new();
             public Dictionary<Type, EcsComponent> Components = new();
@@ -338,6 +339,7 @@ namespace RustCS
             }
             public readonly List<(char Mode, EcsComponent Schema)> Resources = new();
             public bool HasTime;
+            public bool HasInput;
         }
 
         private sealed class SpawnCollector
@@ -484,6 +486,7 @@ namespace RustCS
                     manifest.Append('\t').Append(mode).Append(schema.Name);
                 if (update.Resources.Count == 0 && update.Columns.Count == 0) manifest.Append("\tV");
                 if ((update.Resources.Count != 0 || !update.Pair) && update.HasTime) manifest.Append("\tT");
+                if (update.HasInput) manifest.Append("\tI");
                 manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
@@ -515,6 +518,8 @@ namespace RustCS
                 var generic = type.IsGenericType ? type.GetGenericTypeDefinition() : null;
                 if (type == typeof(Time) && !update.HasTime)
                     update.HasTime = true;
+                else if (type == typeof(Input) && !update.HasInput)
+                    update.HasInput = true;
                 else if (IsQuery(generic) && queryType == null)
                     queryType = type;
                 else if (generic == typeof(Res<>) || generic == typeof(ResMut<>))
@@ -526,7 +531,7 @@ namespace RustCS
                         throw new ArgumentException($"System '{key}' requests duplicate resource '{value}'.");
                     update.Resources.Add((generic == typeof(ResMut<>) ? '+' : '-', schema));
                 }
-                else throw new ArgumentException($"Update system '{key}' must take unique Query, Time or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
+                else throw new ArgumentException($"Update system '{key}' must take unique Query, Time, Input or resource parameters; invalid '{parameter.Name}' of type '{type}'.");
             }
             if (queryType == null) return update;
             var types = new HashSet<Type>();
@@ -651,14 +656,14 @@ namespace RustCS
             stream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref typed, 1)));
         };
 
-        private delegate void EcsInvoker(Batch batch, float dt, void** resources);
+        private delegate void EcsInvoker(Batch batch, float dt, void** resources, Input? input);
 
         // Query and resource views are stack-only and cannot be boxed for
         // MethodInfo.Invoke. Build one typed call site per collectible system.
         private static void RegisterEcsBatch(Plugin plugin, EcsUpdate update)
         {
             var adapter = new DynamicMethod(update.Key, typeof(void),
-                new[] { typeof(Batch), typeof(float), typeof(void**) },
+                new[] { typeof(Batch), typeof(float), typeof(void**), typeof(Input) },
                 update.Method.Module, skipVisibility: true);
             var il = adapter.GetILGenerator();
             int index = 0;
@@ -670,6 +675,8 @@ namespace RustCS
                     il.Emit(OpCodes.Ldarg_1);
                     il.Emit(OpCodes.Newobj, typeof(Time).GetConstructor(new[] { typeof(float) })!);
                 }
+                else if (type == typeof(Input))
+                    il.Emit(OpCodes.Ldarg_3);
                 else if (IsQuery(type.GetGenericTypeDefinition()))
                 {
                     il.Emit(OpCodes.Ldarg_0);
@@ -691,27 +698,29 @@ namespace RustCS
             // its query will be empty on the first frame.
             RuntimeHelpers.PrepareDelegate(system);
             var terms = update.Columns.Select(c => new QueryColumn(c.Schema.Type, c.Mode, c.Schema.Size)).ToArray();
+            bool needsInput = update.HasInput;
             BatchInvoker invoke = (columns, count, dt, entities, resources) =>
-                InvokeEcsUpdate(plugin, system, new Batch(terms, columns, count, entities), dt, resources, entities != null);
+                InvokeEcsUpdate(plugin, system, new Batch(terms, columns, count, entities), dt, resources, entities != null, needsInput);
             var (first, second) = update.Signature(true);
             plugin.BatchExports.Add(update.Key, new BatchExport(invoke, first, second, 0, 0,
                 update.Resources.Select(r => r.Mode + r.Schema.Descriptor).ToArray(), terms));
         }
 
         private static void InvokeEcsUpdate(Plugin plugin, EcsInvoker system, Batch batch,
-            float dt, void** resources, bool hasEntities)
+            float dt, void** resources, bool hasEntities, bool needsInput)
         {
+            var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
+            if (needsInput && ecs.Input == null) throw new InvalidOperationException("Missing input snapshot.");
             if (!hasEntities && resources == null)
             {
-                system(batch, dt, resources);
+                system(batch, dt, resources, ecs.Input);
                 return;
             }
-            var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
             var collector = new CommandCollector(ecs.Components);
             commandCollector = collector;
             try
             {
-                system(batch, dt, resources);
+                system(batch, dt, resources, ecs.Input);
                 if (collector.Commands.Count == 0) return;
                 using var stream = new MemoryStream();
                 using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))

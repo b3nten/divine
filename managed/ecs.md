@@ -1,4 +1,4 @@
-# C#-declared components, resources and systems (bridge v11)
+# C#-declared components, resources and systems (bridge v12)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -22,16 +22,17 @@ public static class Gameplay {
 
 ## Manifest and reload
 
-Op 9 of `DispatchV11` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+Op 9 of `DispatchV12` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
 
 - Declare schemas in ordinal simple-name order across all three kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md) and `R` for a script resource. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
 - System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
 - For a required write followed by a required read with Time, the query fields hold the two component names. All other queries put `@` followed by one to eight pipe-separated terms in the first field and leave the second empty. Each term is a one-character mode followed by a simple component name. Modes are `W` write, `R` read, `w` optional write, `r` optional read, `+` with and `-` without. Require unique registered names and at least one `W`, `R` or `+`.
-- Append one field per resource in parameter order. Prefix a writable name with `+` and a read-only name with `-`. Repeating a type is invalid. With resources or an extended query, append a final `T` when Time is present. For a standalone method with neither resources nor query append `V` and optionally `T`. The original two-name query with no resources implicitly receives Time.
+- Append one field per resource in parameter order. Prefix a writable name with `+` and a read-only name with `-`. Repeating a type is invalid. With resources or an extended query, append a final `T` when Time is present. For a standalone method with neither resources nor query append `V` and optionally `T`. The original two-name query with no resources implicitly receives Time. Append a final `I` after any other fields if the method takes an Input parameter. Each update method accepts at most one Input.
 
 Examples with escaped tabs and line endings follow.
 
 ```text
+P\tControls.Check\t\t\tV\tI\n
 U\tGame.Tick\t\t\t+GameState\t-Settings\tT\n
 U\tGame.Move\tTransform\tVelocity\t-Settings\tT\n
 U\tGameplay.Regenerate\tHealth\tRegeneration\n
@@ -43,6 +44,22 @@ F\tPhysics.Move\t@WPosition|WVelocity|rThrust|-Frozen\t\tT\n
 Op 10 calls startup methods once during initial load. The kind-2 buffer starts with a little-endian i32 entity count and one record per spawn. Each record contains a positive i32 item count followed by each item's i32-length-prefixed UTF-8 name and i32-length-prefixed raw bytes. If the manifest declares any resources, append exactly one further record containing every resource once. Components and resources use separate schema maps. Validate names, sizes, uniqueness, completeness and end of input before touching the world.
 
 The adapter registers each resource with its own world-local descriptor and inserts its value and Bevy's IsResource marker on a singleton entity. ScriptResources retains metadata only. Missing values are errors.
+
+## Frame input
+
+If any method requests input, the adapter sends op 11 once in PreUpdate after InputSystems and reload, before running any script method. It replaces that instance's immutable snapshot only after validation. Identical frames reuse the previous object. A failed transfer stops dynamic work for that frame. The snapshot has no native references. All batches and fixed steps within the frame read the same values.
+
+Version 1 uses little-endian numbers and no alignment padding. The order of keys, buttons and axes is defined in [Input.cs](Input.cs) and checked against the [Bevy adapter](../bevy/src/input.rs). Each digital byte uses bit 0 for pressed, bit 1 for just pressed and bit 2 for just released. The other five bits must be zero.
+
+| Field | Wire representation |
+|---|---|
+| Format version | u8 equal to 1 |
+| Keyboard and mouse | 194 key bytes followed by 5 mouse button bytes |
+| Cursor | u8 presence flag (0 or 1), then two f32 coordinates, zero when absent |
+| Motion and scroll | two f32 motion values, two f32 scroll values, u8 scroll unit (0 lines, 1 pixels) |
+| Pads | nonnegative i32 count followed by exactly that many records |
+
+Each 127-byte pad record contains the u64 Bevy entity bits, 19 digital bytes, 19 f32 analog button values and six f32 axes. The header is 230 bytes. Reject invalid flags, versions and lengths, including truncated or trailing records. Input membership in each system signature is part of the reload contract.
 
 ## Invocation
 

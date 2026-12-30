@@ -378,7 +378,7 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV11(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV12(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
         void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)
@@ -429,6 +429,12 @@ public static unsafe partial class Bridge
                     return 0;
                 case 10:
                     EmitEcsStartup(GetPlugin(id));
+                    return 0;
+                case 11:
+                    var ecs = GetPlugin(id).Ecs ?? throw new InvalidOperationException("Input requires ECS discovery.");
+                    var input = new ReadOnlySpan<byte>(payload, len);
+                    if (ecs.Input == null || !ecs.Input.Matches(input))
+                        ecs.Input = new Ecs.Input(input);
                     return 0;
                 default:
                     throw new ArgumentException($"Unknown opcode: {op}");

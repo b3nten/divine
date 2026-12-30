@@ -210,7 +210,7 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 ## Bevy integration
 
-`rust-cs-bevy` uses `bevy_app`, `bevy_ecs` and `bevy_transform` 0.20.1. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
+`rust-cs-bevy` uses Bevy 0.20.1 app, ECS, input, time, transform and window types. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
 
 ### Starfall: a playable mixed-component example
 
@@ -221,9 +221,44 @@ cargo run -p rust-cs-bevy --example starfall -- --generate
 cargo run -p rust-cs-bevy --example starfall
 ```
 
-Move with **A/D** or **←/→**, catch gold, avoid pink. **Space** restarts after game over. The last command runs 600 simulated frames without the renderer. Use `--features graphics -- --headless` to also exercise sprite creation and transform propagation without opening a window. The demo uses solid-color Bevy sprites and no external assets.
+Catch gold and avoid pink. Steer with **A/D**, **←/→**, a left mouse drag, the D-pad or the left stick. After game over, press **Space**, click the left mouse button or press the gamepad’s south button to restart. The last command runs 600 simulated frames without the renderer. Use `--features graphics -- --headless` to also exercise sprite creation and transform propagation without opening a window. The demo uses solid-color Bevy sprites and no external assets.
 
-[Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides the input axis, restart key, frame time, window title and a `Visual` component for drawing. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
+[Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides frame time, the window title and a `Visual` component for drawing. Starfall reads input and maps controls directly in C#. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
+
+### Keyboard, mouse and gamepad input
+
+Add an `Input` parameter to a C# system in any update schedule. It works with `DynamicPlugin::load` and the builder, alongside queries, resources and `Time`. Startup methods remain parameterless.
+
+```csharp
+using RustCS;
+using RustCS.Ecs;
+
+public static class Controls
+{
+    [System(Schedule.PreUpdate)]
+    public static void Check(Input input)
+    {
+        if (input.JustPressed(KeyCode.Space)) Host.Log("Jump");
+        if (input.Pressed(MouseButton.Left) && input.CursorPosition is { } p)
+            Host.Log($"Dragging at {p.X}, {p.Y}");
+
+        foreach (var pad in input.Gamepads)
+            if (pad.JustPressed(GamepadButton.South))
+                Host.Log($"Jump from {pad.Id}, steering {pad.LeftStick.X}");
+    }
+}
+```
+
+| Device | Available data |
+|---|---|
+| Keyboard | `Pressed`, `JustPressed` and `JustReleased` for Bevy's named physical keys, including `KeyCode.KeyA` and `KeyCode.ArrowLeft` |
+| Mouse | The same button methods for `Left`, `Right`, `Middle`, `Back` and `Forward`. `CursorPosition` is a nullable `System.Numerics.Vector2` in logical pixels from the top left of the primary window. It is null outside the window or without a unique primary window. |
+| Motion and wheel | `MouseDelta` and `ScrollDelta` are Bevy's accumulated vectors for the frame. `ScrollUnit` is `MouseScrollUnit.Line` or `Pixel`. |
+| Gamepads | `Gamepads` is a read-only span ordered by generation-aware Bevy entity ID. Each pad exposes `Id`, the three button methods, analog `Value(GamepadButton)`, `Axis(GamepadAxis)`, `LeftStick` and `RightStick`. Track devices by ID because indices change on disconnect. |
+
+The adapter samples once in `PreUpdate` after Bevy's `InputSystems` and any script reload. All systems, fixed ticks and query batches share that immutable snapshot. A quick tap can set both transition flags. Reads never consume events. For one action per press, handle it in a query-free `PreUpdate` or `Update` system. A frame can have zero or multiple fixed ticks. Scripts without an `Input` parameter skip sampling.
+
+Starfall's `graphics` build enables keyboard, mouse and the Gilrs gamepad backend with Bevy's `DefaultPlugins`. On Linux, building that backend requires `pkg-config` and the system's libudev development files. Headless hosts can use `bevy_input::InputPlugin` with injected messages, or directly update `ButtonInput<KeyCode>` and `ButtonInput<MouseButton>` without that plugin. For direct injection call `clear()` before applying each frame's transitions. [Starfall's headless loop](bevy/examples/starfall/main.rs) demonstrates this. The API covers physical controls. Text composition, platform-specific unnamed buttons, rumble and touch are outside this API.
 
 ### System schedules and dependencies
 
@@ -235,7 +270,7 @@ using RustCS.Ecs;
 public static class Gameplay
 {
     [System(Schedule.PreUpdate)]
-    public static void Input() { }
+    public static void ReadControls(Input input) { }
 
     [System(Schedule.FixedUpdate)]
     public static void Move(Time step) { }
@@ -251,7 +286,7 @@ public static class Gameplay
 - Startup methods run once at initial script load. Each frame runs `PreUpdate`, zero or more `FixedUpdate` steps, `Update` and `PostUpdate`. All phases share one managed instance. Use `.before(CSharpUpdate)` or `.after(CSharpUpdate)` in the corresponding Bevy schedule to order Rust systems.
 - Bevy's `TimePlugin` drives fixed steps and supplies `Time<Fixed>`. It is part of `DefaultPlugins`. In a headless app use `app.add_plugins(bevy_time::TimePlugin)` and optionally insert `bevy_time::TimeUpdateStrategy::FixedTimesteps(1)` for deterministic steps. Other schedules use `ScriptDelta`. Run `sync_script_delta` before `CSharpUpdate` in `PreUpdate` when using the graphics feature.
 - Repeat `[Before(nameof(Target))]` or `[After(nameof(Target))]` to order methods within one schedule, including startup. Names resolve locally first, then across the script if unique. Use a fully qualified method name such as `[After("Game.Physics.Move")]` to disambiguate. Missing, ambiguous, cross-schedule and cyclic dependencies fail discovery. Ready systems run in ordinal fully qualified name order.
-- Methods without queries run once per schedule invocation and can take just `Time` or no parameters. Commands flush at the end of each invocation, so the next phase or fixed step sees them. A thrown exception discards that invocation's queued commands and skips subsequent dynamic work for the frame. Reload is checked once in `PreUpdate`. Changing a running system's phase or resolved order requires a restart.
+- Methods without queries run once per schedule invocation and can take just `Time`, just `Input` or no parameters. Commands flush at the end of each invocation, so the next phase or fixed step sees them. A thrown exception discards that invocation's queued commands and skips subsequent dynamic work for the frame. Reload is checked once in `PreUpdate`. Changing a running system's phase or resolved order requires a restart.
 
 ### C# resources
 
@@ -404,7 +439,7 @@ In this mode use declarations rather than a `Main` or top-level code. The adapte
 
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
-- Scheduled methods can take a [query](#querying-multiple-components), resources and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
+- Scheduled methods can take a [query](#querying-multiple-components), resources, `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
 - Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 

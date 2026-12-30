@@ -21,7 +21,7 @@ public struct GameState
     public int Clearing;
 }
 
-// The host supplies a keyboard axis and draws Visual rectangles. All rules,
+// The host draws Visual rectangles and displays the title. All rules,
 // scene composition, spawning, collision tests and scoring live here.
 public static class Starfall
 {
@@ -53,17 +53,35 @@ public static class Starfall
     }
 
     [System(Schedule.PreUpdate)]
-    public static void Begin(ResMut<GameState> state, Time time)
+    public static void Begin(ResMut<GameState> state, Time time, Input input)
     {
         ref var game = ref state.Value;
         game.Clearing = 0;
-        if (game.Lives == 0 && Host.Restart())
+        bool restart = input.JustPressed(KeyCode.Space) || input.JustPressed(MouseButton.Left);
+        foreach (var pad in input.Gamepads)
+            restart |= pad.JustPressed(GamepadButton.South);
+        if (game.Lives == 0 && restart)
             game = new GameState { Lives = 3, Clearing = 1 };
         if (game.Lives > 0) game.Clock += time.DeltaSeconds;
     }
 
+    static float Steering(Input input)
+    {
+        bool left = input.Pressed(KeyCode.ArrowLeft) || input.Pressed(KeyCode.KeyA);
+        bool right = input.Pressed(KeyCode.ArrowRight) || input.Pressed(KeyCode.KeyD);
+        foreach (var pad in input.Gamepads)
+        {
+            left |= pad.Pressed(GamepadButton.DPadLeft);
+            right |= pad.Pressed(GamepadButton.DPadRight);
+        }
+        if (left || right) return (right ? 1 : 0) - (left ? 1 : 0);
+        foreach (var pad in input.Gamepads)
+            if (Abs(pad.LeftStick.X) > 0.15f) return pad.LeftStick.X;
+        return 0;
+    }
+
     [System(Schedule.Update)]
-    public static void Pilot(Query<Write<Transform>, Read<Pilot>> query, ResMut<GameState> state, Time time)
+    public static void Pilot(Query<Write<Transform>, Read<Pilot>> query, ResMut<GameState> state, Time time, Input input)
     {
         ref var game = ref state.Value;
         if (game.Lives == 0) return;
@@ -72,7 +90,11 @@ public static class Starfall
             ref var ship = ref batch.Write<Transform>()[0];
             if (game.Clearing != 0) ship.X = 0;
             float dt = time.DeltaSeconds;
-            ship.X = game.ShipX = System.Math.Clamp(ship.X + Host.Axis() * batch.Read<Pilot>()[0].Speed * dt, -350, 350);
+            float step = batch.Read<Pilot>()[0].Speed * dt;
+            float dx = input.Pressed(MouseButton.Left) && input.CursorPosition is { } cursor
+                ? System.Math.Clamp(cursor.X - 400 - ship.X, -step, step)
+                : Steering(input) * step;
+            ship.X = game.ShipX = System.Math.Clamp(ship.X + dx, -350, 350);
             if (game.Clearing == 0 && game.Clock >= game.NextDrop)
             {
                 game.NextDrop = game.Clock + Max(0.18f, 0.52f - game.Clock * 0.006f);
@@ -175,7 +197,7 @@ public static class Starfall
     public static void Title(Res<GameState> state)
     {
         ref readonly var game = ref state.Value;
-        Host.Title(game.Lives == 0 ? $"STARFALL   /   {game.Score} points   /   SPACE to restart" :
-            $"STARFALL   /   {game.Score} points   /   {game.Lives} lives   /   A & D to move   /   Catch gold, dodge pink");
+        Host.Title(game.Lives == 0 ? $"STARFALL   /   {game.Score} points   /   Space, click or gamepad south to restart" :
+            $"STARFALL   /   {game.Score} points   /   {game.Lives} lives   /   A/D, drag or stick   /   Catch gold, dodge pink");
     }
 }

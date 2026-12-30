@@ -35,6 +35,7 @@ pub(crate) enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct System {
     pub phase: Phase,
+    pub input: bool,
     pub name: String,
     pub columns: Vec<Term>,
     pub resources: Vec<ResourceAccess>,
@@ -193,7 +194,8 @@ impl Manifest {
                 let columns = parse_terms(write, read, &components)?;
                 let mut accesses = Vec::new();
                 let mut seen = BTreeSet::new();
-                let args = &f[3..];
+                let input = f.last() == Some(&"I") && f.len() > 3;
+                let args = &f[3..f.len() - usize::from(input)];
                 let args = args.strip_suffix(&["T"]).unwrap_or(args);
                 let standalone = columns.is_empty() && args == ["V"];
                 for arg in if standalone { &[][..] } else { args } {
@@ -207,10 +209,11 @@ impl Manifest {
                         mutable: arg.starts_with('+'),
                     });
                 }
-                ensure!(standalone || !accesses.is_empty() || (!columns.is_empty() && (write.starts_with('@') || f.len() == 3)) => "missing resource access");
+                ensure!(standalone || !accesses.is_empty() || (!columns.is_empty() && (write.starts_with('@') || f.len() == 3 + usize::from(input))) => "missing resource access");
                 ensure!(names.insert(name.to_owned()) => "duplicate system {name:?}");
                 systems.push(System {
                     phase,
+                    input,
                     name: name.to_owned(),
                     columns,
                     resources: accesses,
