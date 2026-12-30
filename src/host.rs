@@ -60,6 +60,7 @@ type Dispatch = unsafe extern "C" fn(
     *mut c_void,
     *const c_void,
     i32,
+    *const u64,
 ) -> i64;
 
 struct Runtime {
@@ -122,11 +123,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV8",
+            "load RustCS.Bridge.DispatchV9",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV8")).as_ptr(),
+                native(OsStr::new("DispatchV9")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -248,6 +249,7 @@ struct Columns {
     writable: *mut c_void,
     readable: *const c_void,
     count: i32,
+    entities: *const u64,
 }
 
 // The caller verifies equal lengths, byte limits, descriptors and the safety
@@ -263,6 +265,7 @@ pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
     let columns = Columns {
         writable: writable.as_mut_ptr().cast(),
         readable: readable.as_ptr().cast(),
+        entities: ptr::null(),
         count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
     };
     dispatch(registry, Op::Batch, id, bytes, dt, columns)
@@ -275,9 +278,9 @@ pub(crate) unsafe fn dynamic_batch(
     id: i64,
     bytes: &[u8],
     dt: f32,
-    writable: *mut u8,
-    readable: *const u8,
+    addresses: (*mut u8, *const u8),
     count: i32,
+    entities: *const u64,
 ) -> Result<Outcome, Error> {
     dispatch(
         registry,
@@ -286,9 +289,10 @@ pub(crate) unsafe fn dynamic_batch(
         bytes,
         dt,
         Columns {
-            writable: writable.cast(),
-            readable: readable.cast(),
+            writable: addresses.0.cast(),
+            readable: addresses.1.cast(),
             count,
+            entities,
         },
     )
 }
@@ -344,6 +348,7 @@ fn dispatch(
             columns.writable,
             columns.readable,
             columns.count,
+            columns.entities,
         )
     };
     let deferred = DEFERRED.take().unwrap();

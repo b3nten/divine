@@ -5,12 +5,22 @@ namespace RustCS.Ecs
 {
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class ComponentAttribute : global::System.Attribute { }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
+    public sealed class NativeComponentAttribute : global::System.Attribute { }
     public enum Schedule { Startup, Update }
     [global::System.AttributeUsage(global::System.AttributeTargets.Method)]
     public sealed class SystemAttribute : global::System.Attribute
     {
         public Schedule Schedule { get; }
         public SystemAttribute(Schedule schedule) => Schedule = schedule;
+    }
+    public readonly struct Entity : global::System.IEquatable<Entity>
+    {
+        public bool Equals(Entity other) => throw new global::System.NotSupportedException();
+        public override bool Equals(object? obj) => throw new global::System.NotSupportedException();
+        public override int GetHashCode() => throw new global::System.NotSupportedException();
+        public static bool operator ==(Entity left, Entity right) => throw new global::System.NotSupportedException();
+        public static bool operator !=(Entity left, Entity right) => throw new global::System.NotSupportedException();
     }
     public readonly struct Read<T> { }
     public readonly struct Write<T> { }
@@ -22,6 +32,9 @@ namespace RustCS.Ecs
     public static class Commands
     {
         public static void Spawn(params object[] components) => throw new global::System.NotSupportedException();
+        public static void Despawn(Entity entity) => throw new global::System.NotSupportedException();
+        public static void Insert(Entity entity, params object[] components) => throw new global::System.NotSupportedException();
+        public static void Remove<T>(Entity entity) => throw new global::System.NotSupportedException();
     }
     public readonly ref struct Query<W, R>
     {
@@ -30,6 +43,7 @@ namespace RustCS.Ecs
     public readonly ref struct Batch<W, R>
     {
         public int Length => throw new global::System.NotSupportedException();
+        public Entity Entity(int index) => throw new global::System.NotSupportedException();
         public global::System.Span<T> Write<T>() where T : struct => throw new global::System.NotSupportedException();
         public global::System.ReadOnlySpan<T> Read<T>() where T : struct => throw new global::System.NotSupportedException();
     }

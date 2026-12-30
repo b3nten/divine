@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using RustCS.Ecs;
@@ -12,6 +13,11 @@ namespace RustCS.Ecs
 {
     [AttributeUsage(AttributeTargets.Struct | AttributeTargets.Class, Inherited = false, AllowMultiple = false)]
     public sealed class ComponentAttribute : Attribute
+    {
+    }
+
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false, AllowMultiple = false)]
+    public sealed class NativeComponentAttribute : Attribute
     {
     }
 
@@ -43,9 +49,28 @@ namespace RustCS.Ecs
         public Time(float deltaSeconds) => DeltaSeconds = deltaSeconds;
     }
 
+    public readonly struct Entity : IEquatable<Entity>
+    {
+        private readonly ulong id;
+
+        internal Entity(ulong id) => this.id = id;
+
+        internal ulong Id => id;
+
+        public bool Equals(Entity other) => id == other.id;
+        public override bool Equals(object? obj) => obj is Entity other && id == other.id;
+        public override int GetHashCode() => id.GetHashCode();
+        public static bool operator ==(Entity left, Entity right) => left.id == right.id;
+        public static bool operator !=(Entity left, Entity right) => left.id != right.id;
+        public override string ToString() => id.ToString();
+    }
+
     public static class Commands
     {
         public static void Spawn(params object[] components) => RustCS.Bridge.EcsSpawn(components);
+        public static void Despawn(Entity entity) => RustCS.Bridge.EcsDespawn(entity);
+        public static void Insert(Entity entity, params object[] components) => RustCS.Bridge.EcsInsert(entity, components);
+        public static void Remove<T>(Entity entity) => RustCS.Bridge.EcsRemove<T>(entity);
     }
 
     public static class Bootstrap
@@ -58,8 +83,8 @@ namespace RustCS.Ecs
     {
         private readonly Batch<W, R> batch;
 
-        internal Query(Span<byte> writable, ReadOnlySpan<byte> readable, int count, Type writableType, Type readableType)
-            => batch = new Batch<W, R>(writable, readable, count, writableType, readableType);
+        internal Query(Span<byte> writable, ReadOnlySpan<byte> readable, ReadOnlySpan<ulong> entities, int count, Type writableType, Type readableType)
+            => batch = new Batch<W, R>(writable, readable, entities, count, writableType, readableType);
 
         public BatchEnumerable<W, R> Batches() => new(batch);
     }
@@ -68,20 +93,34 @@ namespace RustCS.Ecs
     {
         private readonly Span<byte> writable;
         private readonly ReadOnlySpan<byte> readable;
+        private readonly ReadOnlySpan<ulong> entities;
         private readonly Type writableType;
         private readonly Type readableType;
         private readonly int count;
 
-        internal Batch(Span<byte> writable, ReadOnlySpan<byte> readable, int count, Type writableType, Type readableType)
+        internal Batch(Span<byte> writable, ReadOnlySpan<byte> readable, ReadOnlySpan<ulong> entities, int count, Type writableType, Type readableType)
         {
             this.writable = writable;
             this.readable = readable;
+            this.entities = entities;
             this.count = count;
             this.writableType = writableType;
             this.readableType = readableType;
         }
 
         public int Length => count;
+
+        public Entity Entity(int index)
+        {
+            if ((uint)index >= (uint)count)
+                throw new ArgumentOutOfRangeException(nameof(index), index, $"Entity index is out of range for {count} row(s).");
+            if (entities.IsEmpty)
+                throw new InvalidOperationException("Entity IDs are only available during an ECS update.");
+            ulong id = entities[index];
+            if (id == 0)
+                throw new InvalidOperationException("Entity handle is invalid.");
+            return new Entity(id);
+        }
 
         public Span<T> Write<T>() where T : struct
         {
@@ -133,7 +172,7 @@ namespace RustCS
 {
     public static unsafe partial class Bridge
     {
-        private sealed record EcsComponent(Type Type, string Name, string Descriptor, int Size, Action<Stream, object> Write);
+        private sealed record EcsComponent(Type Type, string Name, string Descriptor, int Size, Action<Stream, object> Write, bool Native);
 
         private sealed class EcsState
         {
@@ -158,12 +197,20 @@ namespace RustCS
             public SpawnCollector(Dictionary<Type, EcsComponent> components) => Components = components;
         }
 
+        private sealed class CommandCollector
+        {
+            public readonly Dictionary<Type, EcsComponent> Components;
+            public readonly List<byte[]> Commands = new();
+            public CommandCollector(Dictionary<Type, EcsComponent> components) => Components = components;
+        }
+
         private delegate void QueryFirstSystem<W, R>(Query<Write<W>, Read<R>> query, Time time)
             where W : unmanaged where R : unmanaged;
         private delegate void TimeFirstSystem<W, R>(Time time, Query<Write<W>, Read<R>> query)
             where W : unmanaged where R : unmanaged;
 
         [ThreadStatic] private static SpawnCollector? spawnCollector;
+        [ThreadStatic] private static CommandCollector? commandCollector;
 
         internal static void RegisterEcs(Assembly assembly)
         {
@@ -175,8 +222,12 @@ namespace RustCS
             var byType = new Dictionary<Type, EcsComponent>();
             foreach (var type in types)
             {
-                if (type.GetCustomAttribute<ComponentAttribute>(inherit: false) == null) continue;
-                var component = CreateEcsComponent(type);
+                bool script = type.GetCustomAttribute<ComponentAttribute>(inherit: false) != null;
+                bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
+                if (!script && !native) continue;
+                if (script && native)
+                    throw new ArgumentException($"Component type '{type}' must not use both [Component] and [NativeComponent].");
+                var component = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type);
                 if (!byName.TryAdd(component.Name, component))
                     throw new ArgumentException($"Duplicate component name '{component.Name}'.");
                 byType.Add(type, component);
@@ -223,7 +274,7 @@ namespace RustCS
             startups.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
             var manifest = new StringBuilder();
             foreach (var component in byName.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
-                manifest.Append("C\t").Append(component.Descriptor).Append('\n');
+                manifest.Append(component.Native ? "N\t" : "C\t").Append(component.Descriptor).Append('\n');
             foreach (var update in updates)
                 manifest.Append("U\t").Append(update.Key).Append('\t')
                     .Append(update.Writable.Name).Append('\t').Append(update.Readable.Name).Append('\n');
@@ -285,9 +336,9 @@ namespace RustCS
             if (writableType.ContainsGenericParameters || readableType.ContainsGenericParameters)
                 throw new ArgumentException($"Update system '{key}' components must not be generic.");
             if (!components.TryGetValue(writableType, out var writable))
-                throw new ArgumentException($"Update system '{key}' writable type '{writableType}' is not a [Component].");
+                throw new ArgumentException($"Update system '{key}' writable type '{writableType}' is not a registered component.");
             if (!components.TryGetValue(readableType, out var readable))
-                throw new ArgumentException($"Update system '{key}' readable type '{readableType}' is not a [Component].");
+                throw new ArgumentException($"Update system '{key}' readable type '{readableType}' is not a registered component.");
             if (writableType == readableType)
                 throw new ArgumentException($"Update system '{key}' must use distinct writable and readable components.");
             return new EcsUpdate { Key = key, Method = method, Writable = writable, Readable = readable, TimeFirst = timeFirst };
@@ -348,7 +399,32 @@ namespace RustCS
             if (managedSize != expected || marshaledSize != expected)
                 throw new ArgumentException($"Component '{type.Name}' size mismatch: fields cover {expected} byte(s), CLR sizeof {managedSize}, marshaled size {marshaledSize}.");
             string descriptor = $"{schema}/{expected}/{offsets}";
-            return new EcsComponent(type, type.Name, descriptor, expected, CreateComponentWriter(type));
+            return new EcsComponent(type, type.Name, descriptor, expected, CreateComponentWriter(type), false);
+        }
+
+        private static EcsComponent CreateNativeEcsComponent(Type type)
+        {
+            if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsByRefLike || type.IsPointer
+                || type.IsGenericType || type.ContainsGenericParameters
+                || type.DeclaringType is { ContainsGenericParameters: true })
+                throw new ArgumentException($"Native component type '{type}' must be a non-generic, non-enum, non-ref-like value type.");
+            try
+            {
+                var create = typeof(Bridge).GetMethod(nameof(CreateNativeComponent), BindingFlags.NonPublic | BindingFlags.Static)
+                    ?? throw new InvalidOperationException("Missing native component factory.");
+                return (EcsComponent)create.MakeGenericMethod(type).Invoke(null, new object[] { type })!;
+            }
+            catch (TargetInvocationException error) when (error.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+                throw;
+            }
+        }
+
+        private static EcsComponent CreateNativeComponent<T>(Type type) where T : unmanaged
+        {
+            var (descriptor, size) = PodLayout<T>(type.Name, "native");
+            return new EcsComponent(type, type.Name, descriptor, size, ComponentWriter<T>(), true);
         }
 
         private static int ManagedSize(Type type) =>
@@ -374,28 +450,49 @@ namespace RustCS
             if (update.TimeFirst)
             {
                 var system = (TimeFirstSystem<W, R>)update.Method.CreateDelegate(typeof(TimeFirstSystem<W, R>));
-                invoke = (writable, readable, count, dt) =>
-                    system(new Time(dt), CreateQuery<W, R>(writable, readable, count));
+                invoke = (writable, readable, count, dt, entities) =>
+                    InvokeEcsUpdate(plugin, () => system(new Time(dt), CreateQuery<W, R>(writable, readable, count, entities)));
             }
             else
             {
                 var system = (QueryFirstSystem<W, R>)update.Method.CreateDelegate(typeof(QueryFirstSystem<W, R>));
-                invoke = (writable, readable, count, dt) =>
-                    system(CreateQuery<W, R>(writable, readable, count), new Time(dt));
+                invoke = (writable, readable, count, dt, entities) =>
+                    InvokeEcsUpdate(plugin, () => system(CreateQuery<W, R>(writable, readable, count, entities), new Time(dt)));
             }
             plugin.BatchExports.Add(update.Key,
                 new BatchExport(invoke, update.Writable.Descriptor, update.Readable.Descriptor,
                     update.Writable.Size, update.Readable.Size));
         }
 
-        private static Query<Write<W>, Read<R>> CreateQuery<W, R>(void* writable, void* readable, int count)
+        private static void InvokeEcsUpdate(Plugin plugin, Action callback)
+        {
+            var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
+            var collector = new CommandCollector(ecs.Components);
+            commandCollector = collector;
+            try
+            {
+                callback();
+                if (collector.Commands.Count == 0) return;
+                using var stream = new MemoryStream();
+                using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
+                {
+                    writer.Write(collector.Commands.Count);
+                    foreach (byte[] command in collector.Commands) writer.Write(command);
+                }
+                EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+            }
+            finally { commandCollector = null; }
+        }
+
+        private static Query<Write<W>, Read<R>> CreateQuery<W, R>(void* writable, void* readable, int count, ulong* entities)
             where W : unmanaged where R : unmanaged
         {
             var writableSpan = new Span<W>(writable, count);
             var readableSpan = new ReadOnlySpan<R>(readable, count);
+            var entitySpan = entities == null ? default : new ReadOnlySpan<ulong>(entities, count);
             return new Query<Write<W>, Read<R>>(
                 MemoryMarshal.AsBytes(writableSpan), MemoryMarshal.AsBytes(readableSpan),
-                count, typeof(W), typeof(R));
+                entitySpan, count, typeof(W), typeof(R));
         }
 
         private static void EmitEcsManifest(Plugin plugin)
@@ -428,30 +525,102 @@ namespace RustCS
 
         internal static void EcsSpawn(object[] components)
         {
-            var collector = spawnCollector ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup.");
+            if (commandCollector is { } commands)
+            {
+                commands.Commands.Add(EncodeCommand(writer =>
+                {
+                    writer.Write((byte)1);
+                    writer.Write(EncodeEntity(components, commands.Components, "Spawn"));
+                }));
+                return;
+            }
+            var collector = spawnCollector
+                ?? throw new InvalidOperationException("Commands.Spawn is only allowed during startup or an ECS update system.");
+            collector.Entities.Add(EncodeEntity(components, collector.Components, "Spawn"));
+        }
+
+        internal static void EcsDespawn(Entity entity)
+        {
+            var collector = RequireUpdateCommands("Despawn");
+            ulong id = EntityId(entity, "Despawn");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)2);
+                writer.Write(id);
+            }));
+        }
+
+        internal static void EcsInsert(Entity entity, object[] components)
+        {
+            var collector = RequireUpdateCommands("Insert");
+            ulong id = EntityId(entity, "Insert");
+            byte[] record = EncodeEntity(components, collector.Components, "Insert");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)3);
+                writer.Write(id);
+                writer.Write(record);
+            }));
+        }
+
+        internal static void EcsRemove<T>(Entity entity)
+        {
+            var collector = RequireUpdateCommands("Remove");
+            ulong id = EntityId(entity, "Remove");
+            var type = typeof(T);
+            if (!collector.Components.TryGetValue(type, out var component))
+                throw new ArgumentException($"Type '{type}' is not a registered component.");
+            collector.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)4);
+                writer.Write(id);
+                ScriptHost.WriteString(writer, component.Name);
+            }));
+        }
+
+        private static CommandCollector RequireUpdateCommands(string command) =>
+            commandCollector ?? throw new InvalidOperationException($"Commands.{command} is only allowed during an ECS update system.");
+
+        private static ulong EntityId(Entity entity, string command)
+        {
+            ulong id = entity.Id;
+            if (id == 0)
+                throw new ArgumentException($"Commands.{command} requires a valid entity handle.", nameof(entity));
+            return id;
+        }
+
+        private static byte[] EncodeCommand(Action<BinaryWriter> write)
+        {
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true)) write(writer);
+            return stream.ToArray();
+        }
+
+        private static byte[] EncodeEntity(object[] components, Dictionary<Type, EcsComponent> known, string command)
+        {
             if (components == null) throw new ArgumentNullException(nameof(components));
             if (components.Length == 0)
-                throw new ArgumentException("Spawn requires at least one component.", nameof(components));
-            using var entity = new MemoryStream();
-            using (var writer = new BinaryWriter(entity, ScriptHost.Utf8, leaveOpen: true))
+                throw new ArgumentException($"{command} requires at least one component.", nameof(components));
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
             {
                 writer.Write(components.Length);
                 var seen = new HashSet<Type>();
                 foreach (object? item in components)
                 {
                     if (item == null)
-                        throw new ArgumentException("Spawned components must not be null.", nameof(components));
+                        throw new ArgumentException($"{command}ed components must not be null.", nameof(components));
                     var type = item.GetType();
-                    if (!collector.Components.TryGetValue(type, out var component))
-                        throw new ArgumentException($"Type '{type}' is not a registered [Component].", nameof(components));
+                    if (!known.TryGetValue(type, out var component))
+                        throw new ArgumentException($"Type '{type}' is not a registered component.", nameof(components));
                     if (!seen.Add(type))
                         throw new ArgumentException($"Duplicate component '{component.Name}' in one entity.", nameof(components));
                     ScriptHost.WriteString(writer, component.Name);
                     writer.Write(component.Size);
-                    component.Write(entity, item);
+                    component.Write(stream, item);
                 }
             }
-            collector.Entities.Add(entity.ToArray());
+            return stream.ToArray();
         }
     }
 }

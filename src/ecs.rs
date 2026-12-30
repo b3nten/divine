@@ -11,6 +11,16 @@ pub struct DynamicBatch {
 }
 
 impl CSharp {
+    /// Expose a POD as a native column to ECS discovery. The owning backend
+    /// must check this exact descriptor before binding a real component ID.
+    pub fn register_ecs_pod<T: crate::CSharpPod>(&mut self) -> Result<String, Error> {
+        self.register_pod::<T>()?;
+        let descriptor = self.registry.pod_descriptor::<T>()?.to_owned();
+        self.registry.native_pods.insert(T::NAME);
+        self.enable_ecs();
+        Ok(descriptor)
+    }
+
     /// Generate the script entry point for `[Component]` and `[System]` discovery.
     /// In this mode scripts contain declarations, not top-level statements.
     pub fn enable_ecs(&mut self) {
@@ -84,6 +94,39 @@ impl Plugin {
         Ok(DynamicBatch { payload })
     }
 
+    /// Run a dynamic ECS batch with one generation-aware entity token per
+    /// row and return owned command bytes. No structural change occurs here.
+    ///
+    /// # Safety
+    /// The same contract as [`Self::call_dynamic_batch`] applies, for exactly
+    /// `entities.len()` rows. No pointers, including entity data, may escape.
+    pub unsafe fn call_ecs_batch(
+        &mut self,
+        batch: &DynamicBatch,
+        write: *mut u8,
+        read: *const u8,
+        entities: &[u64],
+        dt: f32,
+    ) -> Result<Vec<u8>, Error> {
+        let count =
+            i32::try_from(entities.len()).map_err(|_| Error::new("too many rows for ECS batch"))?;
+        // SAFETY: the caller supplies the matching columns; entities lives
+        // through dispatch and is only used for synchronous read-only access.
+        let out = unsafe {
+            host::dynamic_batch(
+                &self.host.registry,
+                self.instance.id,
+                &batch.payload,
+                dt,
+                (write, read),
+                count,
+                entities.as_ptr(),
+            )
+        }?;
+        self.instance.logs = out.logs;
+        Ok(out.result)
+    }
+
     /// Invoke a runtime-defined component system, synchronously.
     ///
     /// # Safety
@@ -108,9 +151,9 @@ impl Plugin {
                 self.instance.id,
                 &batch.payload,
                 dt,
-                write,
-                read,
+                (write, read),
                 count,
+                std::ptr::null(),
             )
         }?;
         self.instance.logs = out.logs;

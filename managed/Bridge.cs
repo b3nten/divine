@@ -127,7 +127,7 @@ public abstract class RustObject
     public static bool operator !=(RustObject? left, RustObject? right) => !object.Equals(left, right);
 }
 
-// Native contract: managed/ABI.md, managed/interop.md and managed/ecs.md. Rust serializes calls.
+// Native contract: managed/ABI.md, managed/interop.md, managed/ecs.md and managed/mixed.md. Rust serializes calls.
 public static unsafe partial class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
@@ -147,7 +147,7 @@ public static unsafe partial class Bridge
     }
     private sealed record Export(Delegate Callback, ValueSpec Return, ValueSpec[] Args);
     private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize);
-    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt);
+    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt, ulong* entities);
     // Keep CLR type references scoped to their plugin or the current call.
     private readonly record struct ValueSpec(byte Tag, string? Schema, Type ClrType);
     private readonly record struct WireType(byte Tag, string? Schema)
@@ -205,7 +205,7 @@ public static unsafe partial class Bridge
             throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
         var (writable, writableSize) = PodLayout<W>(name, "writable");
         var (readable, readableSize) = PodLayout<R>(name, "readable");
-        BatchInvoker invoke = (writablePtr, readablePtr, count, dt) => callback(
+        BatchInvoker invoke = (writablePtr, readablePtr, count, dt, _) => callback(
             new Span<W>(writablePtr, count), new ReadOnlySpan<R>(readablePtr, count), dt);
         plugin.BatchExports.Add(name, new BatchExport(invoke, writable, readable, writableSize, readableSize));
     }
@@ -378,10 +378,10 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV8(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV9(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
-        void* writable, void* readable, int count)
+        void* writable, void* readable, int count, ulong* entities)
     {
         if (active)
         {
@@ -410,7 +410,7 @@ public static unsafe partial class Bridge
                     InvokeExport(GetPlugin(id), payload, len);
                     return 0;
                 case 7:
-                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count);
+                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count, entities);
                     return 0;
                 case 8:
                     // Check the named batch signature without invoking its handler.
@@ -451,13 +451,13 @@ public static unsafe partial class Bridge
         }
         EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
     }
-    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count)
+    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count, ulong* entities)
     {
         var export = DecodeBatch(plugin, payload, len);
         if (count < 0) throw new ArgumentException($"Batch element count must not be negative: {count}.");
         CheckBuffer(writable, count, export.WritableSize, "writable");
         CheckBuffer(readable, count, export.ReadableSize, "readable");
-        export.Invoke(writable, readable, count, dt);
+        export.Invoke(writable, readable, count, dt, entities);
     }
     private static void CheckBuffer(void* buffer, int count, int size, string column)
     {

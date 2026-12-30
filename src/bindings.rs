@@ -226,6 +226,9 @@ fn render(registry: &Registry, runtime: bool) -> String {
         if ty.object {
             render_object(&mut out, registry, ty, runtime);
         } else {
+            if runtime && registry.native_pods.contains(ty.name) {
+                out.push_str("    [global::RustCS.Ecs.NativeComponent]\n");
+            }
             render_struct(&mut out, ty, runtime);
         }
     }
