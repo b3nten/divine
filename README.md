@@ -499,6 +499,25 @@ Use `SharedString` for labels, keys and other reusable text in shared records. F
 
 Rust can use `rust_cs::StringId` in a POD, host function or typed field accessor. Call `world.resource::<ScriptValues>().intern("Pilot")?` to get an ID and `.resolve(id)?` to get an `Arc<str>`. Standalone plugins expose the same store via `plugin.shared_values()`. Each distinct string stays interned until the last owner of that plugin's store drops, including across compatible reloads. Avoid interning unbounded streams of unique text. Ordinary by-value functions can still pass owned strings.
 
+### Asset handles
+
+Enable the `rust-cs-bevy` feature `assets` (also enabled by `graphics`). Register a lookup function per asset type and supply the Bevy handles from Rust.
+
+```rust
+let mut builder = DynamicPlugin::builder(CSharp::new());
+let textures = builder.register_assets::<Image>("texture")?;
+textures.insert("pilot", asset_server.load("pilot.png"))?;
+app.insert_resource(textures.clone());
+```
+
+```csharp
+[Component] public struct Avatar { public AssetHandle Portrait; }
+// Inside a startup system
+Commands.Spawn(new Avatar { Portrait = Host.Texture("pilot") });
+```
+
+A missing name gives an empty handle (`.IsEmpty`). Read `rust_cs::AssetId` from the shared field and call `textures.resolve(id)` for an `Option<Handle<Image>>`. The registry keeps strong handles alive across script reloads. Rebinding a name updates existing references. Removing a name permanently invalidates its key. C# uses one opaque handle type for all assets. Rust checks the originating registry on resolution. Bevy manages loading and readiness.
+
 ### Enums
 
 C# components, resources, messages and events accept enums with any standard C# integer backing type, including `[System.Flags]` combinations.
@@ -678,7 +697,7 @@ app.update();
 
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates shared layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` [shared strings](#shared-strings), [enums](#enums) or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
+- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` [shared strings](#shared-strings), [asset handles](#asset-handles), [enums](#enums) or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.

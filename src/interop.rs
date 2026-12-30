@@ -544,20 +544,27 @@ impl Wire for () {
 // `()` is a return value only; it deliberately does not implement `Arg`.
 impl Ret for () {}
 
-impl Wire for crate::StringId {
-    const TAG: u8 = b't';
-    const CSHARP: &'static str = "Ecs.SharedString";
+macro_rules! shared_token {
+    ($ty:path, $tag:literal, $name:literal) => {
+        impl Wire for $ty {
+            const TAG: u8 = $tag;
+            const CSHARP: &'static str = $name;
 
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.0.write(out)
-    }
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+                self.0.write(out)
+            }
 
-    fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
-        u64::read(cursor).map(Self)
-    }
+            fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
+                u64::read(cursor).map(Self)
+            }
+        }
+        impl Arg for $ty {}
+        impl Ret for $ty {}
+    };
 }
-impl Arg for crate::StringId {}
-impl Ret for crate::StringId {}
+
+shared_token!(crate::StringId, b't', "Ecs.SharedString");
+shared_token!(crate::AssetId, b'a', "Ecs.AssetHandle");
 
 impl Wire for crate::EntityId {
     const TAG: u8 = b'e';
@@ -719,6 +726,7 @@ fn mismatch(expected_tag: u8, expected: &str, actual_tag: u8) -> String {
 fn describe_tag(tag: u8) -> String {
     match tag {
         b'v' => "void ('v')".into(),
+        b'a' => "AssetHandle ('a')".into(),
         b't' => "SharedString ('t')".into(),
         b'e' => "Entity ('e')".into(),
         b'b' => "bool ('b')".into(),
@@ -737,7 +745,7 @@ fn describe_tag(tag: u8) -> String {
     }
 }
 
-const RETURN_TAGS: &[u8] = b"vbiulLfdsetS";
+const RETURN_TAGS: &[u8] = b"vbiulLfdsetaS";
 
 fn is_return_tag(tag: u8) -> bool {
     RETURN_TAGS.contains(&tag)

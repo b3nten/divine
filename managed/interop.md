@@ -15,3 +15,5 @@ Both sides check all tags, arity and expected result **before** invoking user co
 ### Shared values
 
 Tag `t` carries a little-endian u64 interned string ID. Shared storage requests use a reserved i32 name length of -1 and a one-byte operation. Op 1 consumes the remaining bytes as UTF-8 and returns the ID. Op 2 consumes exactly one ID and returns i32-length-prefixed UTF-8. Errors use the normal callback error path. Nonzero IDs are unique across stores and only resolve in their originating store.
+
+Tag `a` carries a little-endian u64 host asset key. Zero means no asset. The host resolves keys in a typed registry and owns the underlying handles.

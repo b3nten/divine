@@ -115,7 +115,7 @@ public static unsafe partial class Bridge
             {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
                 if (tag == TagBool) value.Booleans.Add(0);
-                value.AllowsPadding = tag is TagEntity or TagSharedString;
+                value.AllowsPadding = tag is TagEntity or TagSharedString or TagAsset;
             }
             else if (!native && field.FieldType.IsEnum)
                 value = EnumLayout(field.FieldType, path);

@@ -451,3 +451,54 @@ static class Game {
     assert!(report.reloaded && report.errors.is_empty(), "{report:?}");
     assert_eq!(report.logs, ["hello pilot"]);
 }
+
+#[cfg(feature = "assets")]
+#[test]
+fn asset_handles_resolve_only_in_their_registry_and_survive_reload() {
+    use bevy_asset::{Assets, LoadedFolder};
+    use rust_cs::AssetId;
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    let folders = builder.register_assets::<LoadedFolder>("folder").unwrap();
+    let other = builder.register_assets::<LoadedFolder>("other").unwrap();
+    let mut assets = Assets::default();
+    let first = assets.add(LoadedFolder { handles: vec![] });
+    let key = folders.insert("level", first.clone()).unwrap();
+    other.insert("level", first.clone()).unwrap();
+    assert!(other.resolve(key).is_none());
+    let source = r#"using RustCS; using RustCS.Ecs;
+[Resource] struct Scene { public AssetHandle Folder; }
+static class Game {
+    [System(Schedule.Startup)] static void Init() {
+        Commands.InsertResource(new Scene { Folder = Host.Folder("level") });
+    }
+    [System(Schedule.Update)] static void Check(Res<Scene> scene) {
+        var folder = scene.Value.Folder;
+        if (folder.IsEmpty || folder != Host.Folder("level") ||
+            folder == Host.Other("level") || !Host.Folder("missing").IsEmpty)
+            throw new System.Exception("invalid handle");
+        Host.Log("OK");
+    }
+}"#;
+    let (dir, mut app) = install(builder, source);
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["OK"], "{report:?}");
+    let id = world
+        .resource::<ScriptResources>()
+        .read::<AssetId>(world, "Scene", "Folder")
+        .unwrap();
+    assert_eq!(id, key);
+    assert_eq!(folders.resolve(id), Some(first.clone()));
+    let second = assets.add(LoadedFolder { handles: vec![] });
+    assert_eq!(folders.insert("level", second.clone()).unwrap(), id);
+    fs::write(dir.path().join("Game.cs"), source.replace("OK", "again")).unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.reloaded && report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.logs, ["again"]);
+    assert_eq!(folders.resolve(id), Some(second.clone()));
+    assert_eq!(folders.remove("level"), Some(second));
+    assert_ne!(folders.insert("level", first).unwrap(), id);
+    assert!(folders.resolve(id).is_none());
+}

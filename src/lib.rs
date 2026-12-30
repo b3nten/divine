@@ -17,7 +17,7 @@ mod value;
 
 pub use batch::{CSharpPod, PodBool};
 pub use rust_cs_derive::{CSharpObject, CSharpPod, CSharpType, csharp};
-pub use shared::{SharedValues, StringId};
+pub use shared::{AssetId, SharedValues, StringId};
 pub use store::{CSharpObject, Handle, ObjectStore};
 pub use value::CSharpType;
 

@@ -479,14 +479,14 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             let (tag, width) = match ty.as_bytes() {
                 [t @ b'b'] => (*t, 1),
                 [t @ (b'i' | b'u' | b'f')] => (*t, 4),
-                [t @ (b'l' | b'L' | b'd' | b'e' | b't')] => (*t, 8),
+                [t @ (b'l' | b'L' | b'd' | b'e' | b't' | b'a')] => (*t, 8),
                 [b'~' | b'^', ..] if !native => {
                     flexible = true;
                     enum_type(ty)?
                 }
                 _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
             };
-            flexible |= matches!(tag, b'b' | b'e' | b't');
+            flexible |= matches!(tag, b'b' | b'e' | b't' | b'a');
             *input = &rest[end..];
             (width, width, FieldKind::Scalar(tag))
         };

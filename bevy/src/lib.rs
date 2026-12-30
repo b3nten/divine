@@ -5,6 +5,10 @@
 //! stores a world pointer or mirrors an entity or component.
 extern crate self as rust_cs_bevy;
 
+#[cfg(feature = "assets")]
+mod assets;
+#[cfg(feature = "assets")]
+pub use assets::ScriptAssets;
 mod dynamic;
 mod events;
 mod input;

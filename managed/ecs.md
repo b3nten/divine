@@ -49,7 +49,7 @@ Boolean leaves use tag `b`, size and alignment 1, and bytes 0 or 1. Script-owned
 
 Entity fields use tag `e`, size and alignment 8. Only the bridge's `RustCS.Ecs.Entity` is recognized as this scalar. Rust uses a transparent `EntityId` over u64 for shared memory, including zero for an empty reference. Resolve a nonempty token with Bevy's fallible bit conversion and check the entity generation in the originating world. A token never grants a borrow.
 
-The leaf `t` stores an eight-byte StringId, with zero denoting empty text. Its backing store belongs to the plugin and survives assembly replacement.
+The leaf `a` stores an eight-byte opaque asset key. The leaf `t` stores an eight-byte StringId, with zero denoting empty text. Its backing store belongs to the plugin and survives assembly replacement.
 
 A script enum leaf is `~<backing>:<name>;Member=value;...`. Flags use `^` instead of `~`. Members are sorted by ordinal name and use canonical decimal values. The backing tags are `c/C` (signed/unsigned 8-bit), `h/H` (16-bit), `i/u` (32-bit) and `l/L` (64-bit). Rust validates widths, ranges and ordering and exposes only the underlying integers. Enum fields permit natural alignment in script-owned records.
 

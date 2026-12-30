@@ -1,5 +1,18 @@
 namespace RustCS.Ecs
 {
+    /// A host-owned asset key. The default value represents no asset.
+    public readonly struct AssetHandle : global::System.IEquatable<AssetHandle>
+    {
+        internal readonly ulong Id;
+        internal AssetHandle(ulong id) => Id = id;
+        public bool IsEmpty => Id == 0;
+        public bool Equals(AssetHandle other) => Id == other.Id;
+        public override bool Equals(object? other) => other is AssetHandle asset && Equals(asset);
+        public override int GetHashCode() => Id.GetHashCode();
+        public static bool operator ==(AssetHandle a, AssetHandle b) => a.Equals(b);
+        public static bool operator !=(AssetHandle a, AssetHandle b) => !a.Equals(b);
+    }
+
     /// An interned UTF-8 string. The default token represents empty text.
     public readonly struct SharedString : global::System.IEquatable<SharedString>
     {

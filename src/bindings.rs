@@ -51,6 +51,14 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
         b'b' | b'i' | b'u' | b'l' | b'L' | b'f' | b'd' => {
             writeln!(out, "            writer.Write(this.{});", field.name).unwrap();
         }
+        b'a' => {
+            writeln!(
+                out,
+                "            {SH}.WriteAssetHandle(writer, this.{});",
+                field.name
+            )
+            .unwrap();
+        }
         b't' => {
             writeln!(
                 out,
@@ -89,6 +97,7 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
 
 fn read_field(out: &mut String, field: &Field) {
     let value = match field.ty.tag {
+        b'a' => format!("{SH}.ReadAssetHandle(reader)"),
         b't' => format!("{SH}.ReadSharedString(reader)"),
         b'e' => format!("{SH}.ReadEntity(reader)"),
         b'b' => format!("{SH}.ReadBool(reader)"),

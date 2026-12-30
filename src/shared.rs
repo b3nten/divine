@@ -15,6 +15,19 @@ use std::{
 pub struct StringId(pub(crate) u64);
 impl crate::batch::PodField for StringId {}
 
+/// Opaque key into a host-owned asset registry. Zero is the empty handle.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AssetId(pub(crate) u64);
+impl crate::batch::PodField for AssetId {}
+
+impl AssetId {
+    /// Allocate a new nonzero key. The host owns the associated asset.
+    pub fn allocate() -> Result<Self, Error> {
+        allocate().map(Self)
+    }
+}
+
 /// A plugin's shared data. Clones share ownership across compatible reloads.
 /// No pointers or collectible CLR objects are stored in this registry.
 #[derive(Clone, Default)]

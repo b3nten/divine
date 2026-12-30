@@ -5,9 +5,11 @@ edition = "2024"
 
 [features]
 # Optional windowed demo and Bevy clock integration.
-graphics = ["dep:bevy"]
+graphics = ["dep:bevy", "assets"]
+assets = ["dep:bevy_asset"]
 
 [dependencies]
+bevy_asset = { version = "0.20.1", default-features = false, optional = true }
 bevy = { version = "0.20.1", optional = true, default-features = false, features = [
     "std", "async_executor", "bevy_asset", "bevy_color", "bevy_window", "bevy_winit",
     "bevy_camera", "bevy_render", "bevy_core_pipeline", "bevy_sprite", "bevy_sprite_render",
