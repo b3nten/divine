@@ -208,9 +208,68 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 
 Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks equivalent results for native Rust, per-row `Plugin::call` and one `call_batch` on the same input. It reports median nanoseconds per row after warmup, excluding startup and input setup. Multiply by the entity count to get the time for one full update. These are repeated updates of contiguous arrays, **not** a frame-time prediction: no ECS query, gathering, change tracking, scheduling or rendering is included.
 
-## Headless Bevy integration
+## Bevy integration
 
-`rust-cs-bevy` is a separate workspace crate using `bevy_app` and `bevy_ecs` 0.20.1 without the renderer. The core `rust-cs` library doesn't depend on Bevy.
+`rust-cs-bevy` uses `bevy_app`, `bevy_ecs` and `bevy_transform` 0.20.1. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
+
+### Starfall: a playable mixed-component example
+
+```sh
+cargo run -p rust-cs-bevy --example starfall --features graphics
+cargo run -p rust-cs-bevy --example starfall --features graphics -- --watch
+cargo run -p rust-cs-bevy --example starfall -- --generate
+cargo run -p rust-cs-bevy --example starfall
+```
+
+Move with **A/D** or **←/→**, catch gold, avoid pink. **Space** restarts after game over. The last command runs 600 simulated frames without the renderer. Use `--features graphics -- --headless` to also exercise sprite creation and transform propagation without opening a window. The demo uses solid-color Bevy sprites and no external assets.
+
+[Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides the input axis, restart key, frame time, window title and a `Visual` component for drawing. Watch-mode edits reset C# statics (including score) but keep existing entities.
+
+### Mixing Bevy and script components
+
+```rust
+let mut builder = rust_cs_bevy::DynamicPlugin::builder(rust_cs::CSharp::new());
+builder.register_transform()?;          // real Bevy Transform, translation adapter
+builder.register_native::<Visual>()?;   // your #[repr(C)] Component + CSharpPod
+// builder.generate_project("scripts")?;  // optional, before load
+// SAFETY: trusted code and future edits must respect the two span borrows.
+let game = unsafe { builder.load("scripts")? };
+app.add_plugins(game);
+```
+
+```csharp
+using RustCS;       // generated Transform, Visual and Host
+using RustCS.Ecs;   // attributes, queries, entity tokens and commands
+
+[Component] public struct Velocity { public float X; public float Y; }
+
+public static class Gameplay
+{
+    [System(Schedule.Startup)]
+    public static void Setup() => Commands.Spawn(new Transform(), new Velocity { X = 5 });
+
+    [System(Schedule.Update)]
+    public static void Move(Query<Write<Transform>, Read<Velocity>> query, Time time)
+    {
+        foreach (var batch in query.Batches())
+        {
+            var p = batch.Write<Transform>();
+            var v = batch.Read<Velocity>();
+            for (int i = 0; i < batch.Length; i++)
+            {
+                p[i].X += v[i].X * time.DeltaSeconds;
+                p[i].Y += v[i].Y * time.DeltaSeconds;
+                if (p[i].X > 100) Commands.Despawn(batch.Entity(i));
+            }
+        }
+    }
+}
+```
+
+- `register_native::<T>()` requires a mutable table-stored `Component + CSharpPod`. It uses Bevy's actual ID and column, not a copy. Same-name declarations, unbound native schemas and incompatible layouts are rejected. Do **not** redeclare native types in C#.
+- `register_transform()` stages **local translation only** as `X/Y/Z` in a reusable buffer. It never casts Bevy's memory layout. Writes, including those before a throw, are applied back to the original transforms, preserving rotation and scale. Newly spawned transforms use Bevy defaults for those fields. `GlobalTransform` propagation requires the usual Bevy transform plugin.
+- `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
+- Commands flush in issue order **after all dynamic systems finish**, so no tables move while a script is borrowing them. A failing update discards the frame's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
 ### C#-declared components and automatic systems
 
@@ -237,10 +296,10 @@ app.update();
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
 - Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
-- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Spawn is startup-only. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
-- `[System(Schedule.Update)]` takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. Both types must be different script components. The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
+- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Only `Spawn` is available during startup; all four commands are available during dynamic updates. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
+- `[System(Schedule.Update)]` takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. The two types must be distinct, registered columns (script-defined or explicitly bound native types). The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
 - This first dynamic adapter uses **one exclusive system** in `CSharpUpdate` per app, with methods in ordinal fully qualified name order. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
-- Dynamic IDs are independent of native Rust component types, even when names match. Mixed native/script query pairs, runtime structural commands and schema migration aren't supported yet. See [the dynamic protocol](managed/ecs.md).
+- Script-only components get their own IDs. Native bindings require the builder above; matching names never bind automatically. Schema migration isn't supported. See [the dynamic protocol](managed/ecs.md).
 
 ### Rust-declared components and explicit batch exports
 

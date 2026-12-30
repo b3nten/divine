@@ -3,7 +3,16 @@ name = "rust-cs-bevy"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Optional windowed demo and Bevy clock integration.
+graphics = ["dep:bevy"]
+
 [dependencies]
+bevy = { version = "0.20.1", optional = true, default-features = false, features = [
+    "std", "async_executor", "bevy_asset", "bevy_color", "bevy_window", "bevy_winit",
+    "bevy_camera", "bevy_render", "bevy_core_pipeline", "bevy_sprite", "bevy_sprite_render",
+    "keyboard", "x11",
+] }
 rust-cs = { path = ".." }
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }

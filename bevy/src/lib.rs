@@ -26,6 +26,13 @@ impl Default for ScriptDelta {
     }
 }
 
+/// Copy Bevy's virtual time step into scripts. With `DefaultPlugins`, order
+/// this system `.before(CSharpUpdate)` to respect Bevy pause and time scaling.
+#[cfg(feature = "graphics")]
+pub fn sync_script_delta(clock: Res<bevy::prelude::Time>, mut delta: ResMut<ScriptDelta>) {
+    delta.0 = clock.delta_secs();
+}
+
 /// Order other Bevy systems before or after C# batch processing.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CSharpUpdate;
