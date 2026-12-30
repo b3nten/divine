@@ -103,6 +103,14 @@ public abstract class RustObject
 {
     internal readonly ulong key;
     protected RustObject(ulong key) => this.key = key;
+
+    // Each crossing may construct a fresh wrapper. Compare the Rust identity,
+    // not the CLR allocation, without keeping a global proxy cache alive.
+    public sealed override bool Equals(object? obj) =>
+        obj is RustObject other && other.GetType() == GetType() && other.key == key;
+    public sealed override int GetHashCode() => HashCode.Combine(GetType(), key);
+    public static bool operator ==(RustObject? left, RustObject? right) => object.Equals(left, right);
+    public static bool operator !=(RustObject? left, RustObject? right) => !object.Equals(left, right);
 }
 
 // Native contract: managed/ABI.md and managed/interop.md. Rust serializes calls.

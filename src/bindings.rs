@@ -168,11 +168,11 @@ fn render_method(out: &mut String, sig: &Signature, instance: bool, runtime: boo
 fn render_object(out: &mut String, registry: &Registry, ty: &ValueType, runtime: bool) {
     let name = ty.name;
     if runtime {
-        writeln!(out, "\n    [global::RustCS.RustValueAttribute(\"@{name}\")]\n    public sealed class {name} : global::RustCS.RustObject\n    {{\n        internal {name}(ulong key) : base(key) {{ }}").unwrap();
+        writeln!(out, "\n    [global::RustCS.RustValueAttribute(\"@{name}\")]\n    public sealed class {name} : global::RustCS.RustObject\n    {{\n        private {name}(ulong key) : base(key) {{ }}").unwrap();
     } else {
         writeln!(
             out,
-            "\n    public sealed class {name}\n    {{\n        internal {name}(ulong key) {{ }}"
+            "\n    public sealed class {name}\n    {{\n        private {name}(ulong key) {{ }}"
         )
         .unwrap();
     }

@@ -62,6 +62,8 @@ fn aliases_mutate_rust_and_survive_plugin_reload() {
             return cached.Stats();
         });
         Host.Export("pass", (Player other) => cached.Pass(other));
+        Host.Export("same", (Player other) => cached == other && cached.Equals(other)
+            && cached.GetHashCode() == other.GetHashCode());
         Host.Export("alive", () => cached.IsAlive());
         Host.Export("reset", (Stats stats) => { cached.Reset(stats, "!", 5); });
     "#;
@@ -83,6 +85,8 @@ fn aliases_mutate_rust_and_survive_plugin_reload() {
     );
     assert_eq!(players.with(player, |p| p.health).unwrap(), 75);
     let other = players.insert(Player::new(1)).unwrap();
+    assert!(plugin.call::<bool>("same", (player,)).unwrap());
+    assert!(!plugin.call::<bool>("same", (other,)).unwrap());
     assert_eq!(
         plugin.call::<Handle<Player>>("pass", (other,)).unwrap(),
         other
