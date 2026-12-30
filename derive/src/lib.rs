@@ -1,9 +1,34 @@
 //! Derive macro for `rust_cs::CSharpType`.
 
+mod objects;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{Data, DeriveInput, Error, Fields, Result, spanned::Spanned};
+
+/// Name a Rust-owned type for use with `#[csharp]` and `ObjectStore`.
+#[proc_macro_derive(CSharpObject)]
+pub fn derive_csharp_object(input: TokenStream) -> TokenStream {
+    syn::parse(input)
+        .and_then(objects::derive)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Expose the public instance methods of one inherent impl to C#.
+#[proc_macro_attribute]
+pub fn csharp(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return Error::new(Span::call_site(), "#[csharp] takes no arguments")
+            .into_compile_error()
+            .into();
+    }
+    syn::parse(item)
+        .and_then(objects::methods)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
 
 /// Derives `rust_cs::CSharpType` for a named, non-generic struct with public
 /// fields. ASCII `lower_snake_case` fields map to PascalCase C# fields.
@@ -49,7 +74,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
         push(err(sp, message));
     } else if matches!(
         type_name,
-        "Host" | "ScriptHost" | "Bridge" | "IRustValue" | "RustValueAttribute"
+        "Host" | "ScriptHost" | "Bridge" | "IRustValue" | "RustValueAttribute" | "RustObject"
     ) {
         let message = format!("C# type name `{type_name}` is reserved by rust-cs");
         push(err(sp, message));
