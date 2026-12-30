@@ -1,0 +1,16 @@
+[package]
+name = "rust-cs-bevy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rust-cs = { path = ".." }
+bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bench]]
+name = "movement"
+harness = false
