@@ -112,9 +112,12 @@ pub(crate) struct Native {
     pub adapter: Option<Adapter>,
 }
 
+pub(crate) type Install = Box<dyn FnOnce(&mut bevy_app::App, &rust_cs::SharedValues) + Send + Sync>;
+
 /// Configure the native types that a particular dynamic script may query.
 pub struct DynamicBuilder {
     pub(crate) host: CSharp,
+    pub(crate) installers: Vec<Install>,
     pub(crate) native: BTreeMap<String, Native>,
     pub(crate) resources: BTreeMap<String, Native>,
 }
@@ -125,6 +128,7 @@ impl DynamicPlugin {
         host.enable_ecs();
         DynamicBuilder {
             host,
+            installers: Vec::new(),
             native: BTreeMap::new(),
             resources: BTreeMap::new(),
         }

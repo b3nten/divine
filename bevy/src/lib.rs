@@ -17,6 +17,8 @@ mod input;
 mod manifest;
 mod messages;
 mod native;
+#[cfg(feature = "ui")]
+mod ui;
 use bevy_app::{App, First, Plugin, Update};
 use bevy_ecs::{
     component::{Mutable, StorageType},

@@ -299,6 +299,7 @@ fn render(registry: &Registry, runtime: bool) -> String {
             concat!(include_str!("../managed/EcsStubs.cs"), "\n", include_str!("../managed/Input.cs"))
         });
     }
+    out.push_str(&registry.binding_source);
     out
 }
 

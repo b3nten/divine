@@ -110,6 +110,13 @@ impl CSharp {
         self.registry.register(name, f)
     }
 
+    /// Append trusted namespace or type declarations to runtime and editor bindings.
+    /// The complete source participates in compilation and reload fingerprints.
+    pub fn add_binding_source(&mut self, source: &str) {
+        self.registry.binding_source.push_str(source);
+        self.registry.binding_source.push('\n');
+    }
+
     /// Return the C# source that will be compiled alongside user scripts.
     pub fn bindings(&self) -> String {
         bindings::source(&self.registry)

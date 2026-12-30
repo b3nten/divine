@@ -12,11 +12,29 @@ use rust_cs::{AssetId, CSharpPod, Error, PodBool};
 
 #[repr(C)]
 #[derive(Copy, Clone, CSharpPod)]
-struct Color {
+pub(crate) struct Color {
     pub r: f32,
     pub g: f32,
     pub b: f32,
     pub a: f32,
+}
+
+impl From<NativeColor> for Color {
+    fn from(color: NativeColor) -> Self {
+        let c = color.to_srgba();
+        Self {
+            r: c.red,
+            g: c.green,
+            b: c.blue,
+            a: c.alpha,
+        }
+    }
+}
+
+impl From<Color> for NativeColor {
+    fn from(c: Color) -> Self {
+        Self::srgba(c.r, c.g, c.b, c.a)
+    }
 }
 
 #[repr(C)]
@@ -30,16 +48,10 @@ struct Sprite {
 
 impl Sprite {
     fn read(sprite: &NativeSprite, images: &ScriptAssets<Image>) -> Self {
-        let color = sprite.color.to_srgba();
         let size = sprite.custom_size.unwrap_or_default();
         Self {
             image: images.key_for(&sprite.image).unwrap_or_default(),
-            tint: Color {
-                r: color.red,
-                g: color.green,
-                b: color.blue,
-                a: color.alpha,
-            },
+            tint: sprite.color.into(),
             width: size.x,
             height: size.y,
         }
@@ -53,8 +65,7 @@ impl Sprite {
         } else if self.image == AssetId::default() && images.key_for(&sprite.image).is_some() {
             sprite.image = Default::default();
         }
-        let Color { r, g, b, a } = self.tint;
-        sprite.color = NativeColor::srgba(r, g, b, a);
+        sprite.color = self.tint.into();
         sprite.custom_size =
             (self.width > 0. && self.height > 0.).then(|| Vec2::new(self.width, self.height));
     }

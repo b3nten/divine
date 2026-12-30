@@ -261,6 +261,40 @@ Catch gold and avoid pink. Steer with **A/D**, **←/→**, a left mouse drag, t
 
 [Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides frame time, the window title and a `Visual` component for drawing. Starfall reads input and maps controls directly in C#. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
 
+### Bevy UI
+
+Enable `ui` and call `builder.register_ui()?` before loading C#. The feature includes graphics. Call `builder.register_graphics(server)?` too for a script-owned camera. The [counter menu](bevy/examples/menu/Game.cs) uses Bevy's native layout, text, picking and widget systems.
+
+```sh
+cargo run -p rust-cs-bevy --features ui --example menu
+cargo run -p rust-cs-bevy --features ui --example menu -- --headless
+cargo run -p rust-cs-bevy --features ui --example menu -- --generate
+```
+
+```csharp
+[System(Schedule.Startup)]
+static void Setup()
+{
+    Commands.Spawn(new Camera2d());
+    Commands.Spawn(new Prefab(new Node {
+        Width = Ui.Percent(100), Height = Ui.Percent(100),
+        Centered = true, Column = true, Gap = 16
+    }).WithChildren(Ui.Label("Ready", 28), Ui.Button("Play")));
+}
+
+[System(Schedule.Update)]
+static void StartGame(MessageReader<ButtonClick> clicks)
+{
+    foreach (var click in clicks.Read())
+        Host.Log($"Activated {click.Target}");
+}
+```
+
+- `Ui.Label` and `Ui.Button` return prefabs. Use `With` to attach gameplay data or customize components. Native button activations produce buffered `ButtonClick` messages with generation-aware targets. Use `Read<Hovered>` for hover state and `With<Pressed>` for held buttons.
+- `Node` exposes width, height, left and top via `Ui.Px`, `Ui.Percent` or default (auto). Gap and uniform padding use pixels. Flags control column layout, centering, absolute positioning and hiding.
+- `Text.Value` is a `SharedString` projected from Bevy's native string. Use `TextFont.Size` for pixels and `TextColor.Color` or `BackgroundColor.Color` for sRGBA. Consider automatic cleanup for changing labels.
+- Use Bevy's `DefaultPlugins` for rendering and pointer input. The headless example checks the widget activation path with three synthetic native events.
+
 ### Prefabs and entity hierarchies
 
 A `Prefab` is a reusable C# component tree. `With(component)` adds or replaces a root component. `WithChildren(...)` appends children in order. Both return new definitions.

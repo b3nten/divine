@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 # Optional windowed demo and Bevy clock integration.
 graphics = ["dep:bevy", "assets"]
+ui = ["graphics", "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_ui_widgets", "bevy/bevy_picking", "bevy/ui_picking", "bevy/default_font"]
 assets = ["dep:bevy_asset"]
 
 [dependencies]
@@ -36,3 +37,8 @@ harness = false
 name = "sprites"
 path = "examples/sprites/main.rs"
 required-features = ["graphics"]
+
+[[example]]
+name = "menu"
+path = "examples/menu/main.rs"
+required-features = ["ui"]

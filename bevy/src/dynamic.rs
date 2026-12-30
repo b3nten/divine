@@ -394,6 +394,7 @@ impl ScriptResources {
 }
 
 struct Loaded {
+    installers: Vec<crate::native::Install>,
     native_resources: BTreeMap<String, Native>,
     native: BTreeMap<String, Native>,
     script: rust_cs::Plugin,
@@ -453,6 +454,7 @@ impl DynamicBuilder {
         let startup = manifest.startup(&script.ecs_startup()?)?;
         self.validate_startup(&startup.spawns)?;
         Ok(DynamicPlugin(Mutex::new(Some(Loaded {
+            installers: self.installers,
             native: self.native,
             native_resources: self.resources,
             script,
@@ -487,6 +489,7 @@ impl DynamicPlugin {
 impl Plugin for DynamicPlugin {
     fn build(&self, app: &mut App) {
         let Loaded {
+            installers,
             native,
             native_resources,
             script,
@@ -507,6 +510,9 @@ impl Plugin for DynamicPlugin {
         if !messages.0.is_empty() {
             app.add_message::<ScriptMessage>()
                 .insert_resource(messages.clone());
+        }
+        for install in installers {
+            install(app, script.shared_values());
         }
         let world = app.world_mut();
         let components = ScriptComponents::register(world, manifest.components, native);
