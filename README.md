@@ -212,6 +212,38 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 `rust-cs-bevy` is a separate workspace crate using `bevy_app` and `bevy_ecs` 0.20.1 without the renderer. The core `rust-cs` library doesn't depend on Bevy.
 
+### C#-declared components and automatic systems
+
+```sh
+cargo run -p rust-cs-bevy --example regeneration
+cargo run -p rust-cs-bevy --example regeneration -- --watch
+cargo run -p rust-cs-bevy --example regeneration -- --generate
+```
+
+[Components.cs](bevy/examples/regeneration/Components.cs) is the **only** definition of `Health` and `Regeneration`. [Gameplay.cs](bevy/examples/regeneration/Gameplay.cs) spawns three entities, then updates the two with both components. [The Rust host](bevy/examples/regeneration/main.rs) reads the resulting Bevy components by name. With `--watch`, change the gain formula and save: entity IDs and health values persist. Changing a field or an update signature instead rejects the new assembly and leaves the old one running.
+
+```rust
+use bevy_app::App;
+use rust_cs::CSharp;
+use rust_cs_bevy::{DynamicPlugin, ScriptDelta};
+
+// SAFETY: the trusted scripts respect both span borrows, including on reload.
+let game = unsafe { DynamicPlugin::load(CSharp::new(), "bevy/examples/regeneration")? };
+let mut app = App::new();
+app.insert_resource(ScriptDelta(1.0)).add_plugins(game);
+app.update();
+```
+
+In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
+
+- Components are flat, non-generic structs with public `int`, `uint`, `long`, `ulong`, `float` or `double` fields. Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding. Don't use strings, properties, explicit packing or nested values.
+- `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Spawn is startup-only. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
+- `[System(Schedule.Update)]` takes a `Query<Write<W>, Read<R>>` and `Time`. Use `foreach (var batch in query.Batches())`, `batch.Write<W>()` and `batch.Read<R>()`. Each invocation covers one nonempty matching table. Both types must be different script components. The [borrow rules](managed/batches.md) apply. All dispatched writable rows are change-marked, including on an exception; there is no rollback.
+- This first dynamic adapter uses **one exclusive system** in `CSharpUpdate` per app, with methods in ordinal fully qualified name order. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read_f32` for inspecting float fields in Rust.
+- Dynamic IDs are independent of native Rust component types, even when names match. Mixed native/script query pairs, runtime structural commands and schema migration aren't supported yet. See [the dynamic protocol](managed/ecs.md).
+
+### Rust-declared components and explicit batch exports
+
 ```sh
 cargo run -p rust-cs-bevy --example movement
 cargo run -p rust-cs-bevy --example movement -- --watch
@@ -243,7 +275,7 @@ app.insert_resource(ScriptDelta(1.0 / 60.0))
 - Each `Update` runs `Host.OnUpdate` once, then a scheduled `Query<(&mut W, &R)>` passes one pair of borrowed slices per nonempty matching Bevy table. There is no staging world, manual tick manipulation or raw table access. The two types must be distinct and table-stored. Bevy's default filters still apply. A sparse default filter can make a query non-dense; this is reported rather than bypassed.
 - Bevy marks **all writable rows in a dispatched batch** changed, not just rows assigned by the script. Read-only columns and nonmatching rows aren't marked. If C# throws, writes remain visible, that script skips the rest of its tables and retries next frame.
 - `ScriptDelta` defaults to 1/60 second. To use a real clock, set it before `CSharpUpdate`. `ScriptReport` holds per-frame logs, errors, attempted rows and batches, and reload status, aggregated across plugins. Order observers `.after(CSharpUpdate)`. Each plugin has its own script instance. The shared report and runtime serialize script systems; no relative order between them is promised.
-- This first adapter uses Rust-declared POD components and one writable/readable pair per plugin. C#-only component declarations, arbitrary query signatures, automatic `[System]` discovery and direct access to non-POD Bevy types are not implemented.
+- Use this typed adapter for a pair of existing Rust POD components. It doesn't require an exclusive system. Use `DynamicPlugin` above for C#-only definitions.
 
 The [Bevy benchmark](bevy/benches/movement.rs) measures warmed, full headless `App::update` calls on 100,000 entities in one table and four tables. Both versions use contiguous queries and normal change tracking. It checks results and batch counts outside the timing window. Spawning, compilation, watching and rendering aren't timed.
 
@@ -276,6 +308,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. The Bevy adapter uses `Query::contiguous_iter_mut` for the latter.
+The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. Use those calls for control flow and the span path for bulk data. The typed Bevy adapter uses `Query::contiguous_iter_mut` for the latter. The dynamic adapter uses world-local component IDs and a dense runtime query under exclusive world access.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT and managed DLL input are not implemented here.
