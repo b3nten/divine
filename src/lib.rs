@@ -39,6 +39,13 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct Error(pub(crate) String);
 
+impl Error {
+    /// Create an error with a display message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -125,6 +132,7 @@ impl CSharp {
             payload,
             instance,
             watch: ReloadState::new(hash),
+            batches: Vec::new(),
         })
     }
 }
@@ -138,6 +146,8 @@ pub struct Plugin {
     payload: Vec<u8>,
     instance: Instance,
     watch: ReloadState,
+    // Batch signatures required by the host; checked on every replacement.
+    batches: Vec<batch::BatchContract>,
 }
 
 struct Instance {
@@ -206,7 +216,8 @@ impl Plugin {
         Ok(())
     }
 
-    /// Replace this instance only if compilation and initialization succeed.
+    /// Replace this instance only if compilation, initialization and any
+    /// [`Self::require_batch`] contracts succeed.
     /// Side effects outside the plugin (e.g. file writes) aren't rolled back.
     pub fn reload(&mut self) -> Result<(), Error> {
         let out = call(&self.host.registry, Op::Load, 0, &self.payload, 0.)?;
@@ -215,6 +226,10 @@ impl Plugin {
 
     fn install(&mut self, out: host::Outcome) -> Result<(), Error> {
         let (candidate, hash) = Instance::from_load(&self.host.registry, out)?;
+        if let Err(error) = self.validate_batches(candidate.id) {
+            let _ = call(&self.host.registry, Op::Release, candidate.id, &[], 0.);
+            return Err(error);
+        }
         self.watch.installed(hash);
         let old = std::mem::replace(&mut self.instance, candidate);
         let _ = call(&self.host.registry, Op::Release, old.id, &[], 0.);
@@ -229,9 +244,10 @@ impl Plugin {
     }
 
     /// Call at a frame boundary to opt into hot reloading. Returns `true` when
-    /// a replacement has started, `false` if nothing was applied. Compilation
-    /// and startup run synchronously. On error, keep updating the old plugin:
-    /// the same broken revision is not retried until another edit or `reload()`.
+    /// a replacement has started, `false` if nothing was applied. Compilation,
+    /// startup and required batch checks run synchronously. On error, keep
+    /// updating the old plugin: the same broken revision is not retried until
+    /// another edit or `reload()`.
     pub fn poll_reload(&mut self) -> Result<bool, Error> {
         let now = Instant::now();
         if !self.watch.due(now) {

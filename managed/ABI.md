@@ -1,10 +1,10 @@
-# Script bridge ABI v6
+# Script bridge ABI v7
 
-The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV6` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
+The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV7` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
 
 ```cs
 [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-public static unsafe long DispatchV6(int op, long id, byte* payload, int len, float dt, void* context,
+public static unsafe long DispatchV7(int op, long id, byte* payload, int len, float dt, void* context,
     delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
     delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
     void* writable, void* readable, int count)
@@ -21,6 +21,7 @@ All calls are synchronous. Rust serializes entry across the process; no same-thr
 | 5: probe | same payload as 1 | 0, kind 2 = 32-byte fingerprint only; no compile, startup or cache mutation |
 | 6: conditional load | expected 32-byte fingerprint followed by op 1 payload | like op 1 if snapshot matches, otherwise 0 with no result and no side effects |
 | 7: [batch](batches.md) | plugin ID, name and two layout descriptors, `dt`, two borrowed columns and row count | 0 after the synchronous span callback returns |
+| 8: check batch | plugin ID, name and two layout descriptors (same payload as 7) | 0 if the named batch export exists with exactly those descriptors; no callback invocation |
 
 Only op 7 uses the last three arguments. All other calls supply null pointers and zero. The host must keep both slices alive and uphold their Rust borrows until dispatch returns. An error does not roll back writes.
 
@@ -28,4 +29,4 @@ The fingerprint covers generated bindings, ordered source paths and decoded cont
 
 Rust owns `payload` for the call; `len` is its byte length, zero for 2 and 3. The opaque context belongs to Rust and is passed unchanged to `emit` and `invoke`. Both callbacks are synchronous and may run only on the calling thread during dispatch. `emit(context, kind, data, length)` borrows `length` bytes from .NET: 0 UTF-8 log, 1 UTF-8 error, 2 typed result. `invoke` calls back into the registry captured at load time; see [interop.md](interop.md) for byte format and reply lifetime.
 
-Reload is implemented in Rust: load a new candidate, replace only on success, then release the previous ID. It does not undo external effects of startup. The desktop backend uses collectible contexts, Roslyn and reflection. A future static backend can reuse registration and the typed protocol, but will need generated entry points in place of loading managed assemblies at runtime.
+Reload is implemented in Rust: load a new candidate, replace only on success, then release the previous ID. Required batch contracts are checked against the candidate with op 8 before replacing; a rejected candidate is released and the previous instance stays live. It does not undo external effects of startup. The desktop backend uses collectible contexts, Roslyn and reflection. A future static backend can reuse registration and the typed protocol, but will need generated entry points in place of loading managed assemblies at runtime.

@@ -376,7 +376,7 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV6(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV7(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
         void* writable, void* readable, int count)
@@ -409,6 +409,10 @@ public static unsafe class Bridge
                     return 0;
                 case 7:
                     InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count);
+                    return 0;
+                case 8:
+                    // Check the named batch signature without invoking its handler.
+                    DecodeBatch(GetPlugin(id), payload, len);
                     return 0;
                 case 5:
                     DecodeLoadPayload(payload, len, out var probePath, out var probeHost);

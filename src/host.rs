@@ -122,11 +122,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV6",
+            "load RustCS.Bridge.DispatchV7",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV6")).as_ptr(),
+                native(OsStr::new("DispatchV7")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -222,6 +222,7 @@ pub(crate) enum Op {
     Probe = 5,
     LoadIfCurrent = 6,
     Batch = 7,
+    ValidateBatch = 8,
 }
 
 thread_local! {
@@ -263,6 +264,12 @@ pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
         count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
     };
     dispatch(registry, Op::Batch, id, bytes, dt, columns)
+}
+
+// Checks that the loaded plugin has this named batch export with exactly these
+// descriptors. Does not invoke its handler.
+pub(crate) fn validate_batch(registry: &Registry, id: i64, bytes: &[u8]) -> Result<Outcome, Error> {
+    call(registry, Op::ValidateBatch, id, bytes, 0.)
 }
 
 fn dispatch(

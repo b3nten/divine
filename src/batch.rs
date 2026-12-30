@@ -65,7 +65,51 @@ impl PodLayout {
     }
 }
 
+// Keep the validated descriptor bytes so repeated Bevy table calls can reuse them.
+pub(crate) struct BatchContract {
+    name: String,
+    types: std::any::TypeId,
+    payload: Vec<u8>,
+}
+
+fn request_payload(name: &str, writable: &str, readable: &str) -> Result<Vec<u8>, Error> {
+    let mut payload = Vec::with_capacity(12 + name.len() + writable.len() + readable.len());
+    for text in [name, writable, readable] {
+        interop::write_string(&mut payload, text)?;
+    }
+    Ok(payload)
+}
+
 impl Plugin {
+    /// Validate that the loaded instance exports `name` as a batch with these
+    /// exact column types, without invoking its handler. The contract is
+    /// remembered and checked again before any manual or watched reload
+    /// replaces this instance. Validation runs even when there are no rows.
+    pub fn require_batch<W: CSharpPod, R: CSharpPod>(&mut self, name: &str) -> Result<(), Error> {
+        let registry = &self.host.registry;
+        let payload = request_payload(
+            name,
+            registry.pod_descriptor::<W>()?,
+            registry.pod_descriptor::<R>()?,
+        )?;
+        host::validate_batch(registry, self.instance.id, &payload)?;
+        if !self.batches.iter().any(|entry| entry.name == name) {
+            self.batches.push(BatchContract {
+                name: name.to_owned(),
+                types: std::any::TypeId::of::<(W, R)>(),
+                payload,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_batches(&self, id: i64) -> Result<(), Error> {
+        for contract in &self.batches {
+            host::validate_batch(&self.host.registry, id, &contract.payload)?;
+        }
+        Ok(())
+    }
+
     /// Call a synchronous `Host.ExportBatch` system on two equal-length columns.
     /// The data stays in Rust memory. An exception does **not** undo writes.
     ///
@@ -93,16 +137,26 @@ impl Plugin {
             return Err(Error("batch column exceeds i32::MAX bytes".into()));
         }
         let registry = &self.host.registry;
-        let w = registry.pod_descriptor::<W>()?;
-        let r = registry.pod_descriptor::<R>()?;
-        let mut payload = Vec::with_capacity(12 + name.len() + w.len() + r.len());
-        for text in [name, w, r] {
-            interop::write_string(&mut payload, text)?;
-        }
+        let request;
+        let payload = if let Some(contract) = self.batches.iter().find(|entry| entry.name == name) {
+            // Never use a cached schema for different Rust slices, even if both
+            // pairs have the same size and alignment.
+            if contract.types != std::any::TypeId::of::<(W, R)>() {
+                return Err(Error(format!("batch {name}: wrong column types")));
+            }
+            &contract.payload
+        } else {
+            request = request_payload(
+                name,
+                registry.pod_descriptor::<W>()?,
+                registry.pod_descriptor::<R>()?,
+            )?;
+            &request
+        };
         // SAFETY: sizes and lengths checked above, borrows live until return;
         // the caller guarantees the managed system respects these borrows.
         let out =
-            unsafe { host::batch(registry, self.instance.id, &payload, dt, writable, readable) }?;
+            unsafe { host::batch(registry, self.instance.id, payload, dt, writable, readable) }?;
         self.instance.logs = out.logs;
         Ok(())
     }
