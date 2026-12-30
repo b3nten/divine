@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -41,9 +42,16 @@ public static unsafe class Bridge
     private static readonly Dictionary<long, Plugin> Plugins = new();
     private static long nextId;
     private static MetadataReference[]? references;
+    private const int MaxCacheEntries = 16;
+    private const long MaxCacheBytes = 16L * 1024 * 1024;
+    private sealed record CacheEntry(byte[] Pe, byte[] Pdb);
+    private sealed record SourceFile(string Path, string Text);
+    private static readonly Dictionary<string, CacheEntry> Cache = new(StringComparer.Ordinal);
+    private static readonly Queue<string> CacheOrder = new();
+    private static long cacheBytes;
     [ThreadStatic] private static Plugin? starting;
     [ThreadStatic] private static void* ctx;
-    [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit;
+    [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emitFn;
     [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invokeFn;
     [ThreadStatic] private static bool active, emitting, invoking;
 
@@ -103,7 +111,7 @@ public static unsafe class Bridge
         byte returnTag = result == typeof(void) ? TagVoid
             : TagOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
         var fn = invokeFn;
-        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV2 call.");
+        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV3 call.");
         if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, Utf8, leaveOpen: true))
@@ -157,10 +165,10 @@ public static unsafe class Bridge
     }
     private static void EmitBytes(int kind, byte[] bytes, int length)
     {
-        if (emit == null) throw new InvalidOperationException("Host emit requires a host call.");
+        if (emitFn == null) throw new InvalidOperationException("Host emit requires a host call.");
         if (emitting) throw new InvalidOperationException("Re-entrant emit is not allowed.");
         emitting = true;
-        try { fixed (byte* data = bytes) emit(ctx, kind, data, length); }
+        try { fixed (byte* data = bytes) emitFn(ctx, kind, data, length); }
         finally { emitting = false; }
     }
     private static void ReportError(Exception error)
@@ -172,8 +180,8 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV2(int op, long id, byte* payload, int len, float dt, void* context,
-        delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> send,
+    public static long DispatchV3(int op, long id, byte* payload, int len, float dt, void* context,
+        delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
     {
         if (active)
@@ -183,14 +191,14 @@ public static unsafe class Bridge
         }
         active = true;
         starting = null;
-        ctx = context; emit = send; invokeFn = invoke;
+        ctx = context; emitFn = emit; invokeFn = invoke;
         try
         {
             switch (op)
             {
                 case 1:
                     DecodeLoadPayload(payload, len, out var path, out var hostSource);
-                    return Load(path, hostSource);
+                    return Load(path, hostSource, null);
                 case 2:
                     GetPlugin(id).Update?.Invoke(dt);
                     return 0;
@@ -202,12 +210,20 @@ public static unsafe class Bridge
                 case 4:
                     InvokeExport(GetPlugin(id), payload, len);
                     return 0;
+                case 5:
+                    DecodeLoadPayload(payload, len, out var probePath, out var probeHost);
+                    var probe = Snapshot(probePath, probeHost);
+                    EmitBytes(2, probe.Fingerprint, probe.Fingerprint.Length);
+                    return 0;
+                case 6:
+                    DecodeConditionalPayload(payload, len, out var expected, out var condPath, out var condHost);
+                    return Load(condPath, condHost, expected);
                 default:
                     throw new ArgumentException($"Unknown opcode: {op}");
             }
         }
         catch (Exception error) { ReportError(error); return -1; }
-        finally { starting = null; ctx = null; emit = null; invokeFn = null; active = false; }
+        finally { starting = null; ctx = null; emitFn = null; invokeFn = null; active = false; }
     }
     private static Plugin GetPlugin(long id) =>
         Plugins.TryGetValue(id, out var plugin) ? plugin : throw new ArgumentException($"Unknown plugin id: {id}.");
@@ -246,6 +262,13 @@ public static unsafe class Bridge
             hostSource = remaining == 0 ? "" : DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, remaining));
         }
         catch (EndOfStreamException) { throw new ArgumentException("Load payload: truncated."); }
+    }
+    private static void DecodeConditionalPayload(byte* payload, int len, out byte[] expected, out string path, out string hostSource)
+    {
+        if (payload == null) throw new ArgumentException("Payload pointer is null.");
+        if (len < 32) throw new ArgumentException("Conditional load payload: truncated fingerprint.");
+        expected = new ReadOnlySpan<byte>(payload, 32).ToArray();
+        DecodeLoadPayload(payload + 32, len - 32, out path, out hostSource);
     }
     private static CallRequest DecodeRequest(byte* payload, int len)
     {
@@ -385,36 +408,106 @@ public static unsafe class Bridge
             .Distinct(StringComparer.Ordinal).Select(path => MetadataReference.CreateFromFile(path)).ToArray();
     }
 
-    private static long Load(string path, string hostSource)
+    private static (SourceFile[] Files, byte[] Fingerprint) Snapshot(string path, string hostSource)
     {
-        var files = Sources(path).Order(StringComparer.Ordinal).ToArray();
-        if (files.Length == 0) throw new ArgumentException($"Found no .cs files in {path}");
-        var trees = new List<SyntaxTree> { CSharpSyntaxTree.ParseText(hostSource, path: "RustCS.Host.g.cs", encoding: Encoding.UTF8) };
-        trees.AddRange(files.Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file, encoding: Encoding.UTF8)));
-        var compilation = CSharpCompilation.Create("RustCS.Script", trees, references ??= References(),
-            new CSharpCompilationOptions(OutputKind.ConsoleApplication, optimizationLevel: OptimizationLevel.Release));
-        using var pe = new MemoryStream();
-        using var pdb = new MemoryStream();
-        var result = compilation.Emit(pe, pdb, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb));
-        if (!result.Success)
+        var files = Sources(path).Order(StringComparer.Ordinal)
+            .Select(file => new SourceFile(file, File.ReadAllText(file))).ToArray();
+        return (files, Fingerprint(hostSource, files));
+    }
+
+    private static byte[] Fingerprint(string hostSource, SourceFile[] files)
+    {
+        // Process-local key. Hash length-delimited UTF-16 spans directly; don't
+        // build a second copy of the entire source tree on every watch tick.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Append(string value)
         {
-            foreach (var d in result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)) Emit(1, d.Location.IsInSource ? d.ToString() : $"{path}: {d}");
-            return -1;
+            Span<byte> size = stackalloc byte[sizeof(int)];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(size, value.Length);
+            hash.AppendData(size);
+            hash.AppendData(MemoryMarshal.AsBytes(value.AsSpan()));
         }
-        // Check the source symbol; the compiler wraps Task-returning Main in a sync stub.
-        var main = compilation.GetEntryPoint(default)!;
-        if (main.IsAsync || !(main.ReturnsVoid || main.ReturnType.SpecialType == SpecialType.System_Int32))
-            throw new ArgumentException($"{path}: async entry points are not supported");
-        pe.Position = pdb.Position = 0;
+        Append(hostSource);
+        foreach (var file in files)
+        {
+            Append(file.Path);
+            Append(file.Text);
+        }
+        return hash.GetHashAndReset();
+    }
+
+    private static void CacheStore(string key, byte[] pe, byte[] pdb)
+    {
+        long size = (long)pe.Length + pdb.Length;
+        if (size > MaxCacheBytes) return;
+        while (Cache.Count >= MaxCacheEntries || cacheBytes + size > MaxCacheBytes)
+        {
+            string oldest = CacheOrder.Dequeue();
+            if (Cache.Remove(oldest, out var evicted)) cacheBytes -= (long)evicted.Pe.Length + evicted.Pdb.Length;
+        }
+        Cache.Add(key, new CacheEntry(pe, pdb));
+        CacheOrder.Enqueue(key);
+        cacheBytes += size;
+    }
+
+    private static void EmitLoadResult(byte[] fingerprint, bool cacheHit)
+    {
+        byte[] result = new byte[fingerprint.Length + 1];
+        fingerprint.CopyTo(result, 0);
+        result[^1] = cacheHit ? (byte)1 : (byte)0;
+        EmitBytes(2, result, result.Length);
+    }
+
+    private static long Load(string path, string hostSource, byte[]? expectedFingerprint)
+    {
+        var snapshot = Snapshot(path, hostSource);
+        if (expectedFingerprint != null && !snapshot.Fingerprint.AsSpan().SequenceEqual(expectedFingerprint)) return 0;
+        if (snapshot.Files.Length == 0) throw new ArgumentException($"Found no .cs files in {path}");
+        string key = Convert.ToHexString(snapshot.Fingerprint);
+        byte[] peBytes, pdbBytes;
+        bool cacheHit;
+        if (Cache.TryGetValue(key, out var cached))
+        {
+            peBytes = cached.Pe;
+            pdbBytes = cached.Pdb;
+            cacheHit = true;
+        }
+        else
+        {
+            cacheHit = false;
+            var trees = new List<SyntaxTree> { CSharpSyntaxTree.ParseText(hostSource, path: "RustCS.Host.g.cs", encoding: Encoding.UTF8) };
+            trees.AddRange(snapshot.Files.Select(file => CSharpSyntaxTree.ParseText(file.Text, path: file.Path, encoding: Encoding.UTF8)));
+            var compilation = CSharpCompilation.Create("RustCS.Script", trees, references ??= References(),
+                new CSharpCompilationOptions(OutputKind.ConsoleApplication, optimizationLevel: OptimizationLevel.Release));
+            using var pe = new MemoryStream();
+            using var pdb = new MemoryStream();
+            var result = compilation.Emit(pe, pdb, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb));
+            if (!result.Success)
+            {
+                foreach (var d in result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)) Emit(1, d.Location.IsInSource ? d.ToString() : $"{path}: {d}");
+                return -1;
+            }
+            // Check the source symbol; the compiler wraps Task-returning Main in a sync stub.
+            var main = compilation.GetEntryPoint(default)!;
+            if (main.IsAsync || !(main.ReturnsVoid || main.ReturnType.SpecialType == SpecialType.System_Int32))
+                throw new ArgumentException($"{path}: async entry points are not supported");
+            peBytes = pe.ToArray();
+            pdbBytes = pdb.ToArray();
+            CacheStore(key, peBytes, pdbBytes);
+        }
+        using var peStream = new MemoryStream(peBytes, writable: false);
+        using var pdbStream = new MemoryStream(pdbBytes, writable: false);
         var plugin = new Plugin();
         try
         {
-            var entry = plugin.LoadFromStream(pe, pdb).EntryPoint!;
+            var entry = plugin.LoadFromStream(peStream, pdbStream).EntryPoint!;
             starting = plugin;
             var status = entry.Invoke(null, entry.GetParameters().Length == 0 ? null : new object[] { Array.Empty<string>() });
             if (status is int code && code != 0) throw new InvalidOperationException($"{path}: startup returned {code}");
-            Plugins.Add(++nextId, plugin);
-            return nextId;
+            EmitLoadResult(snapshot.Fingerprint, cacheHit);
+            long id = ++nextId;
+            Plugins.Add(id, plugin);
+            return id;
         }
         catch { plugin.Update = null; plugin.Exports.Clear(); plugin.Unload(); throw; }
     }

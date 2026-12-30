@@ -1,4 +1,4 @@
-# Typed calls (bridge v2)
+# Typed calls (bridge v3)
 
 See [ABI.md](ABI.md) for dispatch operations and callback lifetimes. A script export invocation (op 4) and a call back into Rust (`invoke`) use the same wire format. This is a control interface for a few scalar values, not a bulk ECS data transport.
 

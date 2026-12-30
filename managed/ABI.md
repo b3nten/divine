@@ -1,10 +1,10 @@
-# Script bridge ABI v2
+# Script bridge ABI v3
 
-The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV2` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
+The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV3` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
 
 ```cs
 [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-public static unsafe long DispatchV2(int op, long id, byte* payload, int len, float dt, void* context,
+public static unsafe long DispatchV3(int op, long id, byte* payload, int len, float dt, void* context,
     delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
     delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
 ```
@@ -13,10 +13,14 @@ All calls are synchronous. Rust serializes entry across the process; no same-thr
 
 | op | input | success |
 |---|---|---|
-| 1: load | length-prefixed absolute path, then the remaining bytes as UTF-8 `Host` source | positive plugin ID after successful startup |
+| 1: load | length-prefixed absolute path, then the remaining bytes as UTF-8 `Host` source | positive plugin ID after successful startup; kind 2 = 32-byte fingerprint + one cache-hit byte (0 or 1) |
 | 2: update | plugin ID, `dt` in seconds | 0 |
 | 3: release | plugin ID | 0 after removing registrations and requesting unload |
 | 4: call script export | plugin ID, [typed request](interop.md) | 0 with one kind-2 response |
+| 5: probe | same payload as 1 | 0, kind 2 = 32-byte fingerprint only; no compile, startup or cache mutation |
+| 6: conditional load | expected 32-byte fingerprint followed by op 1 payload | like op 1 if snapshot matches, otherwise 0 with no result and no side effects |
+
+The fingerprint covers generated bindings, ordered source paths and decoded contents of the exact in-memory snapshot used for compilation. Probes and loads share source discovery. An empty directory can be probed; a load with no sources is an error. Only successful compilations may cache PE/PDB bytes, never delegates or assemblies. Cache access is serialized by Rust; each load still initializes a fresh collectible instance. Rust polls at the host's frame boundary and debounces before conditional loading.
 
 Rust owns `payload` for the call; `len` is its byte length, zero for 2 and 3. The opaque context belongs to Rust and is passed unchanged to `emit` and `invoke`. Both callbacks are synchronous and may run only on the calling thread during dispatch. `emit(context, kind, data, length)` borrows `length` bytes from .NET: 0 UTF-8 log, 1 UTF-8 error, 2 typed result. `invoke` calls back into the registry captured at load time; see [interop.md](interop.md) for byte format and reply lifetime.
 

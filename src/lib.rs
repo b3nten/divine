@@ -75,11 +75,12 @@ impl CSharp {
         payload.extend_from_slice(text.as_bytes());
         payload.extend_from_slice(self.bindings().as_bytes());
         let out = call(&self.registry, Op::Load, 0, &payload, 0.)?;
+        let instance = Instance::from_load(&self.registry, out)?;
         Ok(Plugin {
             path,
             host: self.clone(),
-            id: out.id,
-            logs: out.logs,
+            payload,
+            instance,
         })
     }
 }
@@ -89,15 +90,38 @@ impl CSharp {
 pub struct Plugin {
     host: CSharp,
     path: PathBuf,
+    // Absolute path and generated bindings stay fixed across reloads.
+    payload: Vec<u8>,
+    instance: Instance,
+}
+
+struct Instance {
     id: i64,
     logs: Vec<String>,
+    cache_hit: bool,
+}
+
+impl Instance {
+    fn from_load(registry: &Registry, out: host::Outcome) -> Result<Self, Error> {
+        if out.id <= 0 || out.result.len() != 33 || out.result[32] > 1 {
+            if out.id > 0 {
+                let _ = call(registry, Op::Release, out.id, &[], 0.);
+            }
+            return Err(Error("invalid bridge load response".into()));
+        }
+        Ok(Self {
+            id: out.id,
+            logs: out.logs,
+            cache_hit: out.result[32] == 1,
+        })
+    }
 }
 
 impl fmt::Debug for Plugin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plugin")
             .field("path", &self.path)
-            .field("id", &self.id)
+            .field("id", &self.instance.id)
             .finish_non_exhaustive()
     }
 }
@@ -114,33 +138,52 @@ impl Plugin {
     /// argument and return types are checked before invoking the delegate.
     pub fn call<R: ReturnValue>(&mut self, name: &str, args: impl Arguments) -> Result<R, Error> {
         let request = interop::request::<R>(name, args)?;
-        let out = call(&self.host.registry, Op::Call, self.id, &request, 0.)?;
+        let out = call(
+            &self.host.registry,
+            Op::Call,
+            self.instance.id,
+            &request,
+            0.,
+        )?;
         let value = interop::response(&out.result)?;
-        self.logs = out.logs;
+        self.instance.logs = out.logs;
         Ok(value)
     }
 
     /// Run the registered C# callbacks with elapsed time in seconds.
     pub fn update(&mut self, dt: f32) -> Result<(), Error> {
-        self.logs = call(&self.host.registry, Op::Update, self.id, &[], dt)?.logs;
+        self.instance.logs = call(&self.host.registry, Op::Update, self.instance.id, &[], dt)?.logs;
         Ok(())
     }
 
     /// Replace this instance only if compilation and initialization succeed.
     /// Side effects outside the plugin (e.g. file writes) aren't rolled back.
     pub fn reload(&mut self) -> Result<(), Error> {
-        *self = self.host.load(&self.path)?;
+        let out = call(&self.host.registry, Op::Load, 0, &self.payload, 0.)?;
+        self.install(out)
+    }
+
+    fn install(&mut self, out: host::Outcome) -> Result<(), Error> {
+        let candidate = Instance::from_load(&self.host.registry, out)?;
+        let old = std::mem::replace(&mut self.instance, candidate);
+        let _ = call(&self.host.registry, Op::Release, old.id, &[], 0.);
         Ok(())
+    }
+
+    /// Whether the current instance reused cached assembly bytes. Startup
+    /// always runs in a fresh context, including on a cache hit.
+    pub fn cache_hit(&self) -> bool {
+        self.instance.cache_hit
     }
 
     /// Messages from Host.Log during the most recent successful call.
     pub fn logs(&self) -> &[String] {
-        &self.logs
+        &self.instance.logs
     }
 }
 
 impl Drop for Plugin {
     fn drop(&mut self) {
-        let _ = call(&self.host.registry, Op::Release, self.id, &[], 0.);
+        let _ = call(&self.host.registry, Op::Release, self.instance.id, &[], 0.);
     }
 }
