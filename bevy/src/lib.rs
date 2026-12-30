@@ -64,6 +64,17 @@ pub use rust_cs_derive::bridge_component;
 pub use rust_cs_derive::bridge_resource;
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};
 
+/// Per-plugin backing storage for shared field values. Clones refer to the same store.
+#[derive(Resource, Clone)]
+pub struct ScriptValues(pub(crate) rust_cs::SharedValues);
+
+impl std::ops::Deref for ScriptValues {
+    type Target = rust_cs::SharedValues;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Non-fixed script step in seconds. Defaults to 60 Hz. FixedUpdate uses Bevy fixed time.
 #[derive(Resource, Debug, Clone, Copy)]
 pub struct ScriptDelta(pub f32);

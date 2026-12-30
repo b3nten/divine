@@ -153,6 +153,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
     pub(crate) ecs: bool,
+    pub(crate) shared: crate::SharedValues,
     pub(crate) native_resources: std::collections::BTreeSet<&'static str>,
     pub(crate) native_pods: std::collections::BTreeSet<&'static str>,
     // Keyed by original name so signatures are always in a stable order.
@@ -255,6 +256,9 @@ impl Registry {
     /// Return type, argument count and argument tags are checked before the
     /// callback runs. A panic in the callback is reported as an error.
     pub(crate) fn invoke(&self, request: &[u8]) -> Result<Vec<u8>, Error> {
+        if let Some(data) = request.strip_prefix(&[255; 4]) {
+            return self.shared.request(data);
+        }
         let mut cursor = Cursor::new(request);
         let name = read_string(&mut cursor).map_err(|e| Error(format!("invalid request: {e}")))?;
         let return_tag = cursor
@@ -540,6 +544,21 @@ impl Wire for () {
 // `()` is a return value only; it deliberately does not implement `Arg`.
 impl Ret for () {}
 
+impl Wire for crate::StringId {
+    const TAG: u8 = b't';
+    const CSHARP: &'static str = "Ecs.SharedString";
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.0.write(out)
+    }
+
+    fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
+        u64::read(cursor).map(Self)
+    }
+}
+impl Arg for crate::StringId {}
+impl Ret for crate::StringId {}
+
 impl Wire for crate::EntityId {
     const TAG: u8 = b'e';
     const CSHARP: &'static str = "Ecs.Entity";
@@ -700,6 +719,7 @@ fn mismatch(expected_tag: u8, expected: &str, actual_tag: u8) -> String {
 fn describe_tag(tag: u8) -> String {
     match tag {
         b'v' => "void ('v')".into(),
+        b't' => "SharedString ('t')".into(),
         b'e' => "Entity ('e')".into(),
         b'b' => "bool ('b')".into(),
         b'i' => "int ('i')".into(),
@@ -717,7 +737,7 @@ fn describe_tag(tag: u8) -> String {
     }
 }
 
-const RETURN_TAGS: &[u8] = b"vbiulLfdseS";
+const RETURN_TAGS: &[u8] = b"vbiulLfdsetS";
 
 fn is_return_tag(tag: u8) -> bool {
     RETURN_TAGS.contains(&tag)

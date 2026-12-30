@@ -48,6 +48,7 @@ fn field_offset<T: 'static>(
     let types = [
         (b'b', TypeId::of::<bool>()),
         (b'e', TypeId::of::<rust_cs::EntityId>()),
+        (b't', TypeId::of::<rust_cs::StringId>()),
         (b'C', TypeId::of::<u8>()),
         (b'c', TypeId::of::<i8>()),
         (b'H', TypeId::of::<u16>()),
@@ -454,6 +455,7 @@ impl Plugin for DynamicPlugin {
             .take()
             .expect("script already installed");
         install_resources(app);
+        app.insert_resource(crate::ScriptValues(script.shared_values().clone()));
         let messages = ScriptMessages(Arc::new(manifest.messages));
         if !messages.0.is_empty() {
             app.add_message::<ScriptMessage>()

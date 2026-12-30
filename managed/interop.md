@@ -11,3 +11,7 @@ See [ABI.md](ABI.md) for dispatch operations and callback lifetimes. A script ex
 Both sides check all tags, arity and expected result **before** invoking user code. There is no implicit numeric conversion across the boundary. Startup binds C# delegates by exact export name. The Rust registry keys use ASCII snake_case; generated wrappers expose PascalCase and pass the original key to `ScriptHost.Invoke`.
 
 [`src/interop.rs`](../src/interop.rs) handles Rust type inference, signature metadata and encoding. [`src/bindings.rs`](../src/bindings.rs) renders the wrappers and IDE stubs from that metadata. The generated `RustCS.Host` lives in the script assembly, forwarding to `RustCS.ScriptHost` in the shared bridge. No script assembly types should be held in the bridge after release.
+
+### Shared values
+
+Tag `t` carries a little-endian u64 interned string ID. Shared storage requests use a reserved i32 name length of -1 and a one-byte operation. Op 1 consumes the remaining bytes as UTF-8 and returns the ID. Op 2 consumes exactly one ID and returns i32-length-prefixed UTF-8. Errors use the normal callback error path. Nonzero IDs are unique across stores and only resolve in their originating store.

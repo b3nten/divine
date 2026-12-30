@@ -93,6 +93,7 @@ fn archive(out: &Path, url: &str, expected: &str) -> PathBuf {
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=managed/Bridge.cs");
+    println!("cargo:rerun-if-changed=managed/Values.cs");
     println!("cargo:rerun-if-changed=managed/Layouts.cs");
     println!("cargo:rerun-if-changed=managed/Ecs.cs");
     println!("cargo:rerun-if-changed=managed/Input.cs");
@@ -197,6 +198,8 @@ fn main() -> io::Result<()> {
             "@../../refs.rsp",
         ])
         .arg(env::current_dir()?.join("managed/Bridge.cs"))
+        .arg("-define:RUST_CS_BRIDGE")
+        .arg(env::current_dir()?.join("managed/Values.cs"))
         .arg(env::current_dir()?.join("managed/Layouts.cs"))
         .arg(env::current_dir()?.join("managed/Ecs.cs"))
         .arg(env::current_dir()?.join("managed/Input.cs")));

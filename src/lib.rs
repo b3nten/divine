@@ -11,11 +11,13 @@ pub use ecs::{DynamicBatch, EntityId};
 mod host;
 mod interop;
 mod reload;
+mod shared;
 mod store;
 mod value;
 
 pub use batch::{CSharpPod, PodBool};
 pub use rust_cs_derive::{CSharpObject, CSharpPod, CSharpType, csharp};
+pub use shared::{SharedValues, StringId};
 pub use store::{CSharpObject, Handle, ObjectStore};
 pub use value::CSharpType;
 
@@ -126,11 +128,13 @@ impl CSharp {
         let mut payload = len.to_le_bytes().to_vec();
         payload.extend_from_slice(text.as_bytes());
         payload.extend_from_slice(self.bindings().as_bytes());
-        let out = call(&self.registry, Op::Load, 0, &payload, 0.)?;
-        let (instance, hash) = Instance::from_load(&self.registry, out)?;
+        let mut host = self.clone();
+        host.registry.shared = SharedValues::default();
+        let out = call(&host.registry, Op::Load, 0, &payload, 0.)?;
+        let (instance, hash) = Instance::from_load(&host.registry, out)?;
         let mut plugin = Plugin {
             path,
-            host: self.clone(),
+            host,
             payload,
             instance,
             watch: ReloadState::new(hash),
@@ -198,6 +202,11 @@ impl Plugin {
     /// privileges of this process: never load untrusted files or directories.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
         CSharp::new().load(path)
+    }
+
+    /// Access this instance's shared values. Compatible reloads retain them.
+    pub fn shared_values(&self) -> &SharedValues {
+        &self.host.registry.shared
     }
 
     /// Invoke a synchronous delegate registered via `Host.Export` in C#.

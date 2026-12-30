@@ -64,6 +64,9 @@ public static class ScriptHost
         writer.Write(bytes.Length);
         writer.Write(bytes);
     }
+    public static Ecs.SharedString ReadSharedString(BinaryReader reader) => new(reader.ReadUInt64());
+    public static void WriteSharedString(BinaryWriter writer, Ecs.SharedString text) => writer.Write(text.Id);
+
     public static Ecs.Entity ReadEntity(BinaryReader reader) => new(reader.ReadUInt64());
     public static void WriteEntity(BinaryWriter writer, Ecs.Entity entity) => writer.Write(entity.Id);
 
@@ -135,7 +138,7 @@ public static unsafe partial class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
         TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s',
-        TagEntity = (byte)'e', TagStruct = (byte)'S';
+        TagSharedString = (byte)'t', TagEntity = (byte)'e', TagStruct = (byte)'S';
 
     // Script statics live in a collectible ALC, but must share this bridge assembly.
     private sealed class Plugin() : AssemblyLoadContext(isCollectible: true)
@@ -226,6 +229,7 @@ public static unsafe partial class Bridge
     }
     private static bool PodField(Type type, out byte tag, out int size)
     {
+        if (type == typeof(Ecs.SharedString)) { tag = TagSharedString; size = sizeof(Ecs.SharedString); return true; }
         if (type == typeof(Ecs.Entity)) { tag = TagEntity; size = sizeof(Ecs.Entity); return true; }
         if (type == typeof(bool)) { tag = TagBool; size = 1; return true; }
         tag = type == typeof(int) ? TagInt : type == typeof(uint) ? TagUInt : type == typeof(long) ? TagLong
@@ -267,9 +271,6 @@ public static unsafe partial class Bridge
         ValueSpec returnSpec = result == typeof(void)
             ? new ValueSpec(TagVoid, null, result)
             : SpecOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
-        var fn = invokeFn;
-        if (fn == null) throw new InvalidOperationException("Host calls require an active dispatch call.");
-        if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
         {
@@ -286,6 +287,14 @@ public static unsafe partial class Bridge
                 WriteValue(writer, argSpec, arg);
             }
         }
+        return Exchange(stream, name, returnSpec);
+    }
+
+    private static object? Exchange(MemoryStream stream, string name, ValueSpec? returnSpec)
+    {
+        var fn = invokeFn;
+        if (fn == null) throw new InvalidOperationException("Host calls require an active dispatch call.");
+        if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
         byte[] request = stream.GetBuffer();
         int requestLength = (int)stream.Length;
         invoking = true;
@@ -298,7 +307,9 @@ public static unsafe partial class Bridge
                 if (count > 0)
                 {
                     if (reply == null) throw new InvalidOperationException($"Host call '{name}' returned a null reply pointer.");
-                    return DecodeResponse(reply, count, returnSpec, name);
+                    return returnSpec is { } spec
+                        ? DecodeResponse(reply, count, spec, name)
+                        : new ReadOnlySpan<byte>(reply, count).ToArray();
                 }
                 if (count < 0)
                 {
@@ -574,6 +585,7 @@ public static unsafe partial class Bridge
     }
     private static ValueSpec? SpecOf(Type t)
     {
+        if (t == typeof(Ecs.SharedString)) return new ValueSpec(TagSharedString, null, t);
         if (t == typeof(Ecs.Entity)) return new ValueSpec(TagEntity, null, t);
         if (t == typeof(bool)) return new ValueSpec(TagBool, null, t);
         if (t == typeof(int)) return new ValueSpec(TagInt, null, t);
@@ -592,7 +604,7 @@ public static unsafe partial class Bridge
         return null;
     }
     private static bool IsScalarTag(byte tag) =>
-        tag is TagEntity or TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
+        tag is TagSharedString or TagEntity or TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
     private static WireType ReadWireType(BinaryReader reader, bool allowVoid, string context)
     {
         byte tag = reader.ReadByte();
@@ -621,7 +633,7 @@ public static unsafe partial class Bridge
     private static string Describe(WireType type) => Describe(type.Tag, type.Schema);
     private static string DescribeTag(byte tag) => tag switch
     {
-        TagEntity => "Entity", TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
+        TagSharedString => "SharedString", TagEntity => "Entity", TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
         TagFloat => "float", TagDouble => "double", TagString => "string", TagStruct => "struct", _ => $"tag 0x{tag:x2}",
     };
     private static object? ReadValue(BinaryReader reader, ValueSpec spec)
@@ -644,6 +656,7 @@ public static unsafe partial class Bridge
     }
     private static object ReadScalar(BinaryReader reader, byte tag) => tag switch
     {
+        TagSharedString => ScriptHost.ReadSharedString(reader),
         TagEntity => ScriptHost.ReadEntity(reader),
         TagBool => ScriptHost.ReadBool(reader),
         TagInt => reader.ReadInt32(), TagUInt => reader.ReadUInt32(), TagLong => reader.ReadInt64(),
@@ -673,7 +686,8 @@ public static unsafe partial class Bridge
     }
     private static void WriteScalar(BinaryWriter writer, byte tag, object? value)
     {
-        if (tag == TagEntity && value is Ecs.Entity entity) ScriptHost.WriteEntity(writer, entity);
+        if (tag == TagSharedString && value is Ecs.SharedString text) ScriptHost.WriteSharedString(writer, text);
+        else if (tag == TagEntity && value is Ecs.Entity entity) ScriptHost.WriteEntity(writer, entity);
         else if (tag == TagBool && value is bool b) writer.Write(b);
         else if (tag == TagInt && value is int i) writer.Write(i);
         else if (tag == TagUInt && value is uint u) writer.Write(u);

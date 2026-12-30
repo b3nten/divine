@@ -357,3 +357,42 @@ fn entity_tokens_keep_their_own_wire_tag_in_values_and_host_calls() {
     unsafe { plugin.call_batch("set", &mut output, &[link], 0.) }.unwrap();
     assert_eq!(output, [link]);
 }
+
+#[test]
+fn string_ids_round_trip_through_pods_and_typed_exports() {
+    use rust_cs::StringId;
+    #[repr(C)]
+    #[derive(Clone, Copy, CSharpPod)]
+    struct NameTag {
+        pub text: StringId,
+    }
+    let mut cs = CSharp::new();
+    cs.register_pod::<NameTag>().unwrap();
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        r#"using RustCS; using RustCS.Ecs;
+        Host.Export("name", (NameTag tag) => tag.Text);
+        Host.Export("print", (SharedString text) => text.Value);
+        Host.ExportBatch<NameTag, NameTag>("set", (tags, src, dt) => tags[0].Text = "new");
+    "#,
+    )
+    .unwrap();
+    let mut plugin = cs.load(dir.path()).unwrap();
+    let mut other = cs.load(dir.path()).unwrap();
+    let text = plugin.shared_values().intern("test").unwrap();
+    assert_eq!(
+        plugin
+            .call::<StringId>("name", (NameTag { text },))
+            .unwrap(),
+        text
+    );
+    assert!(other.call::<String>("print", (text,)).is_err());
+    let mut data = [NameTag { text }];
+    // SAFETY: synchronous fixture writes only the first column.
+    unsafe { plugin.call_batch("set", &mut data, &[NameTag { text }], 0.) }.unwrap();
+    assert_eq!(
+        plugin.call::<String>("print", (data[0].text,)).unwrap(),
+        "new"
+    );
+}

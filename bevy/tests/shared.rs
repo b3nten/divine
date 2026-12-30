@@ -400,3 +400,54 @@ static class Game {
     );
     assert_eq!(report.logs, ["Won"]);
 }
+
+#[test]
+fn shared_strings_are_interned_per_plugin_and_survive_reload() {
+    use rust_cs::StringId;
+    use rust_cs_bevy::ScriptValues;
+    let source = r#"using RustCS; using RustCS.Ecs;
+[Resource] struct State { public SharedString Name; public int Count; }
+[Component] struct Label { public SharedString Text; }
+static class Game {
+    [System(Schedule.Startup)] static void Init() {
+        Commands.InsertResource(new State { Name = "café 🚀" });
+        Commands.Spawn(new Label { Text = "café 🚀" });
+    }
+    [System(Schedule.Update)] static void Show(Query<Read<Label>> q, ResMut<State> state) {
+        foreach (var b in q.Batches()) {
+            if (b.Read<Label>()[0].Text != "café 🚀") throw new System.Exception("bad label");
+            Host.Log("name " + state.Value.Name.Value);
+            state.Value.Count++;
+        }
+    }
+}"#;
+    let (dir, mut app) = install(DynamicPlugin::builder(CSharp::new()), source);
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["name café 🚀"], "{report:?}");
+    let values = world.resource::<ScriptValues>().clone();
+    let registry = world.resource::<ScriptResources>().clone();
+    let id = registry.read::<StringId>(world, "State", "Name").unwrap();
+    assert_eq!(id, values.intern("café 🚀").unwrap());
+    assert_eq!(values.resolve(id).unwrap().as_ref(), "café 🚀");
+    assert!(rust_cs::SharedValues::default().resolve(id).is_err());
+    assert_eq!(values.intern("").unwrap(), StringId::default());
+    registry
+        .write(
+            app.world_mut(),
+            "State",
+            "Name",
+            values.intern("pilot").unwrap(),
+        )
+        .unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        source.replace("name ", "hello "),
+    )
+    .unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.reloaded && report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.logs, ["hello pilot"]);
+}
