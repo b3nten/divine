@@ -122,11 +122,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV7",
+            "load RustCS.Bridge.DispatchV8",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV7")).as_ptr(),
+                native(OsStr::new("DispatchV8")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -223,6 +223,8 @@ pub(crate) enum Op {
     LoadIfCurrent = 6,
     Batch = 7,
     ValidateBatch = 8,
+    EcsManifest = 9,
+    EcsStartup = 10,
 }
 
 thread_local! {
@@ -264,6 +266,31 @@ pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
         count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
     };
     dispatch(registry, Op::Batch, id, bytes, dt, columns)
+}
+
+/// Caller guarantees both pointers cover `count` contiguous elements of the
+/// layouts encoded in `bytes`, with exclusive access to writable for this call.
+pub(crate) unsafe fn dynamic_batch(
+    registry: &Registry,
+    id: i64,
+    bytes: &[u8],
+    dt: f32,
+    writable: *mut u8,
+    readable: *const u8,
+    count: i32,
+) -> Result<Outcome, Error> {
+    dispatch(
+        registry,
+        Op::Batch,
+        id,
+        bytes,
+        dt,
+        Columns {
+            writable: writable.cast(),
+            readable: readable.cast(),
+            count,
+        },
+    )
 }
 
 // Checks that the loaded plugin has this named batch export with exactly these

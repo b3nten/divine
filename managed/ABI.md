@@ -1,10 +1,10 @@
-# Script bridge ABI v7
+# Script bridge ABI v8
 
-The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV7` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
+The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV8` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
 
 ```cs
 [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-public static unsafe long DispatchV7(int op, long id, byte* payload, int len, float dt, void* context,
+public static unsafe long DispatchV8(int op, long id, byte* payload, int len, float dt, void* context,
     delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
     delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
     void* writable, void* readable, int count)
@@ -22,6 +22,8 @@ All calls are synchronous. Rust serializes entry across the process; no same-thr
 | 6: conditional load | expected 32-byte fingerprint followed by op 1 payload | like op 1 if snapshot matches, otherwise 0 with no result and no side effects |
 | 7: [batch](batches.md) | plugin ID, name and two layout descriptors, `dt`, two borrowed columns and row count | 0 after the synchronous span callback returns |
 | 8: check batch | plugin ID, name and two layout descriptors (same payload as 7) | 0 if the named batch export exists with exactly those descriptors; no callback invocation |
+| 9: [ECS manifest](ecs.md) | plugin ID | 0 with a kind-2 UTF-8 schema and update contract |
+| 10: [ECS startup](ecs.md) | plugin ID | 0 with a kind-2 buffer of initial spawn requests |
 
 Only op 7 uses the last three arguments. All other calls supply null pointers and zero. The host must keep both slices alive and uphold their Rust borrows until dispatch returns. An error does not roll back writes.
 

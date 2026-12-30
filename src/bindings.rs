@@ -230,6 +230,13 @@ fn render(registry: &Registry, runtime: bool) -> String {
         }
     }
     out.push_str("}\n");
+    if registry.ecs {
+        out.push_str(if runtime {
+            "internal static class RustCsEcsEntry { public static void Main() => global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly()); }\n"
+        } else {
+            include_str!("../managed/EcsStubs.cs")
+        });
+    }
     out
 }
 

@@ -152,6 +152,7 @@ struct Entry {
 /// A set of uniquely named host functions, snapshotted for each script load.
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
+    pub(crate) ecs: bool,
     // Keyed by original name so signatures are always in a stable order.
     entries: BTreeMap<String, Entry>,
     structs: Structs,

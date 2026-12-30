@@ -6,6 +6,8 @@ extern crate self as rust_cs;
 
 mod batch;
 mod bindings;
+mod ecs;
+pub use ecs::DynamicBatch;
 mod host;
 mod interop;
 mod reload;
@@ -126,14 +128,19 @@ impl CSharp {
         payload.extend_from_slice(self.bindings().as_bytes());
         let out = call(&self.registry, Op::Load, 0, &payload, 0.)?;
         let (instance, hash) = Instance::from_load(&self.registry, out)?;
-        Ok(Plugin {
+        let mut plugin = Plugin {
             path,
             host: self.clone(),
             payload,
             instance,
             watch: ReloadState::new(hash),
             batches: Vec::new(),
-        })
+            manifest: None,
+        };
+        if self.registry.ecs {
+            plugin.manifest = Some(plugin.read_manifest(plugin.instance.id)?);
+        }
+        Ok(plugin)
     }
 }
 
@@ -148,6 +155,7 @@ pub struct Plugin {
     watch: ReloadState,
     // Batch signatures required by the host; checked on every replacement.
     batches: Vec<batch::BatchContract>,
+    manifest: Option<String>,
 }
 
 struct Instance {
@@ -226,7 +234,10 @@ impl Plugin {
 
     fn install(&mut self, out: host::Outcome) -> Result<(), Error> {
         let (candidate, hash) = Instance::from_load(&self.host.registry, out)?;
-        if let Err(error) = self.validate_batches(candidate.id) {
+        if let Err(error) = self
+            .validate_batches(candidate.id)
+            .and_then(|()| self.validate_manifest(candidate.id))
+        {
             let _ = call(&self.host.registry, Op::Release, candidate.id, &[], 0.);
             return Err(error);
         }

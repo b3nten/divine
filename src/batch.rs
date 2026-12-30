@@ -72,7 +72,11 @@ pub(crate) struct BatchContract {
     payload: Vec<u8>,
 }
 
-fn request_payload(name: &str, writable: &str, readable: &str) -> Result<Vec<u8>, Error> {
+pub(crate) fn request_payload(
+    name: &str,
+    writable: &str,
+    readable: &str,
+) -> Result<Vec<u8>, Error> {
     let mut payload = Vec::with_capacity(12 + name.len() + writable.len() + readable.len());
     for text in [name, writable, readable] {
         interop::write_string(&mut payload, text)?;

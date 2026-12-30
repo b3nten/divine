@@ -127,8 +127,8 @@ public abstract class RustObject
     public static bool operator !=(RustObject? left, RustObject? right) => !object.Equals(left, right);
 }
 
-// Native contract: managed/ABI.md and managed/interop.md. Rust serializes calls.
-public static unsafe class Bridge
+// Native contract: managed/ABI.md, managed/interop.md and managed/ecs.md. Rust serializes calls.
+public static unsafe partial class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
         TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s',
@@ -140,6 +140,8 @@ public static unsafe class Bridge
         public Action<float>? Update;
         public readonly Dictionary<string, Export> Exports = new(StringComparer.Ordinal);
         public readonly Dictionary<string, BatchExport> BatchExports = new(StringComparer.Ordinal);
+        public EcsState? Ecs;
+        public bool EcsStartupRan;
         protected override Assembly? Load(AssemblyName name) =>
             name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
@@ -376,7 +378,7 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV7(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV8(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
         void* writable, void* readable, int count)
@@ -402,7 +404,7 @@ public static unsafe class Bridge
                 case 3:
                     var plugin = GetPlugin(id);
                     Plugins.Remove(id);
-                    plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Unload();
+                    plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Ecs = null; plugin.Unload();
                     return 0;
                 case 4:
                     InvokeExport(GetPlugin(id), payload, len);
@@ -422,6 +424,12 @@ public static unsafe class Bridge
                 case 6:
                     DecodeConditionalPayload(payload, len, out var expected, out var condPath, out var condHost);
                     return Load(condPath, condHost, expected);
+                case 9:
+                    EmitEcsManifest(GetPlugin(id));
+                    return 0;
+                case 10:
+                    EmitEcsStartup(GetPlugin(id));
+                    return 0;
                 default:
                     throw new ArgumentException($"Unknown opcode: {op}");
             }
@@ -785,6 +793,12 @@ public static unsafe class Bridge
             }
             // Check the source symbol; the compiler wraps Task-returning Main in a sync stub.
             var main = compilation.GetEntryPoint(default)!;
+            // A top-level statement otherwise silently takes precedence over
+            // the generated ECS Main, running user code instead of discovery.
+            var ecsEntry = compilation.GetTypeByMetadataName("RustCsEcsEntry");
+            if (ecsEntry?.Locations.FirstOrDefault()?.SourceTree == trees[0] &&
+                !SymbolEqualityComparer.Default.Equals(main.ContainingType, ecsEntry))
+                throw new ArgumentException($"{path}: ECS scripts must use [System] methods, not top-level statements.");
             if (main.IsAsync || !(main.ReturnsVoid || main.ReturnType.SpecialType == SpecialType.System_Int32))
                 throw new ArgumentException($"{path}: async entry points are not supported");
             peBytes = pe.ToArray();
@@ -805,6 +819,6 @@ public static unsafe class Bridge
             Plugins.Add(id, plugin);
             return id;
         }
-        catch { plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Unload(); throw; }
+        catch { plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Ecs = null; plugin.Unload(); throw; }
     }
 }
