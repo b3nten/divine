@@ -446,32 +446,36 @@ namespace RustCS
         private static void RegisterEcsBatch<W, R>(Plugin plugin, EcsUpdate update)
             where W : unmanaged where R : unmanaged
         {
-            BatchInvoker invoke;
+            // Adapt both signatures once. Never capture borrowed native pointers
+            // in an Action or store the row buffers in the command collector.
+            QueryFirstSystem<W, R> system;
             if (update.TimeFirst)
             {
-                var system = (TimeFirstSystem<W, R>)update.Method.CreateDelegate(typeof(TimeFirstSystem<W, R>));
-                invoke = (writable, readable, count, dt, entities) =>
-                    InvokeEcsUpdate(plugin, () => system(new Time(dt), CreateQuery<W, R>(writable, readable, count, entities)));
+                var reverse = update.Method.CreateDelegate<TimeFirstSystem<W, R>>();
+                system = (query, time) => reverse(time, query);
             }
-            else
-            {
-                var system = (QueryFirstSystem<W, R>)update.Method.CreateDelegate(typeof(QueryFirstSystem<W, R>));
-                invoke = (writable, readable, count, dt, entities) =>
-                    InvokeEcsUpdate(plugin, () => system(CreateQuery<W, R>(writable, readable, count, entities), new Time(dt)));
-            }
+            else system = update.Method.CreateDelegate<QueryFirstSystem<W, R>>();
+            BatchInvoker invoke = (writable, readable, count, dt, entities) =>
+                InvokeEcsUpdate(plugin, system, CreateQuery<W, R>(writable, readable, count, entities), dt, entities != null);
             plugin.BatchExports.Add(update.Key,
                 new BatchExport(invoke, update.Writable.Descriptor, update.Readable.Descriptor,
                     update.Writable.Size, update.Readable.Size));
         }
 
-        private static void InvokeEcsUpdate(Plugin plugin, Action callback)
+        private static void InvokeEcsUpdate<W, R>(Plugin plugin, QueryFirstSystem<W, R> system,
+            Query<Write<W>, Read<R>> query, float dt, bool allowCommands) where W : unmanaged where R : unmanaged
         {
+            if (!allowCommands)
+            {
+                system(query, new Time(dt));
+                return;
+            }
             var ecs = plugin.Ecs ?? throw new InvalidOperationException("ECS discovery has not run for this script.");
             var collector = new CommandCollector(ecs.Components);
             commandCollector = collector;
             try
             {
-                callback();
+                system(query, new Time(dt));
                 if (collector.Commands.Count == 0) return;
                 using var stream = new MemoryStream();
                 using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))

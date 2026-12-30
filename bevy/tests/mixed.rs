@@ -342,3 +342,52 @@ fn validates_registrations_and_rejects_duplicate_or_same_type_queries() {
         assert!(ok, "{name}: {error}");
     }
 }
+
+#[test]
+fn downstream_transform_observer_sees_projected_writes_even_on_error() {
+    #[derive(Resource, Default)]
+    struct ChangedRows(Vec<Entity>);
+    fn observe(query: Query<Entity, Changed<Transform>>, mut rows: ResMut<ChangedRows>) {
+        rows.0 = query.iter().collect();
+    }
+    let dir = tempdir().unwrap();
+    write(
+        dir.path(),
+        r#"
+        using RustCS; using RustCS.Ecs;
+        [Component] public struct Velocity { public float X; }
+        public static class Game {
+            [System(Schedule.Startup)] public static void Setup() {
+                Commands.Spawn(new Transform { X = 1 }, new Velocity { X = 0 });
+                Commands.Spawn(new Transform { X = 9 });
+            }
+            [System(Schedule.Update)] public static void A_Read(Time time, Query<Write<Velocity>, Read<Transform>> query) {
+                foreach (var b in query.Batches()) b.Write<Velocity>()[0].X = b.Read<Transform>()[0].X;
+            }
+            [System(Schedule.Update)] public static void B_Move(Query<Write<Transform>, Read<Velocity>> query, Time time) {
+                foreach (var b in query.Batches()) {
+                    b.Write<Transform>()[0].X += b.Read<Velocity>()[0].X;
+                    Commands.Despawn(b.Entity(0));
+                    throw new System.Exception("after move");
+                }
+            }
+        }"#,
+    );
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    builder.register_transform().unwrap();
+    // SAFETY: neither handler retains any span or accesses another alias.
+    let plugin = unsafe { builder.load(dir.path()) }.unwrap();
+    let mut app = App::new();
+    app.add_plugins(plugin)
+        .init_resource::<ChangedRows>()
+        .add_systems(Update, observe.after(rust_cs_bevy::CSharpUpdate));
+    app.update();
+    app.update();
+    let world = app.world();
+    let rows = &world.resource::<ChangedRows>().0;
+    assert_eq!(rows.len(), 1);
+    let sc = world.resource::<ScriptComponents>();
+    assert_eq!(sc.read_f32(world, rows[0], "Transform", "X").unwrap(), 4.0);
+    assert_eq!(world.get::<Transform>(rows[0]).unwrap().translation.x, 4.0);
+    assert!(world.resource::<ScriptReport>().errors[0].contains("after move"));
+}
