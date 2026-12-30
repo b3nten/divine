@@ -87,8 +87,41 @@ Host.Export("take_hit", (int damage) => {
 
 - Register Rust `Fn` closures (`Send + Sync + 'static`) before loading. ASCII `snake_case` names become typed `Host.PascalCase` methods. Duplicate, invalid and reserved names fail at registration. `cs.bindings()` shows the generated runtime source.
 - Register C# exports during startup. Names are case-sensitive and used exactly as given. Pass Rust arguments as tuples: `()`, `(value,)`, `(a, b)`, etc. Use `call::<()>` for `void`. Both sides check the full signature before executing a callback. Normal managed exceptions and unwinding Rust callback panics become call errors. This does not protect against process termination, panic-abort, or native failures.
-- Zero to four arguments: `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, owned `String` correspond to `bool`, `int`, `uint`, `long`, `ulong`, `float`, `double`, non-null `string`. No implicit conversions, async handlers or `ref`/`out` parameters.
+- Zero to four arguments, including derived structs (below). Scalar types `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, owned `String` correspond to `bool`, `int`, `uint`, `long`, `ulong`, `float`, `double`, non-null `string`. No implicit conversions, async handlers or `ref`/`out` parameters.
 - Loads snapshot the registration table. Reload uses the same snapshot and replaces script exports on success. Captured host state is shared across loads through the same closures. Calls are synchronous; do not wait on a second call into C# from a host callback.
+
+## Rust structs in C#
+
+Run `cargo run --example structs` for [Rust-owned player data](examples/structs.rs) with [movement in C#](examples/movement/Main.cs). The host generates the types in `RustCS` and compiles them alongside the script. No manual C# declarations or `repr(C)` required.
+
+```rust
+use rust_cs::{CSharp, CSharpType};
+
+#[derive(CSharpType)]
+struct Position {
+    pub x: f32,
+    pub y: f32,
+}
+
+let mut cs = CSharp::new();
+cs.register_type::<Position>()?;
+let mut game = cs.load("scripts")?;
+let next = game.call::<Position>("move", (Position { x: 2., y: 3. }, 0.5_f32))?;
+```
+
+```csharp
+using RustCS;
+
+Host.Export("move", (Position p, float dt) => {
+    p.X += 4 * dt;
+    return p;
+});
+```
+
+- `register_type` is automatic for Rust function signatures and nested field types. Register a type explicitly before loading if only C# exports use it. Repeating a registration is fine; different Rust types with the same C# name are rejected.
+- Use nonempty, non-generic named structs with public fields. ASCII `UpperCamelCase` type names stay unchanged; `display_name` becomes `DisplayName`. Fields can be supported scalar types, owned strings, or other derived structs. Initialize C# string fields before sending a value back: `default` strings are null and Rust `String` isn't.
+- Values are **copied**, not shared. Return the changed struct to keep edits. The [wire contract](managed/structs.md) checks the full schema, including nested field names, types and order, and serializes fields individually. No struct memory, references or pointers cross the boundary.
+- Generate editor support with `cargo run --example structs -- --generate`. The editor sees the same public fields and function signatures without runtime codec dependencies.
 
 ## Optional editor setup
 
@@ -119,6 +152,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection and boxes and serializes scalar arguments. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
+The current bridge discovers delegate signatures via reflection and boxes and serializes arguments by value. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT, Bevy bindings and managed DLL input are not implemented here.
