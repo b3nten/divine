@@ -16,6 +16,7 @@ const RESERVED: &[&str] = &[
     "Bridge",
     "IRustValue",
     "RustValueAttribute",
+    "RustPodAttribute",
     "RustObject",
 ];
 const RESERVED_METHODS: &[&str] = &[

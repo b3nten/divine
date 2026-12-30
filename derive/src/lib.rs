@@ -1,6 +1,7 @@
-//! Derive macro for `rust_cs::CSharpType`.
+//! Derive macros for `rust_cs::CSharpType` and `rust_cs::CSharpPod`.
 
 mod objects;
+mod pod;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
@@ -30,6 +31,16 @@ pub fn csharp(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Derives `rust_cs::CSharpType` and `rust_cs::CSharpPod` for a non-generic
+/// `#[repr(C)]` struct of public `Copy` numeric primitive fields with no padding.
+#[proc_macro_derive(CSharpPod)]
+pub fn derive_csharp_pod(input: TokenStream) -> TokenStream {
+    syn::parse::<DeriveInput>(input)
+        .and_then(|input| pod::derive(&input))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 /// Derives `rust_cs::CSharpType` for a named, non-generic struct with public
 /// fields. ASCII `lower_snake_case` fields map to PascalCase C# fields.
 #[proc_macro_derive(CSharpType)]
@@ -41,27 +52,50 @@ pub fn derive_csharp_type(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: &DeriveInput) -> Result<TokenStream2> {
+    expand_with(input, false)
+}
+
+pub(crate) fn expand_with(input: &DeriveInput, pod: bool) -> Result<TokenStream2> {
     let ident = &input.ident;
     let sp = ident.span();
     let raw_type = ident.to_string();
     let type_name = unraw(&raw_type);
+    let derive_name = if pod { "CSharpPod" } else { "CSharpType" };
 
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
-        return Err(err(sp, "CSharpType does not support generic structs"));
+        return Err(err(
+            sp,
+            format!("{derive_name} does not support generic structs"),
+        ));
     }
     if let Some(attr) = input.attrs.iter().find(|attr| is_packed(attr)) {
         let sp = attr.span();
-        return Err(err(sp, "CSharpType does not support packed structs"));
+        return Err(err(
+            sp,
+            format!("{derive_name} does not support packed structs"),
+        ));
     }
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) if !fields.named.is_empty() => Ok(&fields.named),
-            Fields::Named(_) => Err(err(sp, "CSharpType needs at least one field")),
-            Fields::Unnamed(_) => Err(err(sp, "CSharpType needs named fields, not a tuple struct")),
-            Fields::Unit => Err(err(sp, "CSharpType needs named fields, not a unit struct")),
+            Fields::Named(_) => Err(err(sp, format!("{derive_name} needs at least one field"))),
+            Fields::Unnamed(_) => Err(err(
+                sp,
+                format!("{derive_name} needs named fields, not a tuple struct"),
+            )),
+            Fields::Unit => Err(err(
+                sp,
+                format!("{derive_name} needs named fields, not a unit struct"),
+            )),
         },
-        Data::Enum(_) => Err(err(sp, "CSharpType needs a struct, not an enum")),
-        Data::Union(_) => Err(err(sp, "CSharpType needs a struct, not a union")),
+        Data::Enum(_) => Err(err(
+            sp,
+            format!("{derive_name} needs a struct, not an enum"),
+        )),
+        Data::Union(_) => Err(err(
+            sp,
+            format!("{derive_name} needs a struct, not a union"),
+        )),
     }?;
 
     let mut errors: Option<Error> = None;
@@ -74,7 +108,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
         push(err(sp, message));
     } else if matches!(
         type_name,
-        "Host" | "ScriptHost" | "Bridge" | "IRustValue" | "RustValueAttribute" | "RustObject"
+        "Host"
+            | "ScriptHost"
+            | "Bridge"
+            | "IRustValue"
+            | "RustValueAttribute"
+            | "RustPodAttribute"
+            | "RustObject"
     ) {
         let message = format!("C# type name `{type_name}` is reserved by rust-cs");
         push(err(sp, message));
@@ -84,6 +124,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
     let mut defs = Vec::with_capacity(fields.len());
     let mut writes = Vec::with_capacity(fields.len());
     let mut reads = Vec::with_capacity(fields.len());
+    let mut pod_fields: Vec<(&syn::Ident, &syn::Type)> = Vec::with_capacity(fields.len());
     for field in fields {
         let field_ident = field.ident.as_ref().expect("named fields have identifiers");
         let sp = field_ident.span();
@@ -91,9 +132,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
         let rust_name = unraw(&raw_name);
         let ty = &field.ty;
         if !matches!(&field.vis, syn::Visibility::Public(_)) {
-            let message =
-                format!("field `{field_ident}` must be public; CSharpType requires public fields");
+            let message = format!(
+                "field `{field_ident}` must be public; {derive_name} requires public fields"
+            );
             push(err(sp, message));
+        }
+        if pod && let Err(error) = pod::validate_field_type(field) {
+            push(error);
         }
         if !is_lower_snake_case(rust_name) {
             let message =
@@ -114,6 +159,9 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
             push(err(sp, message));
         }
         seen.push((csharp_name.clone(), rust_name.to_owned()));
+        if pod {
+            pod_fields.push((field_ident, ty));
+        }
         defs.push(quote! { ::rust_cs::__private::field::<#ty>(#csharp_name) });
         writes.push(quote! { ::rust_cs::__private::write_field::<#ty>(&self.#field_ident, out)?; });
         reads.push(quote! { #field_ident: ::rust_cs::__private::read_field::<#ty>(cursor)?, });
@@ -121,12 +169,43 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
     if let Some(error) = errors {
         return Err(error);
     }
+    if pod {
+        pod::validate_repr(input)?;
+    }
+
+    let (pod_const, pod_extras) = if pod {
+        let (names, types): (Vec<_>, Vec<_>) = pod_fields.into_iter().unzip();
+        let metadata = quote! {
+            const POD: ::core::option::Option<::rust_cs::__private::PodLayout> =
+                ::core::option::Option::Some(::rust_cs::__private::PodLayout {
+                    size: ::core::mem::size_of::<Self>(),
+                    offsets: &[#(::core::mem::offset_of!(Self, #names)),*],
+                });
+        };
+        let checks = quote! {
+            const _: () = {
+                #(::rust_cs::__private::assert_pod_field::<#types>();)*
+                ::core::assert!(
+                    0 #(+ ::core::mem::size_of::<#types>())* == ::core::mem::size_of::<#ident>(),
+                    "CSharpPod structs cannot have padding"
+                );
+            };
+            // SAFETY: repr(C), sealed numeric fields and the size assertion
+            // mean all bytes are initialized and every bit pattern is valid.
+            #[automatically_derived]
+            unsafe impl ::rust_cs::CSharpPod for #ident {}
+        };
+        (metadata, checks)
+    } else {
+        (quote!(), quote!())
+    };
 
     Ok(quote! {
         #[automatically_derived]
         impl ::rust_cs::CSharpType for #ident {
             const NAME: &'static str = #type_name;
             const FIELDS: &'static [::rust_cs::__private::Field] = &[#(#defs),*];
+            #pod_const
             fn write_fields(&self, out: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::rust_cs::Error> {
                 #(#writes)*
                 ::core::result::Result::Ok(())
@@ -137,6 +216,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
                 ::core::result::Result::Ok(Self { #(#reads)* })
             }
         }
+        #pod_extras
     })
 }
 
