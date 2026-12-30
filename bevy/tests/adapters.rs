@@ -171,3 +171,168 @@ static class Game {
     assert!(app.world().get::<Body>(id).is_some());
     assert_eq!(before, app.world().entities().len());
 }
+
+#[repr(C)]
+#[derive(Resource, Clone, Copy, CSharpPod)]
+struct Settings {
+    pub step: f32,
+}
+
+#[derive(Resource)]
+struct Meter {
+    label: String,
+    value: f32,
+    writes: usize,
+}
+
+fn resources() -> DynamicBuilder {
+    let mut b = DynamicPlugin::builder(CSharp::new());
+    b.register_resource::<Settings>().unwrap();
+    b.register_resource_adapter::<Meter, Motion>(
+        |m| Motion { speed: m.value },
+        |m, view| {
+            m.value = view.speed;
+            m.writes += 1;
+        },
+    )
+    .unwrap();
+    b
+}
+
+#[test]
+fn native_resources_mix_with_script_values_and_commit_once_per_system() {
+    use rust_cs_bevy::ScriptResources;
+    let b = resources();
+    let dir = tempfile::tempdir().unwrap();
+    b.generate_project(dir.path()).unwrap();
+    let editor = fs::read_to_string(dir.path().join(".rust-cs/Host.g.cs")).unwrap();
+    assert!(editor.contains("public struct Settings") && editor.contains("public struct Motion"));
+    let game = load(b, r#"using RustCS; using RustCS.Ecs;
+[Component] struct A { public float X; }
+[Component] struct B { public float X; }
+[Resource] struct Score { public float Total; }
+static class Game {
+    [System(Schedule.Startup)] static void Start() {
+        Commands.InsertResource(new Score());
+        Commands.Spawn(new A());
+        Commands.Spawn(new A(), new B());
+    }
+    [System(Schedule.Update)]
+    static void Update(Res<Settings> settings, Query<Read<A>> q, ResMut<Motion> m, ResMut<Score> score) {
+        m.Value.Speed += settings.Value.Step;
+        score.Value.Total += m.Value.Speed;
+    }
+    [System(Schedule.PostUpdate)]
+    static void Check(Res<Motion> m, ResMut<Settings> settings) {
+        settings.Value.Step = m.Value.Speed;
+    }
+}"#).unwrap();
+    let mut app = App::new();
+    app.insert_resource(Settings { step: 2. }).add_plugins(game);
+    app.update();
+    assert!(app.world().resource::<ScriptReport>().errors[0].contains("missing resource Motion"));
+    app.insert_resource(Meter {
+        label: "keep".into(),
+        value: 10.,
+        writes: 0,
+    });
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert!(
+        report.errors.is_empty() && report.batches == 2,
+        "{report:?}"
+    );
+    let registry = world.resource::<ScriptResources>().clone();
+    assert_eq!(registry.id("Motion"), world.component_id::<Meter>());
+    assert_eq!(registry.id("Settings"), world.component_id::<Settings>());
+    assert_eq!(world.resource::<Settings>().step, 14.);
+    assert_eq!(registry.read::<f32>(world, "Motion", "Speed").unwrap(), 14.);
+    assert_eq!(registry.read::<f32>(world, "Score", "Total").unwrap(), 26.);
+    assert_eq!(world.resource::<Meter>().writes, 1);
+    registry
+        .write(app.world_mut(), "Motion", "Speed", 99f32)
+        .unwrap();
+    let meter = app.world().resource::<Meter>();
+    assert_eq!(
+        (meter.value, meter.writes, meter.label.as_str()),
+        (99., 2, "keep")
+    );
+}
+
+#[test]
+fn native_resource_permissions_and_aliases_are_checked_before_dispatch() {
+    let mut b = resources();
+    assert!(
+        b.register_component_adapter::<Settings, Size>(
+            |s| Size { width: s.step },
+            |s, w| s.step = w.width
+        )
+        .is_err()
+    );
+    let bad = load(
+        b,
+        r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    [System(Schedule.Startup)] static void Setup() => Commands.InsertResource(new Settings());
+}"#,
+    )
+    .err()
+    .unwrap();
+    assert!(bad.to_string().contains("Settings"), "{bad}");
+    let readonly = || {
+        let mut b = DynamicPlugin::builder(CSharp::new());
+        b.register_readonly_resource_adapter::<Settings, Size>(|s| Size { width: s.step })
+            .unwrap();
+        b
+    };
+    let source = r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    [System(Schedule.Update)] static void Run(Res<Size> s) => Host.Log(s.Value.Width.ToString());
+}"#;
+    let bad = load(readonly(), &source.replace("Res<", "ResMut<"))
+        .err()
+        .unwrap();
+    assert!(bad.to_string().contains("read-only"), "{bad}");
+    let mut app = App::new();
+    app.insert_resource(Settings { step: 8. })
+        .add_plugins(load(readonly(), source).unwrap());
+    app.update();
+    assert_eq!(app.world().resource::<ScriptReport>().logs, ["8"]);
+    let registry = app
+        .world()
+        .resource::<rust_cs_bevy::ScriptResources>()
+        .clone();
+    assert!(
+        registry
+            .write(app.world_mut(), "Size", "Width", 9f32)
+            .is_err()
+    );
+    assert_eq!(app.world().resource::<Settings>().step, 8.);
+}
+
+#[test]
+fn projected_resource_changes_survive_managed_exceptions() {
+    let game = load(
+        resources(),
+        r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    [System(Schedule.Update)] static void Update(ResMut<Motion> m) {
+        m.Value.Speed = 8;
+        throw new System.Exception("stop");
+    }
+}"#,
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.insert_resource(Meter {
+        label: "keep".into(),
+        value: 0.,
+        writes: 0,
+    })
+    .add_plugins(game);
+    app.update();
+    let meter = app.world().resource::<Meter>();
+    assert_eq!((meter.value, meter.writes), (8., 1));
+    assert!(app.world().resource::<ScriptReport>().errors[0].contains("stop"));
+}

@@ -470,6 +470,34 @@ public static class Gameplay
 - `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
 - Commands flush in issue order **after all dynamic systems in that schedule invocation finish**, so no tables move while a script is borrowing them. A failing update discards the current invocation's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
+### Native Bevy resources
+
+Use `builder.register_resource::<Settings>()?` to expose a mutable Rust `Resource + CSharpPod` directly. Rust supplies the resource through `app.insert_resource(...)` or a Bevy plugin. C# can use the generated type with `Res<Settings>` or `ResMut<Settings>`. A missing resource produces a `ScriptReport` error on use. `Commands.InsertResource` is reserved for script-defined resources.
+
+For a dependency type, expose just the desired fields through a numeric view.
+
+```rust
+use bevy_time::{Time, Virtual};
+use rust_cs::CSharpPod;
+
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct GameClock {
+    pub speed: f32,
+}
+
+builder.register_resource_adapter::<Time<Virtual>, GameClock>(
+    |time| GameClock { speed: time.relative_speed() },
+    |time, view| {
+        if view.speed.is_finite() && view.speed >= 0.0 {
+            time.set_relative_speed(view.speed);
+        }
+    },
+)?;
+```
+
+A projected resource is staged once per system invocation and shared across all matching tables. Writable views commit when the system exits, including on script exceptions. Use `register_readonly_resource_adapter::<R, P>(read)` for read-only access. The Rust `ScriptResources` field helpers use the same adapters. Each underlying Rust type may be registered once across component and resource bindings.
+
 ### Adapting third-party components
 
 Map a dependency's real Bevy component to a flat numeric view. The dependency needs no derive or reflection support. This example exposes just the X scale of a Bevy transform.

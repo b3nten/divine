@@ -101,6 +101,7 @@ pub(crate) struct Native {
 pub struct DynamicBuilder {
     pub(crate) host: CSharp,
     pub(crate) native: BTreeMap<String, Native>,
+    pub(crate) resources: BTreeMap<String, Native>,
 }
 
 impl DynamicPlugin {
@@ -110,6 +111,7 @@ impl DynamicPlugin {
         DynamicBuilder {
             host,
             native: BTreeMap::new(),
+            resources: BTreeMap::new(),
         }
     }
 }
@@ -187,25 +189,75 @@ impl DynamicBuilder {
         )
     }
 
+    /// Share an existing Rust-owned, flat numeric resource in place.
+    pub fn register_resource<R: Resource<Mutability = Mutable> + CSharpPod>(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.bind_native::<R, R>(None, true)
+    }
+
+    /// Expose a projected resource. The getter and setter run once per system
+    /// invocation, even if a matching query spans several tables.
+    pub fn register_resource_adapter<R, P>(
+        &mut self,
+        read: fn(&R) -> P,
+        write: fn(&mut R, P),
+    ) -> Result<(), Error>
+    where
+        R: Resource<Mutability = Mutable>,
+        P: CSharpPod + Send + Sync,
+    {
+        self.bind_native::<R, P>(Some(Adapter::new(read, Some(write))), true)
+    }
+
+    /// Expose a read-only resource view. ResMut access fails during preflight.
+    pub fn register_readonly_resource_adapter<R, P>(
+        &mut self,
+        read: fn(&R) -> P,
+    ) -> Result<(), Error>
+    where
+        R: Resource,
+        P: CSharpPod + Send + Sync,
+    {
+        self.bind_native::<R, P>(Some(Adapter::new(read, None)), true)
+    }
+
     fn bind<C: Component, P: CSharpPod>(&mut self, adapter: Option<Adapter>) -> Result<(), Error> {
-        if C::STORAGE_TYPE != StorageType::Table {
+        self.bind_native::<C, P>(adapter, false)
+    }
+
+    fn bind_native<C: Component, P: CSharpPod>(
+        &mut self,
+        adapter: Option<Adapter>,
+        resource: bool,
+    ) -> Result<(), Error> {
+        if !resource && C::STORAGE_TYPE != StorageType::Table {
             return Err(Error::new("native ECS components require table storage"));
         }
-        if self.native.contains_key(P::NAME) {
-            return Err(Error::new(format!(
-                "duplicate native component {}",
-                P::NAME
-            )));
+        let kind = if resource { "resource" } else { "component" };
+        if self.native.contains_key(P::NAME) || self.resources.contains_key(P::NAME) {
+            return Err(Error::new(format!("duplicate native {kind} {}", P::NAME)));
         }
+        // Bevy resources are components too. Never bind the same Rust type as
+        // both a table column and a resource, even under distinct view names.
         let source = TypeId::of::<C>();
-        if let Some((name, _)) = self.native.iter().find(|(_, item)| item.source == source) {
+        if let Some((name, _)) = self
+            .native
+            .iter()
+            .chain(&self.resources)
+            .find(|(_, item)| item.source == source)
+        {
             return Err(Error::new(format!(
                 "native binding {} aliases {name}",
                 P::NAME
             )));
         }
-        let descriptor = self.host.register_ecs_pod::<P>()?;
-        self.native.insert(
+        let (descriptor, bindings) = if resource {
+            (self.host.register_ecs_resource::<P>()?, &mut self.resources)
+        } else {
+            (self.host.register_ecs_pod::<P>()?, &mut self.native)
+        };
+        bindings.insert(
             P::NAME.to_owned(),
             Native {
                 descriptor,
@@ -219,8 +271,23 @@ impl DynamicBuilder {
     }
 
     pub(crate) fn validate(&self, manifest: &Manifest) -> Result<(), Error> {
-        validate_schemas(&manifest.components, &self.native)?;
+        validate_schemas(&manifest.components, &self.native, "component")?;
+        validate_schemas(&manifest.resources, &self.resources, "resource")?;
         for system in &manifest.systems {
+            for access in &system.resources {
+                if access.mutable
+                    && self
+                        .resources
+                        .get(&access.name)
+                        .and_then(|n| n.adapter.as_ref())
+                        .is_some_and(|a| !a.writable)
+                {
+                    return Err(Error::new(format!(
+                        "{} writes read-only resource {}",
+                        system.name, access.name
+                    )));
+                }
+            }
             for term in &system.columns {
                 if matches!(term.mode, Mode::Write | Mode::OptionalWrite)
                     && self
@@ -261,6 +328,7 @@ impl DynamicBuilder {
 fn validate_schemas(
     schemas: &BTreeMap<String, Schema>,
     native: &BTreeMap<String, Native>,
+    kind: &str,
 ) -> Result<(), Error> {
     for (name, schema) in schemas {
         match (schema.native, native.get(name)) {
@@ -269,14 +337,14 @@ fn validate_schemas(
                 if binding.descriptor == schema.descriptor && binding.layout == schema.layout => {}
             _ => {
                 return Err(Error::new(format!(
-                    "unregistered or mismatched native component {name}"
+                    "unregistered or mismatched native {kind} {name}"
                 )));
             }
         }
     }
     for name in native.keys() {
         if !schemas.contains_key(name) {
-            return Err(Error::new(format!("missing native component {name}")));
+            return Err(Error::new(format!("missing native {kind} {name}")));
         }
     }
     Ok(())

@@ -125,11 +125,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV14",
+            "load RustCS.Bridge.DispatchV15",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV14")).as_ptr(),
+                native(OsStr::new("DispatchV15")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,

@@ -23,6 +23,9 @@ namespace RustCS.Ecs
     }
 
     [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
+    public sealed class NativeResourceAttribute : Attribute { }
+
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
     public sealed class ResourceAttribute : Attribute { }
 
     [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
@@ -461,7 +464,10 @@ namespace RustCS
             {
                 bool script = type.GetCustomAttribute<ComponentAttribute>(inherit: false) != null;
                 bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
-                bool resource = type.IsDefined(typeof(ResourceAttribute), false);
+                bool external = type.IsDefined(typeof(NativeResourceAttribute), false);
+                if (external && type.IsDefined(typeof(ResourceAttribute), false))
+                    throw new ArgumentException($"Native resource '{type}' cannot also declare [Resource].");
+                bool resource = external || type.IsDefined(typeof(ResourceAttribute), false);
                 bool message = type.IsDefined(typeof(MessageAttribute), false);
                 bool isEvent = type.IsDefined(typeof(EventAttribute), false);
                 if (!script && !native && !resource && !message && !isEvent) continue;
@@ -475,9 +481,9 @@ namespace RustCS
                     throw new ArgumentException($"Component type '{type}' must not use both [Component] and [NativeComponent].");
                 var (tag, kind, registry) = isEvent ? ('E', "Event", state.Events)
                     : message ? ('M', "Message", messages)
-                    : resource ? ('R', "Resource", resources)
+                    : resource ? (external ? 'S' : 'R', "Resource", resources)
                     : (native ? 'N' : 'C', "Component", byType);
-                var schema = native ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, kind);
+                var schema = native || external ? CreateNativeEcsComponent(type) : CreateEcsComponent(type, kind);
                 if (!byName.TryAdd(schema.Name, (tag, schema)))
                     throw new ArgumentException($"Duplicate component, resource, message or event name '{schema.Name}'.");
                 registry.Add(type, schema);
@@ -562,7 +568,8 @@ namespace RustCS
             state.Manifest = ScriptHost.Utf8.GetBytes(manifest.ToString());
             state.Startups = startups;
             state.Components = byType;
-            state.Resources = resources;
+            // Only script-owned resources participate in startup insertion.
+            state.Resources = resources.Where(pair => !pair.Value.Native).ToDictionary(pair => pair.Key, pair => pair.Value);
             plugin.Ecs = state;
         }
 

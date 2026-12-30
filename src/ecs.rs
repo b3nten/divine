@@ -30,9 +30,30 @@ impl CSharp {
     /// Expose a POD as a native column to ECS discovery. The owning backend
     /// must check this exact descriptor before binding a real component ID.
     pub fn register_ecs_pod<T: crate::CSharpPod>(&mut self) -> Result<String, Error> {
+        if self.registry.native_resources.contains(T::NAME) {
+            return Err(Error::new(format!(
+                "{} already registered as a native resource",
+                T::NAME
+            )));
+        }
         self.register_pod::<T>()?;
         let descriptor = self.registry.pod_descriptor::<T>()?.to_owned();
         self.registry.native_pods.insert(T::NAME);
+        self.enable_ecs();
+        Ok(descriptor)
+    }
+
+    /// Expose a checked POD view of a resource supplied by the ECS backend.
+    pub fn register_ecs_resource<T: crate::CSharpPod>(&mut self) -> Result<String, Error> {
+        if self.registry.native_pods.contains(T::NAME) {
+            return Err(Error::new(format!(
+                "{} already registered as a native component",
+                T::NAME
+            )));
+        }
+        self.register_pod::<T>()?;
+        let descriptor = self.registry.pod_descriptor::<T>()?.to_owned();
+        self.registry.native_resources.insert(T::NAME);
         self.enable_ecs();
         Ok(descriptor)
     }

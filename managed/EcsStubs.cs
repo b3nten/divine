@@ -8,6 +8,8 @@ namespace RustCS.Ecs
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class NativeComponentAttribute : global::System.Attribute { }
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
+    public sealed class NativeResourceAttribute : global::System.Attribute { }
+    [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class ResourceAttribute : global::System.Attribute { }
     [global::System.AttributeUsage(global::System.AttributeTargets.Struct)]
     public sealed class EventAttribute : global::System.Attribute { }

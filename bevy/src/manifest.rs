@@ -183,10 +183,11 @@ impl Manifest {
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            if let Some((kind @ ("C" | "N" | "R" | "M" | "E"), descriptor)) = line.split_once('\t')
+            if let Some((kind @ ("C" | "N" | "R" | "S" | "M" | "E"), descriptor)) =
+                line.split_once('\t')
             {
                 ensure!(!systems_started => "manifest: component or resource after system");
-                let (name, schema) = parse_schema(descriptor, kind == "N")?;
+                let (name, schema) = parse_schema(descriptor, matches!(kind, "N" | "S"))?;
                 ensure!(!components.contains_key(&name) && !resources.contains_key(&name) && !messages.contains_key(&name) && !events.contains_key(&name) => "duplicate component, resource, message or event {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
@@ -194,7 +195,7 @@ impl Manifest {
                     &mut events
                 } else if kind == "M" {
                     &mut messages
-                } else if kind == "R" {
+                } else if matches!(kind, "R" | "S") {
                     &mut resources
                 } else {
                     &mut components
@@ -275,7 +276,7 @@ impl Manifest {
                     messages: message_access,
                 });
             } else {
-                bail!("manifest: expected a C, N, R, M, E, O or U/P/F/L line");
+                bail!("manifest: expected a C, N, R, S, M, E, O or U/P/F/L line");
             }
         }
         ensure!(!components.is_empty() || !resources.is_empty() || !messages.is_empty() || !events.is_empty() || !systems.is_empty() => "manifest: expected at least one schema or system");
@@ -298,11 +299,17 @@ impl Manifest {
         for _ in 0..entities {
             spawns.push(entity(&mut r, &self.components)?);
         }
-        let resources = if self.resources.is_empty() {
+        let required = self
+            .resources
+            .values()
+            .filter(|schema| !schema.native)
+            .count();
+        let resources = if required == 0 {
             Vec::new()
         } else {
             let values = entity(&mut r, &self.resources)?;
-            ensure!(values.len() == self.resources.len() => "missing startup resource");
+            ensure!(values.iter().all(|(name, _)| !self.resources[name].native) => "native resource in startup");
+            ensure!(values.len() == required => "missing startup resource");
             values
         };
         ensure!(r.is_empty() => "trailing bytes in spawn payload");
@@ -551,7 +558,7 @@ mod tests {
     fn rejects_invalid_manifests() {
         for (text, needle) in [
             ("", "LF"), ("\u{feff}C\tA{X:f}/4/0\n", "BOM"), ("C\tA{X:f}/4/0", "LF"), ("C\tA{X:f}/4/0\r\n", "LF"),
-            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N, R, M, E, O or U"),
+            ("C\tA{X:f}/4/0\n\n", "empty line"), ("U\tG.R\tA\tB\n", "component"), ("X\tA{X:f}/4/0\n", "C, N, R, S, M, E, O or U"),
             ("C\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"), ("C\tB{X:f}/4/0\nC\tA{X:f}/4/0\n", "sorted"),
             ("N\tA{X:f}/4/0\nN\tA{X:f}/4/0\n", "duplicate component"), ("N\tA{X:f}/4/0\nC\tA{Y:f}/4/0\n", "duplicate component"),
             ("C\tB{X:f}/4/0\nN\tA{X:f}/4/0\n", "sorted"),

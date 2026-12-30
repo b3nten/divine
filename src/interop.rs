@@ -153,6 +153,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
     pub(crate) ecs: bool,
+    pub(crate) native_resources: std::collections::BTreeSet<&'static str>,
     pub(crate) native_pods: std::collections::BTreeSet<&'static str>,
     // Keyed by original name so signatures are always in a stable order.
     entries: BTreeMap<String, Entry>,
