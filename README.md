@@ -429,6 +429,39 @@ The adapter samples once in `PreUpdate` after Bevy's `InputSystems` and any scri
 
 Starfall's `graphics` build enables keyboard, mouse and the Gilrs gamepad backend with Bevy's `DefaultPlugins`. On Linux, building that backend requires `pkg-config` and the system's libudev development files. Headless hosts can use `bevy_input::InputPlugin` with injected messages, or directly update `ButtonInput<KeyCode>` and `ButtonInput<MouseButton>` without that plugin. For direct injection call `clear()` before applying each frame's transitions. [Starfall's headless loop](bevy/examples/starfall/main.rs) demonstrates this. The API covers physical controls. Text composition, platform-specific unnamed buttons, rumble and touch are outside this API.
 
+### Game states, timers and cooldowns
+
+Use `RustCS.Ecs` for simulation clocks and enum states. Store clocks in components or resources to keep their progress across compatible reloads.
+
+```cs
+[State] public enum GameState { Menu, Playing, Paused }
+[Resource] public struct Waves { public Timer Next; public Cooldown Bonus; }
+
+static class Level {
+    [System(Schedule.Startup)] static void Setup() {
+        Commands.SetState(GameState.Playing);
+        Commands.InsertResource(new Waves {
+            Next = Timer.Repeating(2), Bonus = new Cooldown(5)
+        });
+    }
+
+    [System(Schedule.Update), RunIf(GameState.Playing)]
+    static void Advance(ResMut<Waves> waves, Time time) {
+        ref var w = ref waves.Value;
+        w.Bonus.Tick(time.DeltaSeconds);
+        if (w.Next.Tick(time.DeltaSeconds)) {
+            Host.Log($"Waves due: {w.Next.Completions}");
+            if (w.Bonus.TryUse()) Host.Log("Bonus ready");
+        }
+    }
+}
+```
+
+- `Timer.Once(seconds)` finishes once until reset. `Timer.Repeating(seconds)` carries the remainder across ticks and counts missed periods up to `int.MaxValue`. `Tick` returns `JustFinished` for this step. Read `Progress`, `Finished` and `RemainingSeconds` for display. A default timer is inactive.
+- A `Cooldown` starts ready. `TryUse()` starts its delay on success. `Tick` returns true on becoming ready again. Both helpers support `Paused` and `Reset()`. Advance them explicitly in the appropriate schedule.
+- Each state is a Bevy resource. Declare a non-flags enum with `[State]` or use it in `[RunIf]`. The initial value is its zero member unless set during startup. Read it with `Res<GameState>`. Queue changes with `Commands.SetState(...)`. They take effect at phase end, so later systems in the same phase still see the original state.
+- Multiple `[RunIf]` attributes must refer to different enums and all must match. Skipped systems leave message cursors and writable change ticks untouched. Native code can call `ScriptResources::set_state(world, "GameState", "Playing")` on a cloned registry. Changing the enum schema or conditions requires restarting the plugin.
+
 ### System schedules and dependencies
 
 Use the same schedule names as Bevy. For example, movement can precede collision detection regardless of method names.

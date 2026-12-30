@@ -296,7 +296,7 @@ fn render(registry: &Registry, runtime: bool) -> String {
         out.push_str(if runtime {
             "internal static class RustCsEcsEntry { public static void Main() => global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly()); }\n"
         } else {
-            concat!(include_str!("../managed/EcsStubs.cs"), "\n", include_str!("../managed/Input.cs"))
+            concat!(include_str!("../managed/EcsStubs.cs"), "\n", include_str!("../managed/Input.cs"), "\n", include_str!("../managed/Gameplay.cs"))
         });
     }
     out.push_str(&registry.binding_source);

@@ -78,6 +78,7 @@ namespace RustCS.Ecs
     public static class Commands
     {
         public static void Trigger<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
+        public static void SetState<T>(T value) where T : unmanaged, global::System.Enum => throw new global::System.NotSupportedException();
         public static void InsertResource<T>(T value) where T : unmanaged => throw new global::System.NotSupportedException();
         public static void Spawn(params object[] components) => throw new global::System.NotSupportedException();
         public static void SpawnChild(Entity parent, params object[] components) => throw new global::System.NotSupportedException();

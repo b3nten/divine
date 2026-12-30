@@ -64,6 +64,7 @@ impl ScriptEvents {
 #[derive(Clone)]
 pub(crate) struct EventDispatch {
     pub components: Arc<ScriptComponents>,
+    pub resources: Arc<crate::ScriptResources>,
     pub events: ScriptEvents,
 }
 
@@ -138,6 +139,7 @@ impl EventDispatch {
         );
         for command in commands {
             let result = match command {
+                Command::SetState(name, member) => self.resources.set_state(world, &name, &member),
                 Command::Trigger(name, bytes) => {
                     if depth >= 32 {
                         Err(Error::new(format!(

@@ -166,6 +166,7 @@ namespace RustCS.Ecs
     public static class Commands
     {
         public static void Trigger<T>(T value) where T : unmanaged => RustCS.Bridge.TriggerEvent(value);
+        public static void SetState<T>(T value) where T : unmanaged, Enum => RustCS.Bridge.EcsSetState(value);
         public static void InsertResource<T>(T value) where T : unmanaged => RustCS.Bridge.EcsInsertResource(value);
         public static void Spawn(params object[] components) => RustCS.Bridge.EcsSpawn(components);
         public static void SpawnChild(Entity parent, params object[] components) => RustCS.Bridge.EcsSpawnChild(parent, components);
@@ -426,12 +427,14 @@ namespace RustCS
         {
             public readonly Dictionary<Type, EcsComponent> Events;
             public readonly Dictionary<Type, EcsComponent> Components;
+            public readonly Dictionary<Type, EcsComponent> Resources;
             public readonly List<byte[]> Commands = new();
             public readonly Dictionary<Type, MessageAccess> Messages;
             public CommandCollector(EcsState ecs, EcsUpdate update)
             {
                 Events = ecs.Events;
                 Components = ecs.Components;
+                Resources = ecs.Resources;
                 Messages = update.Messages;
             }
         }
@@ -494,8 +497,24 @@ namespace RustCS
             var resources = new Dictionary<Type, EcsComponent>();
             var messages = new Dictionary<Type, EcsComponent>();
             var state = new EcsState();
+
+            void RegisterState(Type type)
+            {
+                if (resources.ContainsKey(type)) return;
+                if (!type.IsEnum || type.Assembly != assembly || type.IsDefined(typeof(FlagsAttribute), false))
+                    throw new ArgumentException($"Game state '{type}' must be a script enum without [Flags].");
+                var layout = EnumLayout(type, "game state");
+                var descriptor = $"{type.Name}{{Value:{layout.Schema}}}/{layout.Size}/0";
+                var schema = new EcsComponent(type, type.Name, descriptor, layout.Size,
+                    CreateComponentWriter(type, layout), false, layout);
+                if (!byName.TryAdd(type.Name, ('G', schema)))
+                    throw new ArgumentException($"Duplicate game state or record name '{type.Name}'.");
+                resources.Add(type, schema);
+            }
+
             foreach (var type in types)
             {
+                if (type.IsDefined(typeof(StateAttribute), false)) RegisterState(type);
                 bool script = type.GetCustomAttribute<ComponentAttribute>(inherit: false) != null;
                 bool native = type.GetCustomAttribute<NativeComponentAttribute>(inherit: false) != null;
                 bool external = type.IsDefined(typeof(NativeResourceAttribute), false);
@@ -533,6 +552,17 @@ namespace RustCS
                 {
                     var attribute = method.GetCustomAttribute<SystemAttribute>(inherit: false);
                     bool observer = method.IsDefined(typeof(ObserverAttribute), false);
+                    var conditions = new HashSet<Type>();
+                    foreach (var condition in method.GetCustomAttributes<RunIfAttribute>())
+                    {
+                        if (attribute == null || attribute.Schedule == Schedule.Startup)
+                            throw new ArgumentException($"[RunIf] on '{method.Name}' requires a scheduled update system.");
+                        if (condition.State is not Enum value || !Enum.IsDefined(value.GetType(), value))
+                            throw new ArgumentException($"[RunIf] on '{method.Name}' requires a named enum value.");
+                        if (!conditions.Add(value.GetType()))
+                            throw new ArgumentException($"Duplicate state condition on '{method.Name}'.");
+                        RegisterState(value.GetType());
+                    }
                     if (observer && (attribute != null || method.IsDefined(typeof(BeforeAttribute)) || method.IsDefined(typeof(AfterAttribute))))
                         throw new ArgumentException($"Observer '{method.Name}' cannot be scheduled or ordered.");
                     if (attribute == null && !observer)
@@ -594,6 +624,10 @@ namespace RustCS
                     manifest.Append('\t').Append(access.Mode).Append(access.Schema.Name);
                     if (access.Mode == '<') state.Readers.Add((update.Key, access.Schema.Descriptor), access);
                 }
+                foreach (var condition in item.Method.GetCustomAttributes<RunIfAttribute>()
+                    .OrderBy(c => c.State.GetType().Name, StringComparer.Ordinal))
+                    manifest.Append("\t?").Append(condition.State.GetType().Name).Append('=')
+                        .Append(Enum.GetName(condition.State.GetType(), condition.State));
                 manifest.Append('\n');
                 if (plugin.Exports.ContainsKey(update.Key) || plugin.BatchExports.ContainsKey(update.Key))
                     throw new InvalidOperationException($"Export '{update.Key}' is already registered; export names must be unique.");
@@ -642,6 +676,8 @@ namespace RustCS
                     var value = type.GetGenericArguments()[0];
                     if (!resources.TryGetValue(value, out var schema))
                         throw new ArgumentException($"System '{key}' requests unregistered resource '{value}'.");
+                    if (value.IsEnum && generic == typeof(ResMut<>))
+                        throw new ArgumentException($"Game state '{value}' is read-only. Use Commands.SetState.");
                     if (!seen.Add(value))
                         throw new ArgumentException($"System '{key}' requests duplicate resource '{value}'.");
                     update.Resources.Add((generic == typeof(ResMut<>) ? '+' : '-', schema));
@@ -959,17 +995,48 @@ namespace RustCS
                 writer.Write(collector.Entities.Count);
                 foreach (byte[] entity in collector.Entities) writer.Write(entity);
                 foreach (var schema in ecs.Resources.Values)
+                {
+                    if (schema.Type.IsEnum && !collector.Resources.ContainsKey(schema.Type))
+                    {
+                        var initial = Enum.ToObject(schema.Type, 0);
+                        if (!Enum.IsDefined(schema.Type, initial))
+                            throw new InvalidOperationException($"State '{schema.Name}' needs Commands.SetState at startup or a zero member.");
+                        collector.Resources.Add(schema.Type, initial);
+                    }
                     if (!collector.Resources.ContainsKey(schema.Type))
                         throw new InvalidOperationException($"Missing startup resource '{schema.Name}'. Use Commands.InsertResource.");
+                }
                 if (ecs.Resources.Count != 0)
                     writer.Write(EncodeEntity(collector.Resources.Values.ToArray(), ecs.Resources, "InsertResource"));
             }
             EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
         }
 
+        internal static void EcsSetState<T>(T value) where T : unmanaged, Enum
+        {
+            string member = Enum.GetName(value) ?? throw new ArgumentException($"Unknown state '{value}'.");
+            if (spawnCollector is { } startup)
+            {
+                if (!startup.State.Resources.ContainsKey(typeof(T)))
+                    throw new ArgumentException($"Declare '{typeof(T)}' with [State] or use it in [RunIf].");
+                startup.Resources[typeof(T)] = value;
+                return;
+            }
+            var commands = RequireUpdateCommands("SetState");
+            if (!commands.Resources.TryGetValue(typeof(T), out var state))
+                throw new ArgumentException($"Unregistered game state '{typeof(T)}'.");
+            commands.Commands.Add(EncodeCommand(writer =>
+            {
+                writer.Write((byte)11);
+                ScriptHost.WriteString(writer, state.Name);
+                ScriptHost.WriteString(writer, member);
+            }));
+        }
+
         internal static void EcsInsertResource<T>(T value) where T : unmanaged
         {
             var collector = spawnCollector ?? throw new InvalidOperationException("Commands.InsertResource is only allowed during startup.");
+            if (typeof(T).IsEnum) throw new ArgumentException("Use Commands.SetState to initialize game states.");
             if (!collector.State.Resources.ContainsKey(typeof(T)))
                 throw new ArgumentException($"Type '{typeof(T)}' is not a registered resource.");
             if (!collector.Resources.TryAdd(typeof(T), value))

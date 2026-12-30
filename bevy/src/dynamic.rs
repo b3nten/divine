@@ -239,7 +239,9 @@ impl ScriptComponents {
             _ => {}
         }
         match command {
-            Command::Trigger(..) => unreachable!("handled in event dispatch"),
+            Command::SetState(..) | Command::Trigger(..) => {
+                unreachable!("handled in event dispatch")
+            }
             Command::WriteMessage(..) | Command::ReadMessages(_) => {
                 unreachable!("handled after each system")
             }
@@ -360,6 +362,35 @@ impl ScriptResources {
         unsafe { read_field(ptr.add(offset)) }
     }
 
+    /// Queue-free native transition to a named member of a game-state enum.
+    pub fn set_state(&self, world: &mut World, name: &str, member: &str) -> Result<(), Error> {
+        if world.id() != self.0.world {
+            return Err(Error::new("state registry belongs to another world"));
+        }
+        let value = self
+            .0
+            .schemas
+            .get(name)
+            .and_then(|schema| schema.states.get(member))
+            .ok_or_else(|| Error::new(format!("unknown game state {name}.{member}")))?;
+        let id = self.0.ids[name];
+        if state_matches(world, id, value)? {
+            return Ok(());
+        }
+        let target = world
+            .get_resource_mut_by_id(id)
+            .ok_or(Error::new("missing game state"))?;
+        // SAFETY: only G records have a state table. Values are exactly the
+        // registered enum width, and this resource is exclusively borrowed.
+        unsafe {
+            target
+                .into_inner()
+                .as_ptr()
+                .copy_from_nonoverlapping(value.as_ptr(), value.len())
+        };
+        Ok(())
+    }
+
     /// Write a scalar field and mark the resource changed. Clone the registry
     /// before borrowing the world mutably.
     pub fn write<T: Copy + 'static>(
@@ -370,6 +401,9 @@ impl ScriptResources {
         value: T,
     ) -> Result<(), Error> {
         let (id, offset) = self.field::<T>(world, name, field)?;
+        if !self.0.schemas[name].states.is_empty() {
+            return Err(Error::new("use ScriptResources::set_state for game states"));
+        }
         let adapter = self.0.adapters.get(name);
         if adapter.is_some_and(|a| !a.writable) {
             return Err(Error::new(format!("read-only resource {name}")));
@@ -391,6 +425,15 @@ impl ScriptResources {
         }
         Ok(())
     }
+}
+
+// Callers resolve IDs and comparison bytes together from a validated state schema.
+fn state_matches(world: &World, id: ComponentId, expected: &[u8]) -> Result<bool, Error> {
+    let data = world
+        .get_resource_by_id(id)
+        .ok_or(Error::new("missing game state"))?;
+    // SAFETY: state resources have one initialized integer of the checked width.
+    Ok(unsafe { std::slice::from_raw_parts(data.as_ptr(), expected.len()) } == expected)
 }
 
 struct Loaded {
@@ -579,6 +622,11 @@ impl Plugin for DynamicPlugin {
                 .collect();
             systems.push(DynamicSystem {
                 phase: system.phase,
+                conditions: system
+                    .conditions
+                    .into_iter()
+                    .map(|(name, value)| (resources.0.ids[&name], value))
+                    .collect(),
                 messages: MessageBindings::new(system.messages, messages.clone()),
                 name: system.name,
                 columns,
@@ -593,7 +641,7 @@ impl Plugin for DynamicPlugin {
             &resources.0,
             messages.clone(),
         ));
-        world.insert_resource(resources);
+        world.insert_resource(resources.clone());
         // Retain the original validated schema-to-ID mapping privately. User
         // resources may be removed or replaced, even from another world.
         world.insert_resource(components.clone());
@@ -603,6 +651,7 @@ impl Plugin for DynamicPlugin {
         let update = has(Phase::Update);
         let post = has(Phase::PostUpdate);
         let dispatch = EventDispatch {
+            resources: Arc::new(resources),
             components: Arc::new(components),
             events: ScriptEvents(Arc::new(manifest.events)),
         };
@@ -728,6 +777,16 @@ impl Runtime {
         let mut frame = ScriptReport::default();
         let mut pending = Vec::new();
         for system in systems.iter_mut().filter(|s| s.phase == *phase) {
+            match system.enabled(world) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    frame.errors.push(format!("{}: {err}", system.name));
+                    pending.clear();
+                    *failed = true;
+                    break;
+                }
+            }
             let mut commands = Vec::new();
             let result = system
                 .messages
@@ -830,6 +889,7 @@ unsafe fn borrow_resources<'a>(
 }
 
 struct DynamicSystem {
+    conditions: Vec<(ComponentId, Vec<u8>)>,
     messages: MessageBindings,
     phase: Phase,
     name: String,
@@ -840,6 +900,15 @@ struct DynamicSystem {
 }
 
 impl DynamicSystem {
+    fn enabled(&self, world: &World) -> Result<bool, Error> {
+        for (id, expected) in &self.conditions {
+            if !state_matches(world, *id, expected)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn run(
         &mut self,
         world: &mut World,

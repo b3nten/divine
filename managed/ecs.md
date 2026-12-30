@@ -1,4 +1,4 @@
-# C#-declared components, resources and systems (bridge v19)
+# C#-declared components, resources and systems (bridge v20)
 
 Opt-in `CSharp::enable_ecs(&mut self)` mode appends a generated Main to the Host source (included in the cache key) calling `global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly());`. Scripts in this mode are classes/structs with no other Main or top-level statements. Source example:
 
@@ -22,7 +22,7 @@ public static class Gameplay {
 
 ## Manifest and reload
 
-Op 9 of `DispatchV19` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
+Op 9 of `DispatchV20` emits a kind-2 UTF-8 manifest with LF-terminated lines and no BOM. The host compares the entire manifest on reload before replacing the live instance. A compatible reload skips startup and keeps all Bevy values.
 
 - Declare schemas in ordinal simple-name order across all kinds. Use `C\tHealth{Current:f,Maximum:f}/8/0,4\n` for a component, `N` for a [bound native component](mixed.md), `R` for a script resource, `S` for a Rust-owned resource, `M` for a message and `E` for an event. Names are unique across kinds. Field and type names match `[A-Z][A-Za-z0-9]*`. Both sides check the [numeric layout](batches.md), including size, alignment, offsets and absence of padding.
 - Observer lines precede scheduled systems. System lines follow in dependency order with ordinal fully qualified names breaking ties. Startup callbacks use the same ordering algorithm but are executed separately. Each line has tab-separated fields for phase (`P` PreUpdate, `F` FixedUpdate, `U` Update, `L` PostUpdate), method name, two query fields and optional resource fields. Use empty query fields for a query-free system.
@@ -104,3 +104,9 @@ After the schema declarations, emit one `O` line per observer in ordinal order b
 Command tag 7 queues a trigger with an i32-length-prefixed event name followed by a length-prefixed event record. The adapter checks the layout and releases its instance lock and all ECS borrows before calling Bevy's `World::trigger`. Native code can trigger the same `ScriptEvent` directly.
 
 Op 13 dispatches one observer. The payload contains two i32-length-prefixed UTF-8 strings (method key and full event descriptor), then exactly one packed event record. The bridge validates the key, descriptor and byte count before constructing `On<T>`. Observer output uses the op 7 command stream, with no reader acknowledgements. The Bevy observer queues each successful callback's actions for deferred application. A failed callback returns an error independently. The adapter caps nested script triggers at 32 levels.
+
+## Enum states
+
+A `G` manifest record uses the resource layout with one enum field named `Value`. Startup supplies its declared initial member in the resource payload. The system manifest appends `?EnumName=Member` tokens after message accesses, sorted by enum name. The host resolves these once to Bevy resource IDs and enum bytes. Conditions are conjunctive and checked before accessing a system's data or consuming messages. Startup and observers cannot be gated. State resources permit read-only system access.
+
+Deferred command tag 11 carries two length-prefixed UTF-8 strings, the enum name and member name. The host validates both and applies the transition in command order at the phase boundary. Assigning the existing value leaves its change tick alone. State declarations and conditions participate in reload compatibility. Inline Timer and Cooldown values use ordinary nested record layouts.

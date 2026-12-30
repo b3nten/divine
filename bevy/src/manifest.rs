@@ -21,6 +21,7 @@ pub(crate) struct Schema {
     pub layout: Layout,
     pub fields: BTreeMap<String, Field>,
     pub native: bool,
+    pub states: BTreeMap<String, Vec<u8>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Field {
@@ -44,6 +45,7 @@ pub(crate) struct Observer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct System {
     pub phase: Phase,
+    pub conditions: BTreeMap<String, Vec<u8>>,
     pub input: bool,
     pub messages: BTreeMap<String, bool>, // true for writers
     pub name: String,
@@ -88,6 +90,7 @@ pub(crate) enum Command {
     Spawn(Tree),
     SpawnChild(u64, Tree),
     Parent(u64, Option<u64>),
+    SetState(String, String),
     Despawn(u64),
     Insert(u64, Spawn),
     Remove(u64, String),
@@ -185,11 +188,14 @@ impl Manifest {
         let mut systems_started = false;
         for line in body.split('\n') {
             ensure!(!line.is_empty() => "manifest: empty line");
-            if let Some((kind @ ("C" | "N" | "R" | "S" | "M" | "E"), descriptor)) =
+            if let Some((kind @ ("C" | "N" | "R" | "S" | "M" | "E" | "G"), descriptor)) =
                 line.split_once('\t')
             {
                 ensure!(!systems_started => "manifest: component or resource after system");
-                let (name, schema) = parse_schema(descriptor, matches!(kind, "N" | "S"))?;
+                let (name, mut schema) = parse_schema(descriptor, matches!(kind, "N" | "S"))?;
+                if kind == "G" {
+                    schema.states = state_members(&name, &schema)?;
+                }
                 ensure!(!components.contains_key(&name) && !resources.contains_key(&name) && !messages.contains_key(&name) && !events.contains_key(&name) => "duplicate component, resource, message or event {name:?}");
                 ensure!(name >= last => "component {name:?} not sorted by name");
                 last = name.clone();
@@ -197,7 +203,7 @@ impl Manifest {
                     &mut events
                 } else if kind == "M" {
                     &mut messages
-                } else if matches!(kind, "R" | "S") {
+                } else if matches!(kind, "R" | "S" | "G") {
                     &mut resources
                 } else {
                     &mut components
@@ -240,6 +246,27 @@ impl Manifest {
                 let mut accesses = Vec::new();
                 let mut seen = BTreeSet::new();
                 let mut message_access = BTreeMap::new();
+                let mut conditions = BTreeMap::new();
+                let end = f
+                    .iter()
+                    .skip(3)
+                    .position(|arg| arg.starts_with('?'))
+                    .map_or(f.len(), |i| i + 3);
+                for arg in &f[end..] {
+                    let Some((state, member)) =
+                        arg.strip_prefix('?').and_then(|part| part.split_once('='))
+                    else {
+                        bail!("invalid state condition {arg:?}");
+                    };
+                    let Some(value) = resources
+                        .get(state)
+                        .and_then(|schema| schema.states.get(member))
+                    else {
+                        bail!("unknown state condition {arg:?}");
+                    };
+                    ensure!(conditions.insert(state.to_owned(), value.clone()).is_none() => "duplicate state condition {state}");
+                }
+                let f = &f[..end];
                 let end = 3 + f[3..]
                     .iter()
                     .take_while(|arg| !arg.starts_with(['<', '>']))
@@ -261,6 +288,7 @@ impl Manifest {
                         bail!("manifest: expected U resource access, got {arg:?}");
                     };
                     ensure!(resources.contains_key(resource) => "unknown resource {resource:?}");
+                    ensure!(resources[resource].states.is_empty() || arg.starts_with('-') => "game state {resource} is read-only");
                     ensure!(seen.insert(resource) => "duplicate resource {resource:?}");
                     accesses.push(ResourceAccess {
                         name: resource.to_owned(),
@@ -271,6 +299,7 @@ impl Manifest {
                 ensure!(names.insert(name.to_owned()) => "duplicate system {name:?}");
                 systems.push(System {
                     phase,
+                    conditions,
                     input,
                     name: name.to_owned(),
                     columns,
@@ -360,6 +389,10 @@ pub(crate) fn commands(
             8 => Command::SpawnChild(entity_id(&mut r)?, tree(&mut r, schemas, 1)?),
             9 => Command::Parent(entity_id(&mut r)?, Some(entity_id(&mut r)?)),
             10 => Command::Parent(entity_id(&mut r)?, None),
+            11 => Command::SetState(
+                string(&mut r, "state name length", "state name")?.to_owned(),
+                string(&mut r, "member name length", "member name")?.to_owned(),
+            ),
             _ => bail!("unknown command tag {tag}"),
         };
         commands.push(command);
@@ -625,12 +658,45 @@ fn parse_schema(descriptor: &str, native: bool) -> Result<(String, Schema), Erro
             layout,
             fields,
             native,
+            states: BTreeMap::new(),
         },
     ))
 }
 
+// State resources are exactly one validated enum at offset zero. Reuse the
+// checked discriminants for both schedule conditions and deferred commands.
+fn state_members(name: &str, schema: &Schema) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let field = schema
+        .fields
+        .get("Value")
+        .ok_or(Error::new("missing state field"))?;
+    ensure!(schema.fields.len() == 1 && field.offset == 0 && schema.layout.size() <= 8 => "bad state layout");
+    let prefix = format!("{name}{{Value:~{}:{name};", field.tag as char);
+    let members = schema
+        .descriptor
+        .strip_prefix(&prefix)
+        .and_then(|tail| tail.split_once('}'))
+        .ok_or(Error::new("invalid state enum"))?
+        .0;
+    let mut states = BTreeMap::new();
+    for item in members.split(';') {
+        let (member, value) = item
+            .split_once('=')
+            .ok_or(Error::new("invalid state member"))?;
+        let value = value
+            .parse::<i128>()
+            .map_err(|_| Error::new("invalid state value"))?;
+        states.insert(
+            member.to_owned(),
+            value.to_le_bytes()[..schema.layout.size()].to_vec(),
+        );
+    }
+    Ok(states)
+}
+
 impl Schema {
     pub fn validate_flags(&self, bytes: &[u8]) -> Result<(), Error> {
+        ensure!(self.states.is_empty() || self.states.values().any(|s| s == bytes) => "unknown game state value");
         for (name, field) in &self.fields {
             if field.tag == b'b' {
                 ensure!(matches!(bytes.get(field.offset), Some(0 | 1)) => "invalid boolean byte for {name}");
