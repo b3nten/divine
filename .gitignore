@@ -4,3 +4,6 @@
 **/RustCS.Generated.csproj
 /examples/**/bin/
 /examples/**/obj/
+
+/bevy/examples/**/bin/
+/bevy/examples/**/obj/

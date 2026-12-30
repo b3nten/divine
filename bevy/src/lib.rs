@@ -11,6 +11,8 @@ mod assets;
 pub use assets::ScriptAssets;
 mod dynamic;
 mod events;
+#[cfg(feature = "graphics")]
+mod graphics;
 mod input;
 mod manifest;
 mod messages;

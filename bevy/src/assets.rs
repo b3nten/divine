@@ -11,6 +11,19 @@ use std::{
 struct Registry<A: Asset> {
     names: HashMap<String, AssetId>,
     handles: HashMap<AssetId, Handle<A>>,
+    keys: HashMap<bevy_asset::AssetId<A>, Vec<AssetId>>,
+}
+
+impl<A: Asset> Registry<A> {
+    fn unbind(&mut self, id: AssetId) -> Option<Handle<A>> {
+        let old = self.handles.remove(&id)?;
+        let keys = self.keys.get_mut(&old.id()).unwrap();
+        keys.retain(|key| *key != id);
+        if keys.is_empty() {
+            self.keys.remove(&old.id());
+        }
+        Some(old)
+    }
 }
 
 /// A shared registry of Bevy handles. Clones point at the same registry.
@@ -37,8 +50,26 @@ impl<A: Asset> ScriptAssets<A> {
                 id
             }
         };
+        store.unbind(id);
+        store.keys.entry(handle.id()).or_default().push(id);
         store.handles.insert(id, handle);
         Ok(id)
+    }
+
+    /// Find the key registered under this name.
+    pub fn lookup(&self, name: &str) -> Option<AssetId> {
+        self.0.read().unwrap().names.get(name).copied()
+    }
+
+    /// Find a registered key for a native handle. Aliases use the earliest binding.
+    pub fn key_for(&self, handle: &Handle<A>) -> Option<AssetId> {
+        self.0
+            .read()
+            .unwrap()
+            .keys
+            .get(&handle.id())?
+            .first()
+            .copied()
     }
 
     /// Resolve a script key. Empty, removed and foreign keys return None.
@@ -50,7 +81,7 @@ impl<A: Asset> ScriptAssets<A> {
     pub fn remove(&self, name: &str) -> Option<Handle<A>> {
         let mut store = self.0.write().unwrap();
         let id = store.names.remove(name)?;
-        store.handles.remove(&id)
+        store.unbind(id)
     }
 }
 
@@ -61,17 +92,11 @@ impl DynamicBuilder {
         let assets = ScriptAssets(Arc::new(RwLock::new(Registry {
             names: HashMap::new(),
             handles: HashMap::new(),
+            keys: HashMap::new(),
         })));
         let lookup = assets.clone();
         self.host.register_function(function, move |name: String| {
-            lookup
-                .0
-                .read()
-                .unwrap()
-                .names
-                .get(&name)
-                .copied()
-                .unwrap_or_default()
+            lookup.lookup(&name).unwrap_or_default()
         })?;
         Ok(assets)
     }

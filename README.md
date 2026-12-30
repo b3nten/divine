@@ -212,6 +212,42 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 `rust-cs-bevy` uses Bevy 0.20.1 app, ECS, input, time, transform and window types. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
 
+### Built-in 2D graphics
+
+With the `graphics` feature, [Game.cs](bevy/examples/sprites/Game.cs) spawns a camera, requests a PNG and animates twelve native Bevy sprites. The [Rust host](bevy/examples/sprites/main.rs) installs the plugins and bindings.
+
+```sh
+cargo run -p rust-cs-bevy --features graphics --example sprites
+cargo run -p rust-cs-bevy --features graphics --example sprites -- --headless
+cargo run -p rust-cs-bevy --features graphics --example sprites -- --generate
+```
+
+Call `register_graphics` after installing Bevy's asset and image plugins. It includes the translation binding from `register_transform()`. Use the app's asset server so script and native handles resolve in the same registry.
+
+```rust
+let mut builder = DynamicPlugin::builder(CSharp::new());
+let images = builder.register_graphics(app.world().resource::<AssetServer>())?;
+let game = unsafe { builder.load("scripts")? };
+app.insert_resource(images).add_plugins(game);
+```
+
+```csharp
+// Inside a startup system
+Commands.Spawn(new Camera2d());
+Commands.Spawn(
+    new Transform { X = 20, Y = 40 },
+    new Sprite {
+        Image = Host.LoadImage("spark.png"),
+        Tint = new Color { R = 1, G = 1, B = 1, A = 1 },
+        Width = 48, Height = 48
+    });
+```
+
+- `Host.LoadImage(path)` reuses a named binding or requests a Bevy image relative to the asset root. `Host.Image(name)` only looks up a binding. `Host.ImageReady(handle)` checks Bevy's asynchronous load status. A nonempty handle can still be pending or failed. The returned `ScriptAssets<Image>` holds strong handles until removal or registry teardown.
+- `Sprite.Tint` uses sRGBA channels in 0–1. Set alpha explicitly because a default C# color is transparent. Positive width and height override the image size. Leave the image empty for a solid rectangle. Native sprites keep unrelated fields such as flipping and atlas data. Unregistered native textures read as empty and survive tint or size edits. Use `images.insert(name, handle)` to expose them.
+- `Transform` exposes writable local X/Y/Z. `GlobalTransform` exposes read-only world translation after Bevy's transform propagation. `Visibility.Hidden` overrides `Visible`. Setting both false restores inherited visibility.
+- `Camera2d` is a marker. Its read-only `Present` field always reads true on matching rows. Change the required `Camera.Active` field to switch a camera on or off. The example uses `sync_script_delta` for windowed frame timing.
+
 ### Starfall: a playable mixed-component example
 
 ```sh

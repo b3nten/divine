@@ -32,23 +32,30 @@ pub(crate) trait Projection: Send + Sync {
     unsafe fn commit(&self, dst: *mut u8);
 }
 
-struct Buffer<C, P> {
+struct Buffer<C, P, Read, Write> {
     values: Vec<P>,
-    read: fn(&C) -> P,
-    write: Option<fn(&mut C, P)>,
+    read: Read,
+    write: Option<Write>,
+    marker: std::marker::PhantomData<fn(&C)>,
 }
 
-impl<C: Component, P: CSharpPod + Send + Sync> Projection for Buffer<C, P> {
+impl<C, P, Read, Write> Projection for Buffer<C, P, Read, Write>
+where
+    C: Component,
+    P: CSharpPod + Send + Sync,
+    Read: Fn(&C) -> P + Send + Sync,
+    Write: Fn(&mut C, P) + Send + Sync,
+{
     unsafe fn stage(&mut self, src: *const u8, count: usize) -> *mut u8 {
         // SAFETY: registration couples C's component ID to this buffer factory.
         let source = unsafe { std::slice::from_raw_parts(src.cast::<C>(), count) };
         self.values.clear();
-        self.values.extend(source.iter().map(self.read));
+        self.values.extend(source.iter().map(&self.read));
         self.values.as_mut_ptr().cast()
     }
 
     unsafe fn commit(&self, dst: *mut u8) {
-        let write = self.write.expect("validated writable projection");
+        let write = self.write.as_ref().expect("validated writable projection");
         // SAFETY: same contiguous column, exclusively borrowed through dispatch.
         let native = unsafe { std::slice::from_raw_parts_mut(dst.cast::<C>(), self.values.len()) };
         for (value, view) in native.iter_mut().zip(&self.values) {
@@ -71,15 +78,23 @@ impl Adapter {
         read: fn(&C) -> P,
         write: Option<fn(&mut C, P)>,
     ) -> Self {
+        Self::captured(read, write)
+    }
+
+    fn captured<C: Component, P: CSharpPod + Send + Sync>(
+        read: impl Fn(&C) -> P + Clone + Send + Sync + 'static,
+        write: Option<impl Fn(&mut C, P) + Clone + Send + Sync + 'static>,
+    ) -> Self {
         Self {
+            writable: write.is_some(),
             buffer: Arc::new(move || {
-                Box::new(Buffer {
+                Box::new(Buffer::<C, _, _, _> {
                     values: Vec::new(),
-                    read,
-                    write,
+                    read: read.clone(),
+                    write: write.clone(),
+                    marker: std::marker::PhantomData,
                 })
             }),
-            writable: write.is_some(),
             insert: None,
         }
     }
@@ -151,19 +166,35 @@ impl DynamicBuilder {
         self.bind::<C, P>(Some(Adapter::new(read, None)))
     }
 
+    // A marker supports structural commands but has no writable payload.
+    #[cfg(feature = "graphics")]
+    pub(crate) fn register_marker<C, P>(&mut self, read: fn(&C) -> P) -> Result<(), Error>
+    where
+        C: Component + Default,
+        P: CSharpPod + Send + Sync,
+    {
+        let mut adapter = Adapter::new(read, None);
+        adapter.insert = Some(Arc::new(|entity, _| {
+            if !entity.contains::<C>() {
+                entity.insert(C::default());
+            }
+        }));
+        self.bind::<C, P>(Some(adapter))
+    }
+
     /// Also allow Spawn, Insert and Remove. Insert patches an existing C
     /// through the setter and calls create only when the component is absent.
     pub fn register_component_adapter_with_constructor<C, P>(
         &mut self,
-        read: fn(&C) -> P,
-        write: fn(&mut C, P),
-        create: fn(P) -> C,
+        read: impl Fn(&C) -> P + Clone + Send + Sync + 'static,
+        write: impl Fn(&mut C, P) + Clone + Send + Sync + 'static,
+        create: impl Fn(P) -> C + Send + Sync + 'static,
     ) -> Result<(), Error>
     where
         C: Component<Mutability = Mutable>,
         P: CSharpPod + Send + Sync,
     {
-        let mut adapter = Adapter::new(read, Some(write));
+        let mut adapter = Adapter::captured(read, Some(write.clone()));
         adapter.insert = Some(Arc::new(move |entity, bytes| {
             assert_eq!(bytes.len(), size_of::<P>());
             // SAFETY: P admits every bit pattern, with the validated byte length.
