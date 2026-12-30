@@ -123,6 +123,44 @@ Host.Export("move", (Position p, float dt) => {
 - Values are **copied**, not shared. Return the changed struct to keep edits. The [wire contract](managed/structs.md) checks the full schema, including nested field names, types and order, and serializes fields individually. No struct memory, references or pointers cross the boundary.
 - Generate editor support with `cargo run --example structs -- --generate`. The editor sees the same public fields and function signatures without runtime codec dependencies.
 
+## Rust-owned objects
+
+Use `CSharpType` when the script should work on a **copy**, and `CSharpObject` when it should mutate **the original**. Try `cargo run --example objects` to play the [arena script](examples/arena/Main.cs) with a [Rust-owned player](examples/objects.rs). Type `attack`, `guard`, `reload` or `quit`. Reload resets the C# enemy and turn counter, but the Rust player retains its health. Use `cargo run --example objects -- --generate` for IDE bindings.
+
+```rust
+use rust_cs::{CSharp, CSharpObject, csharp};
+
+#[derive(CSharpObject)]
+struct Player { health: i32 }
+
+#[csharp]
+impl Player {
+    pub fn damage(&mut self, amount: i32) { self.health -= amount; }
+    pub fn is_alive(&self) -> bool { self.health > 0 }
+}
+
+let mut cs = CSharp::new();
+let players = cs.register_object_type::<Player>()?;
+let player = players.insert(Player { health: 100 })?;
+cs.register_function("get_player", move || player)?;
+let game = cs.load("scripts")?;
+assert_eq!(players.with(player, |p| p.health)?, 75);
+```
+
+```csharp
+using RustCS;
+
+var player = Host.GetPlayer();
+player.Damage(25);
+if (!player.IsAlive()) Host.Log("Player died!");
+```
+
+- Put `#[csharp]` on one inherent `impl` per non-generic `Send + 'static` object type. Only public, synchronous instance methods with `&self` or `&mut self` are exposed. Fields stay private to Rust. Methods can take up to three additional arguments; the receiver occupies the fourth wire slot.
+- `Handle<Player>` is a copyable token, not a Rust reference. Register each object type **before** using its handles in signatures. Functions, methods and script exports can pass or return handles directly, but value structs cannot contain them. In C#, `==` compares the Rust identity; don't use `ReferenceEquals` across calls.
+- Use `players.with` or `players.with_mut` for scoped access. Access is exclusive per object, including reads. Conflicting access returns an error rather than waiting. A panic poisons only that object; it can still be removed.
+- `players.remove(player)?` returns the owned value and invalidates all aliases. Access through stale or foreign handles fails even if Rust has reused the slot. Without explicit removal, the object lives until the last store owner drops, including host and plugin snapshots. C# garbage collection doesn't remove Rust objects.
+- Reload doesn't undo Rust-side mutations, including calls made during a startup that later throws. These handles are for **trusted** scripts, not access control. See the [object contract](managed/objects.md) for details.
+
 ## Optional editor setup
 
 `cargo run -- --generate examples/gameplay` generates `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` for the built-in host. For custom functions, **generate from the application's registry** after registration: `cs.generate_project("scripts")?`. Try `cargo run --example interop -- --generate` for the combat project's full API.
@@ -152,6 +190,6 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
 
-The current bridge discovers delegate signatures via reflection and boxes and serializes arguments by value. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
+The current bridge discovers delegate signatures via reflection. Value arguments are copied; object arguments carry a typed handle. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT, Bevy bindings and managed DLL input are not implemented here.
