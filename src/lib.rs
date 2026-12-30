@@ -8,15 +8,17 @@ mod bindings;
 mod host;
 mod interop;
 mod reload;
+mod store;
 mod value;
 
-pub use rust_cs_derive::CSharpType;
+pub use rust_cs_derive::{CSharpObject, CSharpType, csharp};
+pub use store::{CSharpObject, Handle, ObjectStore};
 pub use value::CSharpType;
 
 // Expansion target for #[derive(CSharpType)]; not a stable manual codec API.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::interop::Cursor;
+    pub use crate::interop::{Cursor, Methods, ObjectMethods};
     pub use crate::value::{Field, field, read_field, write_field};
 }
 
@@ -67,6 +69,14 @@ impl CSharp {
     /// is automatic for types used in registered Rust function signatures.
     pub fn register_type<T: CSharpType>(&mut self) -> Result<(), Error> {
         self.registry.register_type::<T>()
+    }
+
+    /// Register a Rust-owned type and its public `#[csharp]` methods. Repeated
+    /// registrations on the same host return a clone of the original store.
+    pub fn register_object_type<T: interop::ObjectMethods>(
+        &mut self,
+    ) -> Result<ObjectStore<T>, Error> {
+        self.registry.register_object_type::<T>()
     }
 
     /// Register a Rust callback, e.g. `add_score` becomes `Host.AddScore` in C#.

@@ -136,6 +136,52 @@ fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
     writeln!(out, "    }}").unwrap();
 }
 
+fn render_method(out: &mut String, sig: &Signature, instance: bool, runtime: bool) {
+    let result = csharp_type(sig.result);
+    let modifier = if instance { "" } else { "static " };
+    write!(out, "        public {modifier}{result} {}(", sig.method).unwrap();
+    let mut args = if instance {
+        String::from(", this")
+    } else {
+        String::new()
+    };
+    for (index, ty) in sig.args.iter().skip(usize::from(instance)).enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        write!(out, "{} arg{index}", csharp_type(ty)).unwrap();
+        write!(args, ", arg{index}").unwrap();
+    }
+    out.push_str(") => ");
+    if !runtime {
+        writeln!(out, "{STUB_BODY};").unwrap();
+        return;
+    }
+    let invoke = format!("{SH}.Invoke(\"{}\", typeof({result}){args})", sig.name);
+    if sig.result == "void" {
+        writeln!(out, "_ = {invoke};").unwrap();
+    } else {
+        writeln!(out, "({result}){invoke}!;").unwrap();
+    }
+}
+
+fn render_object(out: &mut String, registry: &Registry, ty: &ValueType, runtime: bool) {
+    let name = ty.name;
+    if runtime {
+        writeln!(out, "\n    [global::RustCS.RustValueAttribute(\"@{name}\")]\n    public sealed class {name} : global::RustCS.RustObject\n    {{\n        internal {name}(ulong key) : base(key) {{ }}").unwrap();
+    } else {
+        writeln!(
+            out,
+            "\n    public sealed class {name}\n    {{\n        internal {name}(ulong key) {{ }}"
+        )
+        .unwrap();
+    }
+    for sig in registry.methods(name) {
+        render_method(out, sig, true, runtime);
+    }
+    out.push_str("    }\n");
+}
+
 fn render(registry: &Registry, runtime: bool) -> String {
     let mut out = format!("{CSHARP_HEADER}{HOST_HEADER}\n");
     for (signature, call) in WRAPPERS {
@@ -144,31 +190,15 @@ fn render(registry: &Registry, runtime: bool) -> String {
         writeln!(out, "        public static {signature} => {body};").unwrap();
     }
     for sig in ordered(registry) {
-        let result = csharp_type(sig.result);
-        let mut head = format!("public static {result} {}(", sig.method);
-        for (i, ty) in sig.args.iter().enumerate() {
-            if i > 0 {
-                head.push_str(", ");
-            }
-            write!(head, "{} arg{i}", csharp_type(ty)).unwrap();
-        }
-        head.push(')');
-        if !runtime {
-            writeln!(out, "        {head} => {STUB_BODY};").unwrap();
-            continue;
-        }
-        let args: String = (0..sig.args.len()).map(|i| format!(", arg{i}")).collect();
-        let invoke = format!("{SH}.Invoke(\"{}\", typeof({result}){args})", sig.name);
-        let body = if sig.result == "void" {
-            format!("_ = {invoke}")
-        } else {
-            format!("({result}){invoke}!")
-        };
-        writeln!(out, "        {head} => {body};").unwrap();
+        render_method(&mut out, sig, false, runtime);
     }
     out.push_str("    }\n");
     for ty in registry.structs() {
-        render_struct(&mut out, ty, runtime);
+        if ty.object {
+            render_object(&mut out, registry, ty, runtime);
+        } else {
+            render_struct(&mut out, ty, runtime);
+        }
     }
     out.push_str("}\n");
     out

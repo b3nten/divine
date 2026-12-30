@@ -110,11 +110,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV4",
+            "load RustCS.Bridge.DispatchV5",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV4")).as_ptr(),
+                native(OsStr::new("DispatchV5")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -245,7 +245,7 @@ pub(crate) fn call(
         errors: Vec::new(),
         reply: Vec::new(),
     };
-    // SAFETY: the bridge only borrows bytes and ctx during DispatchV4. Both
+    // SAFETY: the bridge only borrows bytes and ctx during DispatchV5. Both
     // callbacks run synchronously, never concurrently or recursively.
     let result = unsafe {
         (guard.dispatch)(

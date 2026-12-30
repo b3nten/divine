@@ -81,7 +81,7 @@ public static class ScriptHost
     }
 }
 
-[AttributeUsage(AttributeTargets.Struct, Inherited = false, AllowMultiple = false)]
+[AttributeUsage(AttributeTargets.Struct | AttributeTargets.Class, Inherited = false, AllowMultiple = false)]
 public sealed class RustValueAttribute : Attribute
 {
     public string Schema { get; }
@@ -97,6 +97,12 @@ public interface IRustValue
 {
     void Write(BinaryWriter writer);
     void Read(BinaryReader reader);
+}
+
+public abstract class RustObject
+{
+    internal readonly ulong key;
+    protected RustObject(ulong key) => this.key = key;
 }
 
 // Native contract: managed/ABI.md and managed/interop.md. Rust serializes calls.
@@ -195,7 +201,7 @@ public static unsafe class Bridge
             ? new ValueSpec(TagVoid, null, result)
             : SpecOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
         var fn = invokeFn;
-        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV4 call.");
+        if (fn == null) throw new InvalidOperationException("Host calls require an active dispatch call.");
         if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
@@ -206,7 +212,7 @@ public static unsafe class Bridge
             for (int i = 0; i < args.Length; i++)
             {
                 object arg = args[i] ?? throw new ArgumentException(
-                    $"Host call '{name}' argument {i} is null; strings must not be null.", nameof(args));
+                    $"Host call '{name}' argument {i} is null; arguments must not be null.", nameof(args));
                 var argSpec = SpecOf(arg.GetType()) ?? throw new ArgumentException(
                     $"Host call '{name}' argument {i} has unsupported type '{arg.GetType()}'.", nameof(args));
                 WriteWireType(writer, argSpec);
@@ -264,7 +270,7 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV4(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV5(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
     {
@@ -397,6 +403,17 @@ public static unsafe class Bridge
         }
         catch (EndOfStreamException) { throw new ArgumentException($"Host call '{name}' reply: truncated."); }
     }
+    private static bool IsHandleSchema(string? schema) => schema is { Length: > 1 } && schema[0] == '@';
+    private static bool IsHandle(ValueSpec spec) => spec.Tag == TagStruct && IsHandleSchema(spec.Schema);
+    private static string? ProxySchema(Type t)
+    {
+        if (!t.IsClass || !t.IsVisible || !t.IsSealed || t.IsGenericType || !typeof(RustObject).IsAssignableFrom(t)) return null;
+        var attribute = t.GetCustomAttribute<RustValueAttribute>(inherit: false);
+        if (attribute == null || !IsHandleSchema(attribute.Schema)) return null;
+        if (t.GetConstructors(BindingFlags.Instance | BindingFlags.Public).Length != 0) return null;
+        if (t.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(ulong) }, null) == null) return null;
+        return attribute.Schema;
+    }
     private static ValueSpec? SpecOf(Type t)
     {
         if (t == typeof(bool)) return new ValueSpec(TagBool, null, t);
@@ -407,10 +424,11 @@ public static unsafe class Bridge
         if (t == typeof(float)) return new ValueSpec(TagFloat, null, t);
         if (t == typeof(double)) return new ValueSpec(TagDouble, null, t);
         if (t == typeof(string)) return new ValueSpec(TagString, null, t);
+        if (ProxySchema(t) is { } handleSchema) return new ValueSpec(TagStruct, handleSchema, t);
         if (t.IsValueType && !t.IsPrimitive && !t.IsEnum && typeof(IRustValue).IsAssignableFrom(t))
         {
             var attribute = t.GetCustomAttribute<RustValueAttribute>(inherit: false);
-            if (attribute != null) return new ValueSpec(TagStruct, attribute.Schema, t);
+            if (attribute != null && !IsHandleSchema(attribute.Schema)) return new ValueSpec(TagStruct, attribute.Schema, t);
         }
         return null;
     }
@@ -439,7 +457,7 @@ public static unsafe class Bridge
         if (spec.Tag == TagStruct) ScriptHost.WriteString(writer, spec.Schema!);
     }
     private static string Describe(byte tag, string? schema) =>
-        tag == TagStruct ? $"struct '{schema}'" : DescribeTag(tag);
+        tag == TagStruct ? (IsHandleSchema(schema) ? $"handle '{schema}'" : $"struct '{schema}'") : DescribeTag(tag);
     private static string Describe(ValueSpec spec) => Describe(spec.Tag, spec.Schema);
     private static string Describe(WireType type) => Describe(type.Tag, type.Schema);
     private static string DescribeTag(byte tag) => tag switch
@@ -451,6 +469,13 @@ public static unsafe class Bridge
     {
         if (spec.Tag == TagStruct)
         {
+            if (IsHandle(spec))
+            {
+                ulong key = reader.ReadUInt64();
+                var ctor = spec.ClrType.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(ulong) }, null)
+                    ?? throw new InvalidOperationException($"Unsupported object proxy type '{spec.ClrType}'.");
+                return ctor.Invoke(new object[] { key });
+            }
             object value = Activator.CreateInstance(spec.ClrType)
                 ?? throw new InvalidOperationException($"Could not create struct value of type '{spec.ClrType}'.");
             ((IRustValue)value).Read(reader);
@@ -472,6 +497,13 @@ public static unsafe class Bridge
         if (spec.Tag == TagVoid) return;
         if (spec.Tag == TagStruct)
         {
+            if (IsHandle(spec))
+            {
+                if (value is not RustObject handle || value.GetType() != spec.ClrType)
+                    throw new InvalidOperationException($"Expected handle '{spec.Schema}' value, got {(value == null ? "null" : $"'{value.GetType()}'")}.");
+                writer.Write(handle.key);
+                return;
+            }
             if (value == null || !spec.ClrType.IsInstanceOfType(value))
                 throw new InvalidOperationException($"Expected struct '{spec.Schema}' value, got {(value == null ? "null" : $"'{value.GetType()}'")}.");
             ((IRustValue)value).Write(writer);

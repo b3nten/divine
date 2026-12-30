@@ -1,10 +1,10 @@
-# Typed calls (bridge v4)
+# Typed calls (bridge v5)
 
 See [ABI.md](ABI.md) for dispatch operations and callback lifetimes. A script export invocation (op 4) and a call back into Rust (`invoke`) use the same wire format. This is a control interface for scalar and struct values, not a bulk ECS data transport.
 
 - **Request**: length-prefixed name, expected return descriptor, one byte argument count (0–4), then each argument as a type descriptor followed immediately by its value. No trailing bytes.
 - **Response**: return descriptor followed by its value. For `void` the response is just `v`.
-- **Descriptors**: one-byte scalar tag, or `S` followed by a length-prefixed canonical [struct schema](structs.md). Struct fields are encoded in declaration order without additional tags.
+- **Descriptors**: one-byte scalar tag, or `S` followed by a length-prefixed canonical [struct schema](structs.md). Struct fields are encoded in declaration order without additional tags. A schema beginning with `@` is a [Rust-owned object handle](objects.md), encoded as a single `ulong` rather than inline fields.
 - **Tags**: ASCII `v` void (return only), `b` bool (one byte 0 or 1), `i` int, `u` uint, `l` long, `L` ulong, `f` float, `d` double, `s` string. Numbers are little-endian. Strings are non-null UTF-8 prefixed by a little-endian signed i32 byte length, not `BinaryWriter.Write(string)`.
 - **Callback**: `invoke(context, request, length, &reply)` returns a positive reply length on success, a negative byte count for UTF-8 errors, or zero for a protocol failure. Rust owns the reply until the next invoke or dispatch return. C# consumes it immediately.
 

@@ -26,6 +26,7 @@ pub struct ValueType {
     pub name: &'static str,
     pub tag: u8,
     pub fields: &'static [Field],
+    pub(crate) object: bool,
     pub rust_id: fn() -> TypeId,
 }
 
@@ -35,6 +36,7 @@ impl ValueType {
             name: T::CSHARP,
             tag: T::TAG,
             fields: T::FIELDS,
+            object: T::OBJECT,
             rust_id: TypeId::of::<T>,
         }
     }
@@ -46,6 +48,11 @@ impl ValueType {
     }
 
     fn append_schema(&self, out: &mut String) {
+        if self.object {
+            out.push('@');
+            out.push_str(self.name);
+            return;
+        }
         if self.tag != b'S' {
             out.push(char::from(self.tag));
             return;
@@ -72,6 +79,17 @@ impl Structs {
         self.0.values()
     }
 
+    pub fn register_object(&mut self, ty: ValueType) -> Result<(), Error> {
+        if self.0.contains_key(ty.name) {
+            return Err(Error(format!(
+                "conflicting Rust types map to RustCS.{}",
+                ty.name
+            )));
+        }
+        self.0.insert(ty.name, ty);
+        Ok(())
+    }
+
     pub fn register(&mut self, types: impl IntoIterator<Item = ValueType>) -> Result<(), Error> {
         // Stage new names separately: a failed nested registration must not
         // change either generated source or the plugin compilation cache key.
@@ -86,6 +104,12 @@ impl Structs {
                     )));
                 }
                 continue;
+            }
+            if ty.object {
+                return Err(Error(format!(
+                    "register_object_type::<{}>() before binding handles",
+                    ty.name
+                )));
             }
             pending.insert(ty.name, ty);
             stack.extend(ty.fields.iter().map(|f| f.ty).filter(|t| t.tag == b'S'));
@@ -111,6 +135,10 @@ impl Structs {
 }
 
 pub const fn field<T: Arg>(name: &'static str) -> Field {
+    assert!(
+        !T::OBJECT,
+        "handles cannot be embedded in CSharpType fields"
+    );
     Field {
         name,
         ty: ValueType::of::<T>(),
