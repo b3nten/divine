@@ -169,3 +169,44 @@ fn cached_reload_keeps_the_registered_schema_and_uses_the_new_closure() {
         assert_eq!(game.call::<Vec2>("origin", ()).unwrap().x, x);
     }
 }
+
+#[test]
+fn null_fields_and_wrong_host_schemas_fail_before_a_rust_call() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let captured = count.clone();
+    let mut cs = CSharp::new();
+    cs.register_type::<Velocity>().unwrap();
+    cs.register_type::<Player>().unwrap();
+    cs.register_function("touch", move |point: Vec2| {
+        captured.fetch_add(1, Ordering::Relaxed);
+        point
+    })
+    .unwrap();
+    let dir = tempdir().unwrap();
+    // Invoke the bridge directly to exercise the wire checks that normally
+    // sit behind generated, statically typed Host methods.
+    fs::write(dir.path().join("Game.cs"), r#"
+        using RustCS;
+        Host.Export("wrong_arg", () => { ScriptHost.Invoke("touch", typeof(Vec2), new Velocity()); });
+        Host.Export("wrong_result", () => { ScriptHost.Invoke("touch", typeof(Velocity), new Vec2()); });
+        Host.Export("null", () => new Player());
+        Host.Export("valid", () => Host.Touch(new Vec2 { X = 3 }));
+    "#).unwrap();
+    let mut game = cs.load(dir.path()).unwrap();
+    for export in ["wrong_arg", "wrong_result"] {
+        let error = game.call::<()>(export, ()).unwrap_err().to_string();
+        assert!(error.contains("struct mismatch"), "{error}");
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    let error = game.call::<Player>("null", ()).unwrap_err().to_string();
+    assert!(
+        error.contains("Player.DisplayName cannot be null"),
+        "{error}"
+    );
+    assert_eq!(game.call::<Vec2>("valid", ()).unwrap().x, 3.);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}

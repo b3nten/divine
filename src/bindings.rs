@@ -42,7 +42,7 @@ fn csharp_type(name: &str) -> String {
     }
 }
 
-fn write_field(out: &mut String, field: &Field) {
+fn write_field(out: &mut String, owner: &str, field: &Field) {
     match field.ty.tag {
         b'b' | b'i' | b'u' | b'l' | b'L' | b'f' | b'd' => {
             writeln!(out, "            writer.Write(this.{});", field.name).unwrap();
@@ -50,7 +50,7 @@ fn write_field(out: &mut String, field: &Field) {
         b's' => {
             writeln!(
                 out,
-                "            {SH}.WriteString(writer, this.{});",
+                "            {SH}.WriteString(writer, this.{0} ?? throw new global::System.InvalidOperationException(\"RustCS.{owner}.{0} cannot be null.\"));",
                 field.name
             )
             .unwrap();
@@ -119,7 +119,7 @@ fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
         .unwrap();
         writeln!(out, "        {{").unwrap();
         for field in ty.fields {
-            write_field(out, field);
+            write_field(out, ty.name, field);
         }
         writeln!(out, "        }}").unwrap();
         writeln!(
@@ -436,7 +436,8 @@ mod tests {
             "            global::RustCS.ScriptHost.WriteStruct(writer, this.Position);",
             "            writer.Write(this.Health);",
             "            writer.Write(this.Alive);",
-            "            global::RustCS.ScriptHost.WriteString(writer, this.Label);",
+            "global::RustCS.ScriptHost.WriteString(writer, this.Label ?? throw",
+            "RustCS.Player.Label cannot be null.",
             "        void global::RustCS.IRustValue.Read(global::System.IO.BinaryReader reader)",
             "            this.Position = global::RustCS.ScriptHost.ReadStruct<global::RustCS.Vec2>(reader);",
             "            this.Health = reader.ReadInt32();",
