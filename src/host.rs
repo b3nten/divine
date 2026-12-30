@@ -1,10 +1,11 @@
 //! The only native interop in the prototype. Signatures follow the .NET 10
 //! hostfxr.h and coreclr_delegates.h headers, then managed/ABI.md.
-use crate::Error;
+use crate::{Error, interop::Registry};
 use libloading::Library;
 use std::{
+    cell::RefCell,
     ffi::{OsStr, c_void},
-    path::Path,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{Mutex, OnceLock},
 };
@@ -46,7 +47,8 @@ type LoadAssembly = unsafe extern "system" fn(
     *mut Handle,
 ) -> i32;
 type Emit = unsafe extern "C" fn(Handle, i32, *const u8, i32);
-type Dispatch = unsafe extern "C" fn(i32, i64, *const u8, i32, f32, Handle, Emit) -> i64;
+type Invoke = unsafe extern "C" fn(Handle, *const u8, i32, *mut *const u8) -> i32;
+type Dispatch = unsafe extern "C" fn(i32, i64, *const u8, i32, f32, Handle, Emit, Invoke) -> i64;
 
 struct Runtime {
     _hostfxr: Library,
@@ -108,11 +110,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.Dispatch",
+            "load RustCS.Bridge.DispatchV2",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("Dispatch")).as_ptr(),
+                native(OsStr::new("DispatchV2")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -133,68 +135,142 @@ fn symbol_error(e: libloading::Error) -> Error {
 }
 
 #[derive(Default)]
-struct Output {
-    logs: Vec<String>,
+pub(crate) struct Outcome {
+    pub id: i64,
+    pub logs: Vec<String>,
+    pub result: Vec<u8>,
+}
+
+struct Context<'a> {
+    registry: &'a Registry,
+    outcome: Outcome,
     errors: Vec<String>,
+    // Rust owns the current host reply until the next invocation or return.
+    reply: Vec<u8>,
 }
 
 unsafe extern "C" fn emit(context: Handle, kind: i32, data: *const u8, len: i32) {
-    // SAFETY: synchronous callback with a live Output, and UTF-8 bytes pinned
-    // only for the call. A zero-length fixed C# array may have a null pointer.
-    let output = unsafe { &mut *context.cast::<Output>() };
+    // SAFETY: synchronous callback with a live Context; C# pins the buffer
+    // during this call. An empty fixed array may have a null pointer.
+    let ctx = unsafe { &mut *context.cast::<Context<'_>>() };
     let bytes = if len <= 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(data, len as usize) }
     };
-    let messages = if kind == 0 {
-        &mut output.logs
-    } else {
-        &mut output.errors
-    };
-    messages.push(String::from_utf8_lossy(bytes).into_owned());
+    match kind {
+        0 => ctx
+            .outcome
+            .logs
+            .push(String::from_utf8_lossy(bytes).into_owned()),
+        2 => ctx.outcome.result.extend_from_slice(bytes),
+        _ => ctx.errors.push(String::from_utf8_lossy(bytes).into_owned()),
+    }
 }
 
+unsafe extern "C" fn invoke(
+    context: Handle,
+    data: *const u8,
+    len: i32,
+    out: *mut *const u8,
+) -> i32 {
+    if data.is_null() || len <= 0 || out.is_null() {
+        return 0;
+    }
+    // SAFETY: same synchronous contract as emit. Managed code supplies a valid
+    // out pointer and consumes the response before invoking us again.
+    let ctx = unsafe { &mut *context.cast::<Context<'_>>() };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let reply = catch_unwind(AssertUnwindSafe(|| ctx.registry.invoke(bytes)));
+    let (sign, bytes) = match reply {
+        Ok(Ok(bytes)) => (1, bytes),
+        Ok(Err(error)) => (-1, error.0.into_bytes()),
+        Err(panic) => {
+            // Even dropping a custom panic payload can run user code.
+            if !panic.is::<String>() && !panic.is::<&str>() {
+                std::mem::forget(panic);
+            }
+            (-1, b"Rust host callback panicked".to_vec())
+        }
+    };
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return 0;
+    };
+    ctx.reply = bytes;
+    unsafe { *out = ctx.reply.as_ptr() };
+    sign * len
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Op {
     Load = 1,
     Update = 2,
     Release = 3,
+    Call = 4,
+}
+
+thread_local! {
+    // Never take the process-wide runtime mutex recursively. A callback may
+    // drop another plugin; defer that release until after returning to Rust.
+    static DEFERRED: RefCell<Option<Vec<i64>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn call(
+    registry: &Registry,
     op: Op,
     id: i64,
-    path: Option<&Path>,
+    bytes: &[u8],
     dt: f32,
-) -> Result<(i64, Vec<String>), Error> {
+) -> Result<Outcome, Error> {
     static RUNTIME: OnceLock<Result<Mutex<Runtime>, Error>> = OnceLock::new();
     let runtime = RUNTIME
         .get_or_init(|| initialize().map(Mutex::new))
         .as_ref()
         .map_err(Clone::clone)?;
-    let (path, len) = match path {
-        Some(p) => {
-            let s = p
-                .to_str()
-                .ok_or_else(|| Error("expected a UTF-8 script path".into()))?;
-            (
-                s.as_ptr(),
-                i32::try_from(s.len()).map_err(|_| Error("path too long".into()))?,
-            )
+    let len = i32::try_from(bytes.len()).map_err(|_| Error("bridge payload too large".into()))?;
+    if DEFERRED.with_borrow(Option::is_some) {
+        if matches!(op, Op::Release) {
+            DEFERRED.with_borrow_mut(|queue| queue.as_mut().unwrap().push(id));
+            return Ok(Outcome::default());
         }
-        None => (ptr::null(), 0),
-    };
-    let mut output = Output::default();
+        return Err(Error("cannot re-enter C# from a host callback".into()));
+    }
     let guard = runtime.lock().unwrap();
-    // SAFETY: the bridge only borrows path and output for this call. The mutex
-    // serializes all access to the managed plugin registry, including releases.
-    let result =
-        unsafe { (guard.dispatch)(op as i32, id, path, len, dt, (&raw mut output).cast(), emit) };
+    DEFERRED.set(Some(Vec::new()));
+    let mut ctx = Context {
+        registry,
+        outcome: Outcome::default(),
+        errors: Vec::new(),
+        reply: Vec::new(),
+    };
+    // SAFETY: the bridge only borrows bytes and ctx during DispatchV2. Both
+    // callbacks run synchronously, never concurrently or recursively.
+    let result = unsafe {
+        (guard.dispatch)(
+            op as i32,
+            id,
+            bytes.as_ptr(),
+            len,
+            dt,
+            (&raw mut ctx).cast(),
+            emit,
+            invoke,
+        )
+    };
+    let deferred = DEFERRED.take().unwrap();
+    drop(guard);
+    if !deferred.is_empty() {
+        let empty = Registry::default();
+        for id in deferred {
+            let _ = call(&empty, Op::Release, id, &[], 0.);
+        }
+    }
     if result < 0 {
-        if output.errors.is_empty() {
+        if ctx.errors.is_empty() {
             return Err(Error(format!("bridge failed: {result}")));
         }
-        return Err(Error(output.errors.join("\n")));
+        return Err(Error(ctx.errors.join("\n")));
     }
-    Ok((result, output.logs))
+    ctx.outcome.id = result;
+    Ok(ctx.outcome)
 }

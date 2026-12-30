@@ -13,93 +13,348 @@ using Microsoft.CodeAnalysis.Emit;
 
 namespace RustCS;
 
-public static class Host
+public static class ScriptHost
 {
     public static void Log(string message) => Bridge.Emit(0, message);
-    public static void OnUpdate(Action<float> callback) => Bridge.Register(callback);
+    public static void OnUpdate(Action<float> callback) => Bridge.RegisterUpdate(callback);
+    public static void Export(string name, Delegate callback) => Bridge.RegisterExport(name, callback);
+    public static object? Invoke(string name, Type result, params object[] args) => Bridge.InvokeHost(name, result, args);
 }
 
-// The managed/native contract is documented in ABI.md. Rust serializes calls.
+// Native contract: managed/ABI.md and managed/interop.md. Rust serializes calls.
 public static unsafe class Bridge
 {
-    // Each instance owns a separate copy of script statics, but must resolve Host
-    // to this exact bridge, even when hostfxr loaded us outside the default ALC.
+    private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
+        TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s';
+    private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    // Script statics live in a collectible ALC, but must share this bridge assembly.
     private sealed class Plugin() : AssemblyLoadContext(isCollectible: true)
     {
         public Action<float>? Update;
+        public readonly Dictionary<string, Export> Exports = new(StringComparer.Ordinal);
         protected override Assembly? Load(AssemblyName name) =>
-            name.Name == typeof(Host).Assembly.GetName().Name ? typeof(Host).Assembly : null;
+            name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
-
+    private sealed record Export(Delegate Callback, byte ReturnTag, byte[] ArgTags);
+    private sealed record CallRequest(string Name, byte ReturnTag, byte[] ArgTags, object?[] Args);
     private static readonly Dictionary<long, Plugin> Plugins = new();
     private static long nextId;
     private static MetadataReference[]? references;
-
     [ThreadStatic] private static Plugin? starting;
-    [ThreadStatic] private static void* output;
+    [ThreadStatic] private static void* ctx;
     [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit;
-
-    internal static void Register(Action<float> callback)
+    [ThreadStatic] private static delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invokeFn;
+    [ThreadStatic] private static bool active, emitting, invoking;
+    internal static void RegisterUpdate(Action<float> callback)
     {
-        if (starting == null)
-            throw new InvalidOperationException("Register update handlers during startup only.");
+        var plugin = starting ?? throw new InvalidOperationException("Register update handlers during startup only.");
+        ArgumentNullException.ThrowIfNull(callback);
         if (callback.Method.IsDefined(typeof(AsyncStateMachineAttribute)))
-            throw new InvalidOperationException("Host.OnUpdate requires a synchronous handler.");
-        starting.Update += callback;
+            throw new InvalidOperationException("ScriptHost.OnUpdate requires a synchronous handler.");
+        plugin.Update += callback;
+    }
+    internal static void RegisterExport(string name, Delegate callback)
+    {
+        var plugin = starting ?? throw new InvalidOperationException("Register exports during startup only.");
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Export name must not be blank.", nameof(name));
+        ArgumentNullException.ThrowIfNull(callback);
+        if (plugin.Exports.ContainsKey(name))
+            throw new InvalidOperationException($"Export '{name}' is already registered; export names must be unique.");
+        plugin.Exports.Add(name, CreateExport(name, callback));
+    }
+
+    private static Export CreateExport(string name, Delegate callback)
+    {
+        if (callback.Method.IsDefined(typeof(AsyncStateMachineAttribute)))
+            throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
+        var invoke = callback.GetType().GetMethod("Invoke")
+            ?? throw new ArgumentException($"Export '{name}' does not have a delegate Invoke method.", nameof(callback));
+        byte returnTag;
+        if (invoke.ReturnType == typeof(void)) returnTag = TagVoid;
+        else if (invoke.ReturnType.IsByRef)
+            throw new ArgumentException($"Export '{name}' cannot return by reference.", nameof(callback));
+        else returnTag = TagOf(invoke.ReturnType)
+            ?? throw new ArgumentException($"Export '{name}' has unsupported return type '{invoke.ReturnType}'.", nameof(callback));
+        var parameters = invoke.GetParameters();
+        if (parameters.Length > 4) throw new ArgumentException($"Export '{name}' supports at most 4 parameters.", nameof(callback));
+        var argTags = new byte[parameters.Length];
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            var p = parameters[i];
+            if (p.ParameterType.IsByRef || p.IsOut) throw new ArgumentException($"Export '{name}' parameter '{p.Name}' cannot be ref, out, or in.", nameof(callback));
+            argTags[i] = TagOf(p.ParameterType) ?? throw new ArgumentException($"Export '{name}' parameter '{p.Name}' has unsupported type '{p.ParameterType}'.", nameof(callback));
+        }
+        return new Export(callback, returnTag, argTags);
+    }
+
+    internal static object? InvokeHost(string name, Type result, object[] args)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Host function name must not be blank.", nameof(name));
+        ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(args);
+        if (args.Length > 4) throw new ArgumentException("Host calls support at most 4 arguments.", nameof(args));
+        byte returnTag = result == typeof(void) ? TagVoid
+            : TagOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
+        var fn = invokeFn;
+        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV2 call.");
+        if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Utf8, leaveOpen: true))
+        {
+            WriteString(writer, name);
+            writer.Write(returnTag);
+            writer.Write((byte)args.Length);
+            for (int i = 0; i < args.Length; i++)
+            {
+                object arg = args[i] ?? throw new ArgumentException(
+                    $"Host call '{name}' argument {i} is null; strings must not be null.", nameof(args));
+                byte tag = TagOf(arg.GetType()) ?? throw new ArgumentException(
+                    $"Host call '{name}' argument {i} has unsupported type '{arg.GetType()}'.", nameof(args));
+                writer.Write(tag);
+                WriteValue(writer, tag, arg);
+            }
+        }
+        byte[] request = stream.GetBuffer();
+        int requestLength = (int)stream.Length;
+        invoking = true;
+        try
+        {
+            fixed (byte* requestPtr = request)
+            {
+                byte* reply = null;
+                int count = fn(ctx, requestPtr, requestLength, &reply);
+                if (count > 0)
+                {
+                    if (reply == null) throw new InvalidOperationException($"Host call '{name}' returned a null reply pointer.");
+                    return DecodeResponse(reply, count, returnTag, name);
+                }
+                if (count < 0)
+                {
+                    long errorLength = -(long)count;
+                    if (errorLength > int.MaxValue || (reply == null && errorLength > 0))
+                        throw new InvalidOperationException($"Host call '{name}' returned an invalid error reply.");
+                    string message = errorLength == 0 ? "" : Encoding.UTF8.GetString(new ReadOnlySpan<byte>(reply, (int)errorLength));
+                    throw new InvalidOperationException(message.Length == 0 ? $"Host call '{name}' failed." : $"Host call '{name}' failed: {message}");
+                }
+                throw new InvalidOperationException($"Host call '{name}' returned an empty reply.");
+            }
+        }
+        finally { invoking = false; }
     }
 
     internal static void Emit(int kind, string message)
     {
-        if (emit == null) throw new InvalidOperationException("Host.Log requires a host call.");
+        if (message == null) throw new ArgumentNullException(nameof(message));
         byte[] bytes = Encoding.UTF8.GetBytes(message);
-        fixed (byte* data = bytes) emit(output, kind, data, bytes.Length);
+        EmitBytes(kind, bytes, bytes.Length);
+    }
+    private static void EmitBytes(int kind, byte[] bytes, int length)
+    {
+        if (emit == null) throw new InvalidOperationException("Host emit requires a host call.");
+        if (emitting) throw new InvalidOperationException("Re-entrant emit is not allowed.");
+        emitting = true;
+        try { fixed (byte* data = bytes) emit(ctx, kind, data, length); }
+        finally { emitting = false; }
+    }
+    private static void ReportError(Exception error)
+    {
+        string message;
+        try { message = error.GetBaseException().ToString() ?? "Managed exception"; }
+        catch (Exception) { message = "Failed to format managed exception"; }
+        try { Emit(1, message); } catch (Exception) { }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long Dispatch(int op, long id, byte* path, int len, float dt, void* context,
-        delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> send)
+    public static long DispatchV2(int op, long id, byte* payload, int len, float dt, void* context,
+        delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> send,
+        delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
     {
-        output = context;
-        emit = send;
+        if (active)
+        {
+            try { Emit(1, "Re-entrant bridge call is not allowed."); } catch (Exception) { }
+            return -1;
+        }
+        active = true;
+        starting = null;
+        ctx = context; emit = send; invokeFn = invoke;
         try
         {
             switch (op)
             {
-                case 1: return Load(Encoding.UTF8.GetString(path, len));
+                case 1:
+                    DecodeLoadPayload(payload, len, out var path, out var hostSource);
+                    return Load(path, hostSource);
                 case 2:
-                    Plugins[id].Update?.Invoke(dt);
+                    GetPlugin(id).Update?.Invoke(dt);
                     return 0;
                 case 3:
-                    var plugin = Plugins[id];
+                    var plugin = GetPlugin(id);
                     Plugins.Remove(id);
-                    plugin.Update = null;
-                    plugin.Unload();
+                    plugin.Update = null; plugin.Exports.Clear(); plugin.Unload();
                     return 0;
-                default: throw new ArgumentException($"Unknown opcode: {op}");
+                case 4:
+                    InvokeExport(GetPlugin(id), payload, len);
+                    return 0;
+                default:
+                    throw new ArgumentException($"Unknown opcode: {op}");
             }
         }
-        catch (Exception error)
+        catch (Exception error) { ReportError(error); return -1; }
+        finally { starting = null; ctx = null; emit = null; invokeFn = null; active = false; }
+    }
+    private static Plugin GetPlugin(long id) =>
+        Plugins.TryGetValue(id, out var plugin) ? plugin : throw new ArgumentException($"Unknown plugin id: {id}.");
+    private static void InvokeExport(Plugin plugin, byte* payload, int len)
+    {
+        var request = DecodeRequest(payload, len);
+        if (!plugin.Exports.TryGetValue(request.Name, out var export))
+            throw new InvalidOperationException($"Unknown script export '{request.Name}'.");
+        if (request.ReturnTag != export.ReturnTag || request.ArgTags.Length != export.ArgTags.Length || !request.ArgTags.AsSpan().SequenceEqual(export.ArgTags))
+            throw new InvalidOperationException($"Export '{request.Name}' signature mismatch: expects {SignatureText(export.ReturnTag, export.ArgTags)}, request expects {SignatureText(request.ReturnTag, request.ArgTags)}.");
+        object? result = export.Callback.DynamicInvoke(request.Args.Length == 0 ? null : request.Args);
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Utf8, leaveOpen: true))
         {
-            // A plugin can override Exception.ToString(). Even its formatter must
-            // not be allowed to throw through UnmanagedCallersOnly.
-            try { Emit(1, error.GetBaseException().ToString()); }
-            catch (Exception) { Emit(1, "Failed to format managed exception"); }
-            return -1;
+            writer.Write(export.ReturnTag);
+            WriteValue(writer, export.ReturnTag, result);
         }
-        finally
+        EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+    }
+
+    private static UnmanagedMemoryStream Payload(byte* payload, int len)
+    {
+        if (len < 0) throw new ArgumentException($"Negative payload length: {len}.");
+        if (payload == null || len == 0) throw new ArgumentException(payload == null ? "Payload pointer is null." : "Payload is empty.");
+        return new UnmanagedMemoryStream(payload, len);
+    }
+    private static void DecodeLoadPayload(byte* payload, int len, out string path, out string hostSource)
+    {
+        using var stream = Payload(payload, len);
+        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
+        try
         {
-            starting = null;
-            output = null;
-            emit = null;
+            path = ReadString(reader);
+            if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Load payload: path must not be blank.");
+            int remaining = (int)(stream.Length - stream.Position);
+            hostSource = remaining == 0 ? "" : DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, remaining));
         }
+        catch (EndOfStreamException) { throw new ArgumentException("Load payload: truncated."); }
+    }
+    private static CallRequest DecodeRequest(byte* payload, int len)
+    {
+        using var stream = Payload(payload, len);
+        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
+        try
+        {
+            string name = ReadString(reader);
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Request: function name must not be blank.");
+            byte returnTag = reader.ReadByte();
+            if (returnTag != TagVoid && !IsValueTag(returnTag)) throw new ArgumentException($"Request: invalid return type tag 0x{returnTag:x2}.");
+            int argCount = reader.ReadByte();
+            if (argCount > 4) throw new ArgumentException($"Request: at most 4 arguments are supported, got {argCount}.");
+            var argTags = new byte[argCount];
+            var args = new object?[argCount];
+            for (int i = 0; i < argCount; i++)
+            {
+                byte tag = reader.ReadByte();
+                if (!IsValueTag(tag)) throw new ArgumentException($"Request argument {i}: invalid type tag 0x{tag:x2}.");
+                argTags[i] = tag;
+                args[i] = ReadValue(reader, tag);
+            }
+            long trailing = stream.Length - stream.Position;
+            if (trailing != 0) throw new ArgumentException($"Request: {trailing} trailing byte(s).");
+            return new CallRequest(name, returnTag, argTags, args);
+        }
+        catch (EndOfStreamException) { throw new ArgumentException("Request: truncated."); }
+    }
+    private static object? DecodeResponse(byte* reply, int count, byte expectedTag, string name)
+    {
+        using var stream = new UnmanagedMemoryStream(reply, count);
+        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
+        try
+        {
+            byte tag = reader.ReadByte();
+            if (tag != expectedTag)
+                throw new InvalidOperationException($"Host call '{name}' returned {DescribeTag(tag)}, expected {DescribeTag(expectedTag)}.");
+            object? value = expectedTag == TagVoid ? null : ReadValue(reader, tag);
+            long trailing = stream.Length - stream.Position;
+            if (trailing != 0) throw new ArgumentException($"Host call '{name}' reply: {trailing} trailing byte(s).");
+            return value;
+        }
+        catch (EndOfStreamException) { throw new ArgumentException($"Host call '{name}' reply: truncated."); }
+    }
+    private static byte? TagOf(Type t) =>
+        t == typeof(bool) ? TagBool : t == typeof(int) ? TagInt : t == typeof(uint) ? TagUInt :
+        t == typeof(long) ? TagLong : t == typeof(ulong) ? TagULong : t == typeof(float) ? TagFloat :
+        t == typeof(double) ? TagDouble : t == typeof(string) ? TagString : null;
+    private static bool IsValueTag(byte tag) =>
+        tag is TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
+    private static string DescribeTag(byte tag) => tag switch
+    {
+        TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
+        TagFloat => "float", TagDouble => "double", TagString => "string", _ => $"tag 0x{tag:x2}",
+    };
+    private static string SignatureText(byte returnTag, byte[] argTags) =>
+        $"({string.Join(", ", argTags.Select(DescribeTag))}) -> {DescribeTag(returnTag)}";
+    private static string ReadString(BinaryReader reader)
+    {
+        int length = reader.ReadInt32();
+        if (length < 0) throw new ArgumentException($"Negative string length {length}.");
+        var stream = (UnmanagedMemoryStream)reader.BaseStream;
+        long remaining = stream.Length - stream.Position;
+        if (length > remaining) throw new ArgumentException($"String length {length} exceeds remaining {remaining} byte(s).");
+        if (length == 0) return "";
+        string value = DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, length));
+        stream.Position += length;
+        return value;
+    }
+    private static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+        try { return Utf8.GetString(bytes); }
+        catch (DecoderFallbackException) { throw new ArgumentException("Invalid UTF-8."); }
+    }
+    private static void WriteString(BinaryWriter writer, string value)
+    {
+        byte[] bytes;
+        try { bytes = Utf8.GetBytes(value); }
+        catch (EncoderFallbackException) { throw new ArgumentException("String is not valid Unicode."); }
+        writer.Write(bytes.Length);
+        writer.Write(bytes);
+    }
+    private static object ReadValue(BinaryReader reader, byte tag) => tag switch
+    {
+        TagBool => ReadBool(reader),
+        TagInt => reader.ReadInt32(), TagUInt => reader.ReadUInt32(), TagLong => reader.ReadInt64(),
+        TagULong => reader.ReadUInt64(), TagFloat => reader.ReadSingle(), TagDouble => reader.ReadDouble(),
+        TagString => ReadString(reader),
+        TagVoid => throw new ArgumentException("Void tag cannot be used for a value."),
+        _ => throw new ArgumentException($"Unknown type tag 0x{tag:x2}."),
+    };
+    private static bool ReadBool(BinaryReader reader)
+    {
+        byte b = reader.ReadByte();
+        return b <= 1 ? b != 0 : throw new ArgumentException($"Invalid bool byte {b}.");
+    }
+    private static void WriteValue(BinaryWriter writer, byte tag, object? value)
+    {
+        if (tag == TagVoid) return;
+        if (tag == TagBool && value is bool b) writer.Write(b);
+        else if (tag == TagInt && value is int i) writer.Write(i);
+        else if (tag == TagUInt && value is uint u) writer.Write(u);
+        else if (tag == TagLong && value is long l) writer.Write(l);
+        else if (tag == TagULong && value is ulong ul) writer.Write(ul);
+        else if (tag == TagFloat && value is float f) writer.Write(f);
+        else if (tag == TagDouble && value is double d) writer.Write(d);
+        else if (tag == TagString && value is string s) WriteString(writer, s);
+        else throw new InvalidOperationException($"Expected {DescribeTag(tag)} value, got {(value == null ? "null" : $"'{value.GetType()}'")}.");
     }
 
     private static IEnumerable<string> Sources(string path)
     {
         if (File.Exists(path))
         {
-            if (!path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException($"Expected a .cs file: {path}");
+            if (!path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException($"Expected a .cs file: {path}");
             yield return path;
             yield break;
         }
@@ -109,49 +364,41 @@ public static unsafe class Bridge
         {
             if (item is DirectoryInfo)
             {
-                if (item.Name.ToLowerInvariant() is "bin" or "obj" or ".git") continue;
+                if (item.Name.ToLowerInvariant() is "bin" or "obj" or ".git" or ".rust-cs") continue;
                 foreach (var file in Sources(item.FullName)) yield return file;
             }
-            else if (item.Extension.Equals(".cs", StringComparison.OrdinalIgnoreCase))
-                yield return item.FullName;
+            else if (item.Extension.Equals(".cs", StringComparison.OrdinalIgnoreCase)) yield return item.FullName;
         }
     }
 
     private static MetadataReference[] References()
     {
-        // hostfxr supplies the framework assembly paths. No SDK reference packs
-        // or NuGet restore are needed to compile against this particular runtime.
+        // hostfxr supplies framework assembly paths; no SDK or NuGet restore needed.
         var paths = (string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!;
-        return paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Append(typeof(Host).Assembly.Location)
-            .Distinct(StringComparer.Ordinal)
-            .Select(path => MetadataReference.CreateFromFile(path)).ToArray();
+        return paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Append(typeof(ScriptHost).Assembly.Location)
+            .Distinct(StringComparer.Ordinal).Select(path => MetadataReference.CreateFromFile(path)).ToArray();
     }
 
-    private static long Load(string path)
+    private static long Load(string path, string hostSource)
     {
-        var trees = Sources(path).Order(StringComparer.Ordinal)
-            .Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file, encoding: Encoding.UTF8))
-            .ToArray();
-        if (trees.Length == 0) throw new ArgumentException($"Found no .cs files in {path}");
+        var files = Sources(path).Order(StringComparer.Ordinal).ToArray();
+        if (files.Length == 0) throw new ArgumentException($"Found no .cs files in {path}");
+        var trees = new List<SyntaxTree> { CSharpSyntaxTree.ParseText(hostSource, path: "RustCS.Host.g.cs", encoding: Encoding.UTF8) };
+        trees.AddRange(files.Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file, encoding: Encoding.UTF8)));
         var compilation = CSharpCompilation.Create("RustCS.Script", trees, references ??= References(),
             new CSharpCompilationOptions(OutputKind.ConsoleApplication, optimizationLevel: OptimizationLevel.Release));
-
         using var pe = new MemoryStream();
         using var pdb = new MemoryStream();
         var result = compilation.Emit(pe, pdb, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb));
         if (!result.Success)
         {
-            foreach (var d in result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error))
-                Emit(1, d.Location.IsInSource ? d.ToString() : $"{path}: {d}");
+            foreach (var d in result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)) Emit(1, d.Location.IsInSource ? d.ToString() : $"{path}: {d}");
             return -1;
         }
-        // Check the source symbol, not Assembly.EntryPoint: the compiler wraps
-        // Task-returning Main in a synchronous stub that would hide async code.
+        // Check the source symbol; the compiler wraps Task-returning Main in a sync stub.
         var main = compilation.GetEntryPoint(default)!;
         if (main.IsAsync || !(main.ReturnsVoid || main.ReturnType.SpecialType == SpecialType.System_Int32))
             throw new ArgumentException($"{path}: async entry points are not supported");
-
         pe.Position = pdb.Position = 0;
         var plugin = new Plugin();
         try
@@ -163,10 +410,6 @@ public static unsafe class Bridge
             Plugins.Add(++nextId, plugin);
             return nextId;
         }
-        catch
-        {
-            plugin.Unload();
-            throw;
-        }
+        catch { plugin.Update = null; plugin.Exports.Clear(); plugin.Unload(); throw; }
     }
 }
