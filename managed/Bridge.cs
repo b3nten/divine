@@ -354,7 +354,7 @@ public static unsafe partial class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV17(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV18(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
         void** columns, int width, int count, ulong* entities, void** resources, int resourceCount)

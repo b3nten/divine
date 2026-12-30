@@ -497,7 +497,7 @@ For Rust-owned storage, derive `CSharpPod` on each nested value. Registering the
 
 Use `SharedString` for labels, keys and other reusable text in shared records. For example, declare `[Component] public struct Label { public SharedString Text; }` and assign `new Label { Text = "Pilot" }`. Read the managed string with `label.Text.Value`. The default value means empty text.
 
-Rust can use `rust_cs::StringId` in a POD, host function or typed field accessor. Call `world.resource::<ScriptValues>().intern("Pilot")?` to get an ID and `.resolve(id)?` to get an `Arc<str>`. Standalone plugins expose the same store via `plugin.shared_values()`. Each distinct string stays interned until the last owner of that plugin's store drops, including across compatible reloads. Avoid interning unbounded streams of unique text. Ordinary by-value functions can still pass owned strings.
+Rust can use `rust_cs::StringId` in a POD, host function or typed field accessor. Call `world.resource::<ScriptValues>().intern("Pilot")?` to get an ID and `.resolve(id)?` to get an `Arc<str>`. Standalone plugins expose the same store via `plugin.shared_values()`. By default each distinct string stays interned until the last owner of that plugin's store drops, including across compatible reloads. Avoid interning unbounded streams of unique text. Ordinary by-value functions can still pass owned strings.
 
 ### Shared collections
 
@@ -540,9 +540,21 @@ values.replace_map(id, counts)?;
 ```
 
 - Rust also has `insert_vec`, `insert_map`, `vec::<T>` and `replace_vec`. `String` and `StringId` both map to C# `SharedString`. For standalone calls or generated PODs, pass `CollectionId`, wrap it with `new Vec<int>(id)` or `new HashMap<SharedString, int>(id)` and return `.Id`. See the [standalone](tests/collections.rs) and [Bevy](bevy/tests/shared.rs) tests.
-- Values support the shared numeric types, booleans, strings, entities, asset handles, enums and fixed-size structs. Keys support integers, enums, booleans, shared strings, entities and assets. Use `SharedString` for text. Directly nested collection types are unsupported. Rust can decode matching `CSharpPod` elements. C# enums retain their own schema, so Rust integer collections have a different type.
-- Both types support indexing, `Count`, `Clear()` and `Release()`. Vectors also support `Push`, `Add`, `AddRange`, `RemoveAt` and `ToArray()`. Maps have `ContainsKey`, `TryGetValue`, `Remove` and an unordered `Keys` snapshot. Each operation crosses the bridge. Prefer bulk operations for loops.
-- Copies share storage across compatible reloads. Changes to collection contents alone do not mark a Bevy component or resource changed. A read-only view can still copy a handle and mutate its target. Replacing a field or despawning an entity leaves other references usable. Call `Release()` or Rust `values.release(id)?` when finished to invalidate **all** copies. Remaining collections drop with the store. Stale, foreign and incorrectly typed accesses fail.
+- Values support the shared numeric types, booleans, strings, entities, asset handles, enums and fixed-size structs. Keys support integers, enums, booleans, shared strings, entities and assets. Use `SharedString` for text. Collections can contain other collections up to eight levels deep, for example `HashMap<SharedString, Vec<int>>`. Rust can decode matching `CSharpPod` elements. C# enums retain their own schema, so Rust integer collections have a different type.
+- Both types support indexing, `Count`, `Clear()` and `Release()`. Vectors also support `Push`, `Add`, `AddRange`, `RemoveAt` and `ToArray()`. Maps have `ContainsKey`, `TryGetValue`, `Remove`, an unordered `Keys` snapshot, `PutRange((key, value), ...)` and `ToArray()` for an unordered snapshot of key/value pairs. Each operation crosses the bridge. Prefer bulk operations for loops.
+- Copies share storage across compatible reloads. Call `Release()` or Rust `values.release(id)?` to invalidate **all** copies immediately. Stale, foreign and incorrectly typed accesses fail.
+
+### Shared value ownership and change detection
+
+By default the store keeps strings and collections alive until explicit collection release or store teardown. Enable automatic cleanup with `unsafe { builder.load(path)? }.collect_shared_values()`. At Bevy's `Last` schedule the plugin traces registered fields on all entities (including disabled entities), resources, retained script messages and Rust pins. It follows collection elements and map keys, then reclaims unreachable collections and interned strings. Asset lifetimes belong to the asset registry.
+
+Only opt in when those roots cover your persistent references. Put persistent C# handles in a registered resource. A static field, unregistered Rust data, or a deferred command retained outside the traced world cannot keep a value alive on its own. Hold `let guard = values.pin_collection(id)?;` or `values.pin_string(id)?` for the lifetime of external Rust data. Drop the guard to unpin. A pinned collection retains its contents. `values.counts()` returns the live nonempty string and collection counts.
+
+With either lifetime policy, successful writes through any collection handle mark the mutable Bevy components and resources that reference it, including through another collection. A read-only query can copy a handle and mutate its target. The tracker checks owners after script phases, following command application. Native changes made later are picked up at the next phase or cleanup pass. Reads leave ticks alone. Ordinary writable queries still mark their whole dispatched column. Tracing adds work proportional to the registered handle columns and reachable data. See [lifecycle tests](bevy/tests/lifecycle.rs).
+
+### Optional fields
+
+Use `Option<T>` in a script record or collection for an inline optional value. For example, `public Option<int> Score;` can hold zero (`Score = 0`) or no value (`Score = default`). Check `HasValue`, read `Value` or call `GetValueOrDefault(fallback)`. Rust can inspect `Score.HasValue` and `Score.Value` as separate fields. Clear the whole option to release its reference. The query modifier `Optional<Read<T>>` is independent of this field type.
 
 ### Asset handles
 

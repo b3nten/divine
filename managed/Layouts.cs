@@ -15,6 +15,7 @@ public static unsafe partial class Bridge
     {
         public bool AllowsPadding;
         public readonly List<int> Booleans = new();
+        public readonly List<(int Offset, bool Collection)> References = new();
         public readonly List<int> Padding = new();
 
         public void Validate(ReadOnlySpan<byte> bytes)
@@ -80,7 +81,18 @@ public static unsafe partial class Bridge
         (type.GetGenericTypeDefinition() == typeof(Ecs.Vec<>) ||
          type.GetGenericTypeDefinition() == typeof(Ecs.HashMap<,>));
 
-    private static RecordLayout ElementLayout(Type type, bool key)
+    private static RecordLayout CollectionLayout(Type type, int depth)
+    {
+        if (depth >= 8) throw new ArgumentException("Collection nesting exceeds eight levels.");
+        if (ManagedSize(type) != 8) throw new ArgumentException("Invalid collection stride.");
+        string shape = CollectionShape(type, depth + 1);
+        string token = "!" + Convert.ToHexString(Encoding.UTF8.GetBytes(shape));
+        var layout = new RecordLayout(token, 8, 8, "") { AllowsPadding = true };
+        layout.References.Add((0, true));
+        return layout;
+    }
+
+    private static RecordLayout ElementLayout(Type type, bool key, int depth = 0)
     {
         if (type.IsEnum) return EnumLayout(type, "collection");
         if (PodField(type, out byte tag, out int size) &&
@@ -88,18 +100,30 @@ public static unsafe partial class Bridge
         {
             var value = new RecordLayout(((char)tag).ToString(), size, size, "");
             if (tag == TagBool) value.Booleans.Add(0);
+            if (tag is TagSharedString or TagCollection) value.References.Add((0, tag == TagCollection));
             return value;
         }
         if (key) throw new ArgumentException($"Unsupported HashMap key '{type}'.");
+        if (IsCollection(type)) return CollectionLayout(type, depth);
         return InspectRecord(type, "collection element", type.IsDefined(typeof(RustPodAttribute), false),
-            collections: false);
+            collectionDepth: depth);
     }
 
-    internal static string CollectionShape(Type type)
+    internal static void WriteReferences(Type type, System.IO.BinaryWriter writer)
+    {
+        var layout = ElementLayout(type.GetGenericArguments()[^1], false);
+        foreach (var (offset, collection) in layout.References)
+        {
+            writer.Write(offset);
+            writer.Write(collection);
+        }
+    }
+
+    internal static string CollectionShape(Type type, int depth = 0)
     {
         string Part(Type t, bool key)
         {
-            var layout = ElementLayout(t, key);
+            var layout = ElementLayout(t, key, depth);
             return layout.Size.ToString(CultureInfo.InvariantCulture) + ":" + layout.Schema;
         }
         var args = type.GetGenericArguments();
@@ -128,13 +152,15 @@ public static unsafe partial class Bridge
     }
 
     // Do not cache Type or FieldInfo across collectible plugin lifetimes.
-    private static RecordLayout InspectRecord(Type type, string context, bool native, int depth = 0, bool collections = true)
+    private static RecordLayout InspectRecord(Type type, string context, bool native, int depth = 0, int collectionDepth = 0)
     {
+        bool option = !native && type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Ecs.Option<>);
+        string recordName = option ? "Option" : type.Name;
         if (depth >= 32) throw new ArgumentException($"{context} exceeds 32 levels of nesting.");
         if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsByRefLike || type.IsPointer ||
-            type.IsGenericType || type.ContainsGenericParameters || type.DeclaringType is { ContainsGenericParameters: true })
+            (type.IsGenericType && !option) || type.ContainsGenericParameters || type.DeclaringType is { ContainsGenericParameters: true })
             throw new ArgumentException($"{context} has unsupported type '{type}'. Expected a non-generic value type.");
-        if (!IsCanonicalName(type.Name))
+        if (!IsCanonicalName(recordName))
             throw new ArgumentException($"{context} type name '{type.Name}' is not canonical UpperCamelCase.");
 
         var pod = type.GetCustomAttribute<RustPodAttribute>(inherit: false);
@@ -166,21 +192,16 @@ public static unsafe partial class Bridge
             {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
                 if (tag == TagBool) value.Booleans.Add(0);
+                if (tag is TagSharedString or TagCollection) value.References.Add((0, tag == TagCollection));
                 value.AllowsPadding = tag is TagEntity or TagSharedString or TagAsset or TagCollection;
             }
-            else if (!native && collections && IsCollection(field.FieldType))
-            {
-                if (ManagedSize(field.FieldType) != 8)
-                    throw new ArgumentException($"{path} has invalid collection stride.");
-                string shape = CollectionShape(field.FieldType);
-                string token = "!" + Convert.ToHexString(Encoding.UTF8.GetBytes(shape));
-                value = new RecordLayout(token, 8, 8, "") { AllowsPadding = true };
-            }
+            else if (!native && IsCollection(field.FieldType))
+                value = CollectionLayout(field.FieldType, collectionDepth);
             else if (!native && field.FieldType.IsEnum)
                 value = EnumLayout(field.FieldType, path);
             else
                 value = InspectRecord(field.FieldType, path,
-                    native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1, collections);
+                    native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1, collectionDepth);
 
             int offset = ManagedOffset(type, field);
             if (native && field.GetCustomAttribute<FieldOffsetAttribute>()?.Value != offset)
@@ -189,9 +210,10 @@ public static unsafe partial class Bridge
         }
 
         ordered.Sort((a, b) => a.Offset.CompareTo(b.Offset));
-        var schema = new StringBuilder(type.Name).Append('{');
+        var schema = new StringBuilder(recordName).Append('{');
         var offsets = new StringBuilder();
         int expected = 0, alignment = 1;
+        var references = new List<(int, bool)>();
         var padding = new List<int>();
         var booleans = new List<int>();
         // Script structs can have natural alignment gaps around flags, enums and entity fields.
@@ -211,6 +233,7 @@ public static unsafe partial class Bridge
             if (expected != 0) { schema.Append(','); offsets.Append(','); }
             schema.Append(name).Append(':').Append(value.Schema);
             offsets.Append(offset);
+            foreach (var (at, collection) in value.References) references.Add((checked(offset + at), collection));
             foreach (int flag in value.Booleans) booleans.Add(checked(offset + flag));
             foreach (int gap in value.Padding) padding.Add(checked(offset + gap));
             expected = checked(expected + value.Size);
@@ -225,6 +248,7 @@ public static unsafe partial class Bridge
             throw new ArgumentException($"{context} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
         var result = new RecordLayout(canonical, stride, alignment, offsets.ToString());
         result.AllowsPadding = flexible;
+        result.References.AddRange(references);
         result.Padding.AddRange(padding);
         result.Booleans.AddRange(booleans);
         return result;

@@ -1,4 +1,4 @@
-# Typed calls (bridge v17)
+# Typed calls (bridge v18)
 
 See [ABI.md](ABI.md) for dispatch operations and callback lifetimes. A script export invocation (op 4) and a call back into Rust (`invoke`) use the same wire format. This is a control interface for scalar and struct values, not a bulk ECS data transport.
 
@@ -20,11 +20,11 @@ Tag `a` carries a little-endian u64 host asset key. Zero means no asset. The hos
 
 ### Collections
 
-Tag `k` carries a little-endian u64 collection ID. Shared ops 10–21 carry an ID and a length-prefixed UTF-8 signature followed by the operation payload. Signatures use `V<element>` or `M<key>|<value>`. Elements use decimal byte width, a colon and the scalar tag, enum schema or canonical record schema. For example, `M8:t|4:i` stores shared string keys and signed 32-bit values. Check the complete signature before accessing a collection. Values use fixed-width bytes with zeroed padding. Keys use canonical scalar bytes.
+Tag `k` carries a little-endian u64 collection ID. Shared ops 10–23 carry an ID and a length-prefixed UTF-8 signature followed by the operation payload. Signatures use `V<element>` or `M<key>|<value>`. Elements use decimal byte width, a colon and the scalar tag, enum schema or canonical record schema. For example, `M8:t|4:i` stores shared string keys and signed 32-bit values. Check the complete signature before accessing a collection. Values use fixed-width bytes with zeroed padding. Keys use canonical scalar bytes.
 
 | Op | Request after signature | Success reply |
 | --- | --- | --- |
-| 10 create | Empty, ID must be zero | New u64 ID |
+| 10 create | ID zero, followed by zero or more reference offsets (see below) | New u64 ID |
 | 11 count | Empty | i32 count |
 | 12 append | Zero or more vector elements | 1 |
 | 13 get | i32 index | Element |
@@ -36,5 +36,9 @@ Tag `k` carries a little-endian u64 collection ID. Shared ops 10–21 carry an I
 | 19 clear | Empty | 1 |
 | 20 release | Empty | 1 |
 | 21 snapshot | Empty | 1 followed by vector contents or map keys |
+| 22 put range | Zero or more key/value pairs | 1 |
+| 23 entries | Empty | 1 followed by unordered key/value pairs |
+
+Op 10 supplies a sorted list of u32 byte offsets and one boolean per offset (false for a string, true for a collection) within one vector element or map value. Rust checks alignment, separation and bounds. The map key signature identifies shared string keys separately. Rust-created collections derive equivalent offsets from POD metadata. Offsets allow tracing through nested records without reading numeric data as references.
 
 Booleans and the success marker occupy one byte. An empty snapshot has only the marker.

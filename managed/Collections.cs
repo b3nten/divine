@@ -14,7 +14,7 @@ namespace RustCS.Ecs
 
     internal enum CollectionOp : byte
     {
-        Create = 10, Count, Append, Get, Set, RemoveAt, Put, Find, Remove, Clear, Release, Snapshot
+        Create = 10, Count, Append, Get, Set, RemoveAt, Put, Find, Remove, Clear, Release, Snapshot, PutRange, Entries
     }
 
     internal static class CollectionWire<C>
@@ -29,6 +29,7 @@ namespace RustCS.Ecs
             {
                 writer.Write(id.Id);
                 ScriptHost.WriteString(writer, Shape);
+                if (op == CollectionOp.Create) Bridge.WriteReferences(typeof(C), writer);
                 payload?.Invoke(writer);
             });
 #else
@@ -123,6 +124,28 @@ namespace RustCS.Ecs
         public void Clear() => CollectionWire<HashMap<K,V>>.Call(Id, CollectionOp.Clear).Dispose();
         public void Release() => CollectionWire<HashMap<K,V>>.Call(Id, CollectionOp.Release).Dispose();
         public K[] Keys => CollectionWire<HashMap<K,V>>.Snapshot<K>(Id);
+        public void PutRange(params (K Key, V Value)[] pairs) =>
+            CollectionWire<HashMap<K,V>>.Call(Id, CollectionOp.PutRange, w =>
+            {
+                foreach (var (key, value) in pairs)
+                {
+                    CollectionWire<HashMap<K,V>>.Write(w, key);
+                    CollectionWire<HashMap<K,V>>.Write(w, value);
+                }
+            }).Dispose();
+        public (K Key, V Value)[] ToArray()
+        {
+            using var reply = CollectionWire<HashMap<K,V>>.Call(Id, CollectionOp.Entries);
+            reply.ReadByte();
+            long length = reply.BaseStream.Length - 1;
+            int stride = checked(System.Runtime.CompilerServices.Unsafe.SizeOf<K>() +
+                                 System.Runtime.CompilerServices.Unsafe.SizeOf<V>());
+            if (length % stride != 0) throw new InvalidDataException();
+            var entries = new (K,V)[length / stride];
+            for (int i = 0; i < entries.Length; i++)
+                entries[i] = (CollectionWire<HashMap<K,V>>.Read<K>(reply), CollectionWire<HashMap<K,V>>.Read<V>(reply));
+            return entries;
+        }
         public bool ContainsKey(K key) => TryGetValue(key, out _);
         public bool Remove(K key)
         {

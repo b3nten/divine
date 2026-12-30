@@ -121,6 +121,8 @@ pub(super) struct Collection {
     shape: String,
     key: usize,
     width: usize,
+    // Validated byte offsets in one element. True denotes a collection edge.
+    references: Vec<(usize, bool)>,
     data: Data,
 }
 
@@ -141,8 +143,60 @@ fn width(part: &str) -> Result<usize, Error> {
     Ok(width)
 }
 
+fn references<T: CollectionValue>() -> Vec<(usize, bool)> {
+    fn walk(ty: ValueType, start: usize, refs: &mut Vec<(usize, bool)>) {
+        if matches!(ty.tag, b't' | b'k') {
+            refs.push((start, ty.tag == b'k'));
+        } else if let Some(pod) = ty.pod {
+            for (field, offset) in ty.fields.iter().zip(pod.offsets) {
+                walk(field.ty, start + offset, refs);
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    walk(ValueType::of::<T::Storage>(), 0, &mut refs);
+    refs
+}
+
 impl Collection {
-    fn new(shape: String) -> Result<Self, Error> {
+    pub(super) fn trace(&self, collections_only: bool, mut visit: impl FnMut(u64)) {
+        let string_keys = !collections_only && self.shape.starts_with("M8:t|");
+        if !string_keys
+            && !self
+                .references
+                .iter()
+                .any(|(_, edge)| !collections_only || *edge)
+        {
+            return;
+        }
+        let mut scan = |key: &[u8], value: &[u8]| {
+            if string_keys && key.len() == 8 {
+                visit(u64::from_le_bytes(key.try_into().unwrap()));
+            }
+            for &(offset, edge) in &self.references {
+                if !collections_only || edge {
+                    let raw = u64::from_le_bytes(value[offset..offset + 8].try_into().unwrap());
+                    if raw != 0 {
+                        visit(raw);
+                    }
+                }
+            }
+        };
+        match &self.data {
+            Data::Vector(bytes) => {
+                for value in bytes.chunks_exact(self.width) {
+                    scan(&[], value);
+                }
+            }
+            Data::Map(map) => {
+                for (key, value) in map {
+                    scan(key, value);
+                }
+            }
+        }
+    }
+
+    fn new(shape: String, cursor: &mut Cursor<'_>) -> Result<Self, Error> {
         let (key, width, data) = if let Some(value) = shape.strip_prefix('V') {
             (0, width(value)?, Data::Vector(Vec::new()))
         } else if let Some(pair) = shape.strip_prefix('M') {
@@ -151,7 +205,19 @@ impl Collection {
         } else {
             return Err(invalid());
         };
+        let mut references = Vec::new();
+        let mut end = 0;
+        while !cursor.is_empty() {
+            let offset = u32::read(cursor)? as usize;
+            let edge = bool::read(cursor)?;
+            if offset < end || !offset.is_multiple_of(8) || offset + 8 > width {
+                return Err(invalid());
+            }
+            end = offset + 8;
+            references.push((offset, edge));
+        }
         Ok(Self {
+            references,
             shape,
             key,
             width,
@@ -173,6 +239,7 @@ impl Collection {
             value.pack(shared)?.write(&mut bytes)?;
         }
         Ok(Self {
+            references: references::<T>(),
             shape: vec_shape::<T>(),
             key: 0,
             width: size_of::<T::Storage>(),
@@ -189,6 +256,7 @@ impl Collection {
             map.insert(encode(shared, k)?, encode(shared, v)?);
         }
         Ok(Self {
+            references: references::<V>(),
             shape: map_shape::<K, V>(),
             key: size_of::<K::Storage>(),
             width: size_of::<V::Storage>(),
@@ -224,9 +292,22 @@ impl Collection {
                     }
                 }
             }
-            (Data::Map(m), 16) if payload.len() == self.key + width => {
-                let (key, value) = payload.split_at(self.key);
-                m.insert(key.to_vec(), value.to_vec());
+            (Data::Map(m), 16 | 22)
+                if payload.len() == self.key + width
+                    || (op == 22 && payload.len().is_multiple_of(self.key + width)) =>
+            {
+                for pair in payload.chunks_exact(self.key + width) {
+                    let (key, value) = pair.split_at(self.key);
+                    m.insert(key.to_vec(), value.to_vec());
+                }
+            }
+            (Data::Map(m), 23) if payload.is_empty() => {
+                let mut out = vec![1];
+                for (key, value) in m {
+                    out.extend_from_slice(key);
+                    out.extend_from_slice(value);
+                }
+                return Ok(out);
             }
             (Data::Map(m), 17) if payload.len() == self.key => {
                 let Some(value) = m.get(payload) else {
@@ -271,6 +352,7 @@ impl SharedValues {
         let old = store.collections.get_mut(&id).ok_or_else(missing)?;
         old.check(&collection.shape)?;
         *old = collection;
+        store.changed(id);
         Ok(())
     }
 
@@ -337,12 +419,9 @@ impl SharedValues {
 
     /// Invalidate every copy of this collection key.
     pub fn release(&self, id: CollectionId) -> Result<(), Error> {
-        self.0
-            .lock()
-            .unwrap()
-            .collections
-            .remove(&id)
-            .ok_or_else(missing)?;
+        let mut store = self.0.lock().unwrap();
+        store.collections.remove(&id).ok_or_else(missing)?;
+        store.changed(id);
         Ok(())
     }
 
@@ -350,8 +429,8 @@ impl SharedValues {
         let mut cursor = Cursor::new(bytes);
         let id = CollectionId(u64::read(&mut cursor)?);
         let shape = String::read(&mut cursor)?;
-        if op == 10 && id.0 == 0 && cursor.is_empty() {
-            let id = self.insert(Collection::new(shape)?)?;
+        if op == 10 && id.0 == 0 {
+            let id = self.insert(Collection::new(shape, &mut cursor)?)?;
             return Ok(id.0.to_le_bytes().to_vec());
         }
         let mut store = self.0.lock().unwrap();
@@ -359,8 +438,16 @@ impl SharedValues {
         collection.check(&shape)?;
         if op == 20 && cursor.is_empty() {
             store.collections.remove(&id);
+            store.changed(id);
             return Ok(vec![1]);
         }
-        collection.dispatch(op, cursor.rest())
+        let result = collection.dispatch(op, cursor.rest())?;
+        if matches!(op, 14..=16 | 19)
+            || (op == 18 && result[0] == 1)
+            || (matches!(op, 12 | 22) && !cursor.is_empty())
+        {
+            store.changed(id);
+        }
+        Ok(result)
     }
 }

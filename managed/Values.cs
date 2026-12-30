@@ -1,5 +1,15 @@
 namespace RustCS.Ecs
 {
+    /// Inline optional value. Assign default to clear both fields.
+    public readonly struct Option<T> where T : unmanaged
+    {
+        public readonly bool HasValue;
+        public readonly T Value;
+        public Option(T value) { HasValue = true; Value = value; }
+        public static implicit operator Option<T>(T value) => new(value);
+        public T GetValueOrDefault(T fallback = default) => HasValue ? Value : fallback;
+    }
+
     /// A host-owned asset key. The default value represents no asset.
     public readonly struct AssetHandle : global::System.IEquatable<AssetHandle>
     {

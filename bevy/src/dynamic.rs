@@ -1,5 +1,6 @@
 //! Script-defined Bevy table columns. The manifest parser checks shared field
 //! layouts and native mappings before lending any views to scripts.
+mod shared;
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport,
     events::{EventDispatch, ScriptEvents},
@@ -367,6 +368,7 @@ struct Loaded {
     batches: Vec<DynamicBatch>,
     startup: Startup,
     watch: bool,
+    collect: bool,
 }
 
 /// Discovers `[Component]`, `[Resource]` and `[System]` declarations. Install once per App.
@@ -425,11 +427,20 @@ impl DynamicBuilder {
             batches,
             startup,
             watch: false,
+            collect: false,
         }))))
     }
 }
 
 impl DynamicPlugin {
+    /// Reclaim strings and collections at Last. Register all persistent handles
+    /// in shared ECS data or pin them on the Rust side before the sweep.
+    /// Unregistered copies (including C# static fields) are weak references.
+    pub fn collect_shared_values(mut self) -> Self {
+        self.0.get_mut().unwrap().as_mut().unwrap().collect = true;
+        self
+    }
+
     /// Reload code only; a changed component, resource or system signature
     /// requires a new world. Startup commands are never replayed on reload.
     pub fn watch(mut self, interval: Duration, debounce: Duration) -> Self {
@@ -450,6 +461,7 @@ impl Plugin for DynamicPlugin {
             batches,
             startup,
             watch,
+            collect,
         } = self
             .0
             .lock()
@@ -536,6 +548,12 @@ impl Plugin for DynamicPlugin {
                 entities: Vec::new(),
             });
         }
+        let tracker = Arc::new(shared::Tracker::new(
+            script.shared_values().clone(),
+            &components,
+            &resources.0,
+            messages.clone(),
+        ));
         world.insert_resource(resources);
         // Retain the original validated schema-to-ID mapping privately. User
         // resources may be removed or replaced, even from another world.
@@ -562,6 +580,7 @@ impl Plugin for DynamicPlugin {
             dispatch.register(app, manifest.observers, messages, runtime.clone());
         }
         let run = |phase: Phase| {
+            let tracker = tracker.clone();
             let runtime = runtime.clone();
             let dispatch = dispatch.clone();
             move |world: &mut World| {
@@ -573,6 +592,7 @@ impl Plugin for DynamicPlugin {
                     .run(world, &phase, &dispatch.components);
                 dispatch.apply(world, pending, 0);
                 world.flush();
+                tracker.sync(world, false);
             }
         };
         app.add_systems(
@@ -589,6 +609,11 @@ impl Plugin for DynamicPlugin {
         }
         if post {
             app.add_systems(PostUpdate, run(Phase::PostUpdate).in_set(CSharpUpdate));
+        }
+        if collect {
+            app.add_systems(bevy_app::Last, move |world: &mut World| {
+                tracker.sync(world, true)
+            });
         }
     }
 }

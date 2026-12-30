@@ -4,7 +4,7 @@ pub use collections::{CollectionId, CollectionKey, CollectionValue};
 
 use crate::Error;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -39,6 +39,8 @@ pub struct SharedValues(Arc<Mutex<Store>>);
 #[derive(Default)]
 struct Store {
     collections: HashMap<CollectionId, collections::Collection>,
+    dirty: Option<HashSet<u64>>,
+    pins: HashMap<u64, usize>,
     strings: HashMap<StringId, Arc<str>>,
     ids: HashMap<Arc<str>, StringId>,
 }
@@ -51,7 +53,7 @@ fn allocate() -> Result<u64, Error> {
 }
 
 impl SharedValues {
-    /// Intern one string for the lifetime of this store.
+    /// Intern a string until the store is dropped or it becomes unreachable in a sweep.
     pub fn intern(&self, text: &str) -> Result<StringId, Error> {
         if text.is_empty() {
             return Ok(StringId::default());
@@ -81,6 +83,38 @@ impl SharedValues {
             .ok_or_else(|| Error::new("unknown or foreign shared string"))
     }
 
+    /// Keep a collection and its contents alive outside the traced world.
+    /// Explicit release still invalidates the collection.
+    pub fn pin_collection(&self, id: CollectionId) -> Result<SharedPin, Error> {
+        self.pin(id.0)
+    }
+
+    /// Keep an interned string alive outside the traced world.
+    pub fn pin_string(&self, id: StringId) -> Result<SharedPin, Error> {
+        self.pin(id.0)
+    }
+
+    fn pin(&self, id: u64) -> Result<SharedPin, Error> {
+        let mut store = self.0.lock().unwrap();
+        if id != 0
+            && !store.strings.contains_key(&StringId(id))
+            && !store.collections.contains_key(&CollectionId(id))
+        {
+            return Err(Error::new("unknown or foreign shared value"));
+        }
+        *store.pins.entry(id).or_default() += 1;
+        Ok(SharedPin {
+            values: self.clone(),
+            id,
+        })
+    }
+
+    /// Number of live nonempty strings and collections.
+    pub fn counts(&self) -> (usize, usize) {
+        let store = self.0.lock().unwrap();
+        (store.strings.len(), store.collections.len())
+    }
+
     pub(crate) fn request(&self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
         match bytes.split_first() {
             Some((1, data)) => {
@@ -99,8 +133,88 @@ impl SharedValues {
                 crate::interop::write_string(&mut out, &text)?;
                 Ok(out)
             }
-            Some((&op @ 10..=21, data)) => self.collection_request(op, data),
+            Some((&op @ 10..=23, data)) => self.collection_request(op, data),
             _ => Err(Error::new("unknown shared value operation")),
         }
+    }
+}
+
+/// A root for opt-in automatic collection. Drop the guard to unpin it.
+#[must_use]
+pub struct SharedPin {
+    values: SharedValues,
+    id: u64,
+}
+
+impl Drop for SharedPin {
+    fn drop(&mut self) {
+        let mut store = self.values.0.lock().unwrap();
+        let count = store.pins.get_mut(&self.id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            store.pins.remove(&self.id);
+        }
+    }
+}
+
+impl Store {
+    fn changed(&mut self, id: CollectionId) {
+        if let Some(dirty) = &mut self.dirty {
+            dirty.insert(id.0);
+        }
+    }
+}
+
+impl SharedValues {
+    /// Used by the Bevy adapter to track mutations between phase boundaries.
+    #[doc(hidden)]
+    pub fn track_changes(&self) {
+        self.0.lock().unwrap().dirty.get_or_insert_default();
+    }
+
+    /// Include every collection that transitively references a modified one.
+    #[doc(hidden)]
+    pub fn take_changes(&self) -> HashSet<u64> {
+        let mut store = self.0.lock().unwrap();
+        let Some(dirty) = &mut store.dirty else {
+            return HashSet::new();
+        };
+        let mut changed = std::mem::take(dirty);
+        if changed.is_empty() {
+            return changed;
+        }
+        let mut parents = HashMap::<u64, HashSet<u64>>::new();
+        for (id, collection) in &store.collections {
+            collection.trace(true, |child| {
+                parents.entry(child).or_default().insert(id.0);
+            });
+        }
+        let mut queue: Vec<_> = changed.iter().copied().collect();
+        while let Some(child) = queue.pop() {
+            if let Some(ids) = parents.remove(&child) {
+                queue.extend(ids.into_iter().filter(|id| changed.insert(*id)));
+            }
+        }
+        changed
+    }
+
+    /// Trace the supplied ECS roots and explicit pins, then discard unreachable data.
+    #[doc(hidden)]
+    pub fn sweep(&self, mut roots: HashSet<u64>) {
+        let mut store = self.0.lock().unwrap();
+        roots.extend(store.pins.keys().copied());
+        let mut queue: Vec<_> = roots.iter().copied().collect();
+        while let Some(raw) = queue.pop() {
+            if let Some(collection) = store.collections.get(&CollectionId(raw)) {
+                collection.trace(false, |child| {
+                    if roots.insert(child) {
+                        queue.push(child);
+                    }
+                });
+            }
+        }
+        store.collections.retain(|id, _| roots.contains(&id.0));
+        store.strings.retain(|id, _| roots.contains(&id.0));
+        store.ids.retain(|_, id| roots.contains(&id.0));
     }
 }

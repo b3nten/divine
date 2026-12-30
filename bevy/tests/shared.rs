@@ -599,7 +599,7 @@ static class Game {
 
 #[test]
 fn unsupported_collection_types_fail_before_startup() {
-    for field in ["HashMap<float,int>", "Vec<decimal>", "Vec<Vec<int>>"] {
+    for field in ["HashMap<float,int>", "Vec<decimal>", "Vec<Vec<decimal>>"] {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("Game.cs"),
