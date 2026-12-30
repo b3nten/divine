@@ -470,6 +470,35 @@ public static class Gameplay
 - `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
 - Commands flush in issue order **after all dynamic systems in that schedule invocation finish**, so no tables move while a script is borrowing them. A failing update discards the current invocation's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
+### Adapting third-party components
+
+Map a dependency's real Bevy component to a flat numeric view. The dependency needs no derive or reflection support. This example exposes just the X scale of a Bevy transform.
+
+```rust
+use bevy_transform::components::Transform;
+use rust_cs::{CSharp, CSharpPod};
+use rust_cs_bevy::DynamicPlugin;
+
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+struct Width {
+    pub value: f32,
+}
+
+let mut builder = DynamicPlugin::builder(CSharp::new());
+builder.register_component_adapter::<Transform, Width>(
+    |t| Width { value: t.scale.x },
+    |t, width| t.scale.x = width.value,
+)?;
+```
+
+Use `Query<Write<Width>>` in C# and edit `batch.Write<Width>()[i].Value`. Each projected term has a reusable buffer. The getter runs for each matched row and the setter runs for every writable row, even after a script exception. The setter controls which native fields change. Use noncapturing functions or closures that handle all values a script may produce.
+
+- `register_readonly_component_adapter::<C, P>(read)` supports read terms and filters, including on immutable table components. Writable terms fail at load.
+- `register_component_adapter::<C, P>(read, write)` adds writable query access. Both variants leave structural edits to Rust.
+- `register_component_adapter_with_constructor::<C, P>(read, write, create)` also enables script spawn, insert and remove. The constructor receives a view and returns a new component. Insert uses the setter on an existing component. The built-in `register_transform()` uses this API.
+- Each underlying component can have one binding. Use a single view with all desired fields. For instance, the example above replaces `register_transform()` for that builder. Generate IDE bindings with `builder.generate_project(path)` as usual.
+
 ### C#-declared components and automatic systems
 
 ```sh

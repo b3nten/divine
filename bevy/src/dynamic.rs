@@ -7,7 +7,7 @@ use crate::{
     install_resources,
     manifest::{self, Command, Manifest, Mode, Phase, Schema, Spawn, Startup},
     messages::{MessageBindings, ScriptMessage, ScriptMessages},
-    native::{Native, Transform},
+    native::{Adapter, Native, Projection},
 };
 use bevy_app::{App, FixedUpdate, Plugin, PostUpdate, PreUpdate, Update};
 use bevy_ecs::{
@@ -19,7 +19,6 @@ use bevy_ecs::{
     world::{EntityWorldMut, WorldId, unsafe_world_cell::UnsafeWorldCell},
 };
 use bevy_time::{Fixed, Time};
-use bevy_transform::components::Transform as BevyTransform;
 use rust_cs::{CSharp, DynamicBatch, Error};
 use std::{
     any::TypeId,
@@ -37,7 +36,7 @@ pub struct ScriptComponents {
     pub(crate) world: WorldId,
     pub(crate) schemas: BTreeMap<String, Schema>,
     ids: BTreeMap<String, ComponentId>,
-    transform: Option<ComponentId>,
+    adapters: BTreeMap<String, Adapter>,
 }
 
 impl ScriptComponents {
@@ -47,12 +46,12 @@ impl ScriptComponents {
         native: BTreeMap<String, Native>,
     ) -> Self {
         let mut ids = BTreeMap::new();
-        let mut transform = None;
+        let mut adapters = BTreeMap::new();
         for (name, schema) in &schemas {
             if let Some(binding) = native.get(name) {
                 let id = (binding.register)(world);
-                if binding.transform {
-                    transform = Some(id);
+                if let Some(adapter) = &binding.adapter {
+                    adapters.insert(name.clone(), adapter.clone());
                 }
                 ids.insert(name.clone(), id);
                 continue;
@@ -79,7 +78,7 @@ impl ScriptComponents {
             world: world.id(),
             ids,
             schemas,
-            transform,
+            adapters,
         }
     }
 
@@ -109,18 +108,19 @@ impl ScriptComponents {
             .filter(|f| f.tag == b'f')
             .ok_or_else(|| Error::new(format!("{name}.{field} is not a registered float field")))?;
         let id = self.ids[name];
-        if Some(id) == self.transform {
-            let value = world
-                .get::<BevyTransform>(entity)
-                .ok_or_else(|| Error::new("entity lacks Transform"))?;
-            return Ok(value.translation.to_array()[member.offset / size_of::<f32>()]);
-        }
         let data = world
             .get_by_id(entity, id)
             .ok_or_else(|| Error::new(format!("entity lacks {name}")))?;
+        let mut buffer = self.adapters.get(name).map(Adapter::buffer);
+        let ptr = if let Some(view) = &mut buffer {
+            // SAFETY: native ID and projection are paired during registration.
+            unsafe { view.stage(data.as_ptr(), 1).cast_const() }
+        } else {
+            data.as_ptr()
+        };
         // SAFETY: ID and layout originate from the same world, and the parser
         // checked the field's type, alignment and extent inside this component.
-        Ok(unsafe { data.as_ptr().add(member.offset).cast::<f32>().read() })
+        Ok(unsafe { ptr.add(member.offset).cast::<f32>().read() })
     }
 
     fn spawn(&self, world: &mut World, spawn: Spawn) {
@@ -135,15 +135,8 @@ impl ScriptComponents {
         for (name, bytes) in spawn {
             let id = self.ids[&name];
             let schema = &self.schemas[&name];
-            if Some(id) == self.transform {
-                // The wire value is the three-float projection, not the Bevy component.
-                let [x, y, z] =
-                    std::array::from_fn(|i| f32::from_ne_bytes(bytes.as_chunks::<4>().0[i]));
-                if let Some(mut value) = entity.get_mut::<BevyTransform>() {
-                    Transform { x, y, z }.apply(&mut value);
-                } else {
-                    entity.insert(BevyTransform::from_xyz(x, y, z));
-                }
+            if let Some(adapter) = self.adapters.get(&name) {
+                adapter.insert.as_ref().expect("validated constructor")(entity, &bytes);
                 continue;
             }
             // A Vec<u8> is not guaranteed to be sufficiently aligned. Provide
@@ -164,6 +157,24 @@ impl ScriptComponents {
         }
     }
     pub(crate) fn apply(&self, world: &mut World, command: Command) -> Result<(), Error> {
+        let check = |name: &str| {
+            if self.adapters.get(name).is_some_and(|a| a.insert.is_none()) {
+                return Err(Error::new(format!(
+                    "structural edits require a constructor for component {name}"
+                )));
+            }
+            Ok(())
+        };
+        // Check the whole record before spawning or inserting any component.
+        match &command {
+            Command::Spawn(values) | Command::Insert(_, values) => {
+                for (name, _) in values {
+                    check(name)?;
+                }
+            }
+            Command::Remove(_, name) => check(name)?,
+            _ => {}
+        }
         match command {
             Command::Trigger(..) => unreachable!("handled in event dispatch"),
             Command::WriteMessage(..) | Command::ReadMessages(_) => {
@@ -340,6 +351,7 @@ impl DynamicBuilder {
             )?);
         }
         let startup = manifest.startup(&script.ecs_startup()?)?;
+        self.validate_startup(&startup.spawns)?;
         Ok(DynamicPlugin(Mutex::new(Some(Loaded {
             native: self.native,
             script,
@@ -402,7 +414,7 @@ impl Plugin for DynamicPlugin {
                 for term in system.columns {
                     let id = components.ids[&term.name];
                     assert!(
-                        !terms.iter().any(|&(other, _)| other == id),
+                        !terms.iter().any(|other: &Column| other.id == id),
                         "aliased query binding"
                     );
                     match term.mode {
@@ -417,7 +429,11 @@ impl Plugin for DynamicPlugin {
                         Mode::With => builder.with_id(id),
                         Mode::Without => builder.without_id(id),
                     };
-                    terms.push((id, term.mode));
+                    terms.push(Column {
+                        id,
+                        mode: term.mode,
+                        projection: components.adapters.get(&term.name).map(Adapter::buffer),
+                    });
                 }
                 TableQuery {
                     query: builder.build(),
@@ -443,8 +459,6 @@ impl Plugin for DynamicPlugin {
                 columns,
                 batch,
                 bindings,
-                transform: components.transform,
-                projected: Vec::new(),
                 entities: Vec::new(),
             });
         }
@@ -600,7 +614,13 @@ impl Runtime {
 
 struct TableQuery {
     query: QueryState<Entity>,
-    terms: Vec<(ComponentId, Mode)>,
+    terms: Vec<Column>,
+}
+
+struct Column {
+    id: ComponentId,
+    mode: Mode,
+    projection: Option<Box<dyn Projection>>,
 }
 
 struct ResourceBinding {
@@ -649,8 +669,6 @@ struct DynamicSystem {
     columns: Option<TableQuery>,
     batch: DynamicBatch,
     bindings: Vec<ResourceBinding>,
-    transform: Option<ComponentId>,
-    projected: Vec<Transform>,
     entities: Vec<u64>,
 }
 
@@ -710,14 +728,14 @@ impl DynamicSystem {
             // SAFETY: exclusive world, distinct IDs from this world's validated
             // bindings, and only the entity IDs are borrowed by QueryState.
             // Direct columns have exactly the preflighted POD layout. The
-            // Transform ID was registered via register_component::<Transform>;
-            // the native column is accessed only as its true Rust type. Scripts
+            // adapter for each projected ID accesses only its true Rust type. Scripts
             // may not retain aliases; structural changes are deferred.
             let result = unsafe {
                 // Local to this call. Never retain Bevy pointers in system state.
                 let mut pointers = [std::ptr::null_mut(); 8];
-                let mut write_projection = None;
-                for (slot, &(id, mode)) in pointers.iter_mut().zip(&columns.terms) {
+                let mut write_back = [std::ptr::null_mut::<u8>(); 8];
+                for (i, column) in columns.terms.iter_mut().enumerate() {
+                    let (id, mode) = (column.id, column.mode);
                     if matches!(mode, Mode::With | Mode::Without) {
                         continue;
                     }
@@ -730,22 +748,19 @@ impl DynamicSystem {
                         ));
                     }
                     let writable = matches!(mode, Mode::Write | Mode::OptionalWrite);
-                    *slot = if Some(id) == self.transform {
-                        let values = table.get_data_slice_for::<BevyTransform>(id).unwrap();
-                        self.projected.clear();
-                        self.projected
-                            .extend(values.iter().map(|cell| Transform::from(&*cell.get())));
-                        if writable {
-                            write_projection = Some(values);
-                        }
-                        self.projected.as_mut_ptr().cast()
+                    let ptr = table.get_component(id, location.table_row).unwrap();
+                    let native = if writable {
+                        ptr.assert_unique().as_ptr()
                     } else {
-                        let ptr = table.get_component(id, location.table_row).unwrap();
+                        ptr.as_ptr().cast_mut()
+                    };
+                    pointers[i] = if let Some(view) = &mut column.projection {
                         if writable {
-                            ptr.assert_unique().as_ptr()
-                        } else {
-                            ptr.as_ptr().cast_mut()
+                            write_back[i] = native;
                         }
+                        view.stage(native, entities.len())
+                    } else {
+                        native
                     };
                     if writable {
                         for changed in table.get_changed_ticks_slice_for(id).unwrap() {
@@ -774,9 +789,9 @@ impl DynamicSystem {
                 );
                 // Match direct-column exception semantics: writes before a throw
                 // are observable, even though structural commands are discarded.
-                if let Some(transforms) = write_projection {
-                    for (cell, value) in transforms.iter().zip(&self.projected) {
-                        value.apply(&mut *cell.get());
+                for (column, dst) in columns.terms.iter().zip(write_back) {
+                    if !dst.is_null() {
+                        column.projection.as_ref().unwrap().commit(dst);
                     }
                 }
                 result
