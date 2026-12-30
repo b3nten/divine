@@ -16,18 +16,95 @@ namespace RustCS;
 
 public static class ScriptHost
 {
+    internal static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     public static void Log(string message) => Bridge.Emit(0, message);
     public static void OnUpdate(Action<float> callback) => Bridge.RegisterUpdate(callback);
     public static void Export(string name, Delegate callback) => Bridge.RegisterExport(name, callback);
     public static object? Invoke(string name, Type result, params object[] args) => Bridge.InvokeHost(name, result, args);
+
+    public static bool ReadBool(BinaryReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        byte b = reader.ReadByte();
+        return b <= 1 ? b != 0 : throw new ArgumentException($"Invalid bool byte {b}.");
+    }
+    public static unsafe string ReadString(BinaryReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        int length = reader.ReadInt32();
+        if (length < 0) throw new ArgumentException($"Negative string length {length}.");
+        if (length == 0) return "";
+        Stream stream = reader.BaseStream;
+        if (stream is UnmanagedMemoryStream unmanaged)
+        {
+            long remaining = unmanaged.Length - unmanaged.Position;
+            if (length > remaining) throw new ArgumentException($"String length {length} exceeds remaining {remaining} byte(s).");
+            string value = DecodeUtf8(new ReadOnlySpan<byte>(unmanaged.PositionPointer, length));
+            unmanaged.Position += length;
+            return value;
+        }
+        if (stream.CanSeek)
+        {
+            long remaining = stream.Length - stream.Position;
+            if (length > remaining) throw new ArgumentException($"String length {length} exceeds remaining {remaining} byte(s).");
+        }
+        byte[] bytes = new byte[length];
+        stream.ReadExactly(bytes);
+        return DecodeUtf8(bytes);
+    }
+    public static void WriteString(BinaryWriter writer, string value)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(value);
+        byte[] bytes;
+        try { bytes = Utf8.GetBytes(value); }
+        catch (EncoderFallbackException) { throw new ArgumentException("String is not valid Unicode."); }
+        writer.Write(bytes.Length);
+        writer.Write(bytes);
+    }
+    public static void WriteStruct<T>(BinaryWriter writer, T value) where T : struct, IRustValue
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        value.Write(writer);
+    }
+    public static T ReadStruct<T>(BinaryReader reader) where T : struct, IRustValue
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        T value = default;
+        value.Read(reader);
+        return value;
+    }
+    internal static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+        try { return Utf8.GetString(bytes); }
+        catch (DecoderFallbackException) { throw new ArgumentException("Invalid UTF-8."); }
+    }
+}
+
+[AttributeUsage(AttributeTargets.Struct, Inherited = false, AllowMultiple = false)]
+public sealed class RustValueAttribute : Attribute
+{
+    public string Schema { get; }
+    public RustValueAttribute(string schema)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        if (schema.Length == 0) throw new ArgumentException("Schema must not be empty.", nameof(schema));
+        Schema = schema;
+    }
+}
+
+public interface IRustValue
+{
+    void Write(BinaryWriter writer);
+    void Read(BinaryReader reader);
 }
 
 // Native contract: managed/ABI.md and managed/interop.md. Rust serializes calls.
 public static unsafe class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
-        TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s';
-    private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s',
+        TagStruct = (byte)'S';
 
     // Script statics live in a collectible ALC, but must share this bridge assembly.
     private sealed class Plugin() : AssemblyLoadContext(isCollectible: true)
@@ -37,8 +114,14 @@ public static unsafe class Bridge
         protected override Assembly? Load(AssemblyName name) =>
             name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
-    private sealed record Export(Delegate Callback, byte ReturnTag, byte[] ArgTags);
-    private sealed record CallRequest(string Name, byte ReturnTag, byte[] ArgTags, object?[] Args);
+    private sealed record Export(Delegate Callback, ValueSpec Return, ValueSpec[] Args);
+    // Keep CLR type references scoped to their plugin or the current call.
+    private readonly record struct ValueSpec(byte Tag, string? Schema, Type ClrType);
+    private readonly record struct WireType(byte Tag, string? Schema)
+    {
+        public bool Matches(ValueSpec spec) =>
+            Tag == spec.Tag && (Tag != TagStruct || string.Equals(Schema, spec.Schema, StringComparison.Ordinal));
+    }
     private static readonly Dictionary<long, Plugin> Plugins = new();
     private static long nextId;
     private static MetadataReference[]? references;
@@ -84,22 +167,22 @@ public static unsafe class Bridge
             throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
         var invoke = callback.GetType().GetMethod("Invoke")
             ?? throw new ArgumentException($"Export '{name}' does not have a delegate Invoke method.", nameof(callback));
-        byte returnTag;
-        if (invoke.ReturnType == typeof(void)) returnTag = TagVoid;
+        ValueSpec returnSpec;
+        if (invoke.ReturnType == typeof(void)) returnSpec = new ValueSpec(TagVoid, null, typeof(void));
         else if (invoke.ReturnType.IsByRef)
             throw new ArgumentException($"Export '{name}' cannot return by reference.", nameof(callback));
-        else returnTag = TagOf(invoke.ReturnType)
+        else returnSpec = SpecOf(invoke.ReturnType)
             ?? throw new ArgumentException($"Export '{name}' has unsupported return type '{invoke.ReturnType}'.", nameof(callback));
         var parameters = invoke.GetParameters();
         if (parameters.Length > 4) throw new ArgumentException($"Export '{name}' supports at most 4 parameters.", nameof(callback));
-        var argTags = new byte[parameters.Length];
+        var argSpecs = new ValueSpec[parameters.Length];
         for (int i = 0; i < parameters.Length; i++)
         {
             var p = parameters[i];
             if (p.ParameterType.IsByRef || p.IsOut) throw new ArgumentException($"Export '{name}' parameter '{p.Name}' cannot be ref, out, or in.", nameof(callback));
-            argTags[i] = TagOf(p.ParameterType) ?? throw new ArgumentException($"Export '{name}' parameter '{p.Name}' has unsupported type '{p.ParameterType}'.", nameof(callback));
+            argSpecs[i] = SpecOf(p.ParameterType) ?? throw new ArgumentException($"Export '{name}' parameter '{p.Name}' has unsupported type '{p.ParameterType}'.", nameof(callback));
         }
-        return new Export(callback, returnTag, argTags);
+        return new Export(callback, returnSpec, argSpecs);
     }
 
     internal static object? InvokeHost(string name, Type result, object[] args)
@@ -108,25 +191,26 @@ public static unsafe class Bridge
         ArgumentNullException.ThrowIfNull(result);
         ArgumentNullException.ThrowIfNull(args);
         if (args.Length > 4) throw new ArgumentException("Host calls support at most 4 arguments.", nameof(args));
-        byte returnTag = result == typeof(void) ? TagVoid
-            : TagOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
+        ValueSpec returnSpec = result == typeof(void)
+            ? new ValueSpec(TagVoid, null, result)
+            : SpecOf(result) ?? throw new ArgumentException($"Unsupported host call result type '{result}'.", nameof(result));
         var fn = invokeFn;
-        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV3 call.");
+        if (fn == null) throw new InvalidOperationException("Host calls require an active DispatchV4 call.");
         if (invoking) throw new InvalidOperationException("Re-entrant host calls are not supported.");
         using var stream = new MemoryStream();
-        using (var writer = new BinaryWriter(stream, Utf8, leaveOpen: true))
+        using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
         {
-            WriteString(writer, name);
-            writer.Write(returnTag);
+            ScriptHost.WriteString(writer, name);
+            WriteWireType(writer, returnSpec);
             writer.Write((byte)args.Length);
             for (int i = 0; i < args.Length; i++)
             {
                 object arg = args[i] ?? throw new ArgumentException(
                     $"Host call '{name}' argument {i} is null; strings must not be null.", nameof(args));
-                byte tag = TagOf(arg.GetType()) ?? throw new ArgumentException(
+                var argSpec = SpecOf(arg.GetType()) ?? throw new ArgumentException(
                     $"Host call '{name}' argument {i} has unsupported type '{arg.GetType()}'.", nameof(args));
-                writer.Write(tag);
-                WriteValue(writer, tag, arg);
+                WriteWireType(writer, argSpec);
+                WriteValue(writer, argSpec, arg);
             }
         }
         byte[] request = stream.GetBuffer();
@@ -141,7 +225,7 @@ public static unsafe class Bridge
                 if (count > 0)
                 {
                     if (reply == null) throw new InvalidOperationException($"Host call '{name}' returned a null reply pointer.");
-                    return DecodeResponse(reply, count, returnTag, name);
+                    return DecodeResponse(reply, count, returnSpec, name);
                 }
                 if (count < 0)
                 {
@@ -180,7 +264,7 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV3(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV4(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
         delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
     {
@@ -229,19 +313,46 @@ public static unsafe class Bridge
         Plugins.TryGetValue(id, out var plugin) ? plugin : throw new ArgumentException($"Unknown plugin id: {id}.");
     private static void InvokeExport(Plugin plugin, byte* payload, int len)
     {
-        var request = DecodeRequest(payload, len);
-        if (!plugin.Exports.TryGetValue(request.Name, out var export))
-            throw new InvalidOperationException($"Unknown script export '{request.Name}'.");
-        if (request.ReturnTag != export.ReturnTag || request.ArgTags.Length != export.ArgTags.Length || !request.ArgTags.AsSpan().SequenceEqual(export.ArgTags))
-            throw new InvalidOperationException($"Export '{request.Name}' signature mismatch: expects {SignatureText(export.ReturnTag, export.ArgTags)}, request expects {SignatureText(request.ReturnTag, request.ArgTags)}.");
-        object? result = export.Callback.DynamicInvoke(request.Args.Length == 0 ? null : request.Args);
+        var (export, args) = DecodeRequest(plugin, payload, len);
+        object? result = export.Callback.DynamicInvoke(args);
         using var stream = new MemoryStream();
-        using (var writer = new BinaryWriter(stream, Utf8, leaveOpen: true))
+        using (var writer = new BinaryWriter(stream, ScriptHost.Utf8, leaveOpen: true))
         {
-            writer.Write(export.ReturnTag);
-            WriteValue(writer, export.ReturnTag, result);
+            WriteWireType(writer, export.Return);
+            if (export.Return.Tag != TagVoid) WriteValue(writer, export.Return, result);
         }
         EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+    }
+    private static (Export Export, object?[]? Args) DecodeRequest(Plugin plugin, byte* payload, int len)
+    {
+        using var stream = Payload(payload, len);
+        using var reader = new BinaryReader(stream, ScriptHost.Utf8, leaveOpen: true);
+        try
+        {
+            string name = ScriptHost.ReadString(reader);
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Request: function name must not be blank.");
+            WireType returnType = ReadWireType(reader, allowVoid: true, "Request");
+            int argCount = reader.ReadByte();
+            if (argCount > 4) throw new ArgumentException($"Request: at most 4 arguments are supported, got {argCount}.");
+            if (!plugin.Exports.TryGetValue(name, out var export))
+                throw new InvalidOperationException($"Unknown script export '{name}'.");
+            if (!returnType.Matches(export.Return))
+                throw new InvalidOperationException($"Export '{name}' signature mismatch: expects {Describe(export.Return)} return, got {Describe(returnType)}.");
+            if (argCount != export.Args.Length)
+                throw new InvalidOperationException($"Export '{name}' signature mismatch: expects {export.Args.Length} argument(s), got {argCount}.");
+            object?[]? args = argCount == 0 ? null : new object?[argCount];
+            for (int i = 0; i < argCount; i++)
+            {
+                WireType argType = ReadWireType(reader, allowVoid: false, $"Request argument {i}");
+                if (!argType.Matches(export.Args[i]))
+                    throw new InvalidOperationException($"Export '{name}' signature mismatch: argument {i} expects {Describe(export.Args[i])}, got {Describe(argType)}.");
+                args![i] = ReadValue(reader, export.Args[i]);
+            }
+            long trailing = stream.Length - stream.Position;
+            if (trailing != 0) throw new ArgumentException($"Request: {trailing} trailing byte(s).");
+            return (export, args);
+        }
+        catch (EndOfStreamException) { throw new ArgumentException("Request: truncated."); }
     }
 
     private static UnmanagedMemoryStream Payload(byte* payload, int len)
@@ -253,13 +364,13 @@ public static unsafe class Bridge
     private static void DecodeLoadPayload(byte* payload, int len, out string path, out string hostSource)
     {
         using var stream = Payload(payload, len);
-        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
+        using var reader = new BinaryReader(stream, ScriptHost.Utf8, leaveOpen: true);
         try
         {
-            path = ReadString(reader);
+            path = ScriptHost.ReadString(reader);
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Load payload: path must not be blank.");
             int remaining = (int)(stream.Length - stream.Position);
-            hostSource = remaining == 0 ? "" : DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, remaining));
+            hostSource = remaining == 0 ? "" : ScriptHost.DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, remaining));
         }
         catch (EndOfStreamException) { throw new ArgumentException("Load payload: truncated."); }
     }
@@ -270,104 +381,106 @@ public static unsafe class Bridge
         expected = new ReadOnlySpan<byte>(payload, 32).ToArray();
         DecodeLoadPayload(payload + 32, len - 32, out path, out hostSource);
     }
-    private static CallRequest DecodeRequest(byte* payload, int len)
-    {
-        using var stream = Payload(payload, len);
-        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
-        try
-        {
-            string name = ReadString(reader);
-            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Request: function name must not be blank.");
-            byte returnTag = reader.ReadByte();
-            if (returnTag != TagVoid && !IsValueTag(returnTag)) throw new ArgumentException($"Request: invalid return type tag 0x{returnTag:x2}.");
-            int argCount = reader.ReadByte();
-            if (argCount > 4) throw new ArgumentException($"Request: at most 4 arguments are supported, got {argCount}.");
-            var argTags = new byte[argCount];
-            var args = new object?[argCount];
-            for (int i = 0; i < argCount; i++)
-            {
-                byte tag = reader.ReadByte();
-                if (!IsValueTag(tag)) throw new ArgumentException($"Request argument {i}: invalid type tag 0x{tag:x2}.");
-                argTags[i] = tag;
-                args[i] = ReadValue(reader, tag);
-            }
-            long trailing = stream.Length - stream.Position;
-            if (trailing != 0) throw new ArgumentException($"Request: {trailing} trailing byte(s).");
-            return new CallRequest(name, returnTag, argTags, args);
-        }
-        catch (EndOfStreamException) { throw new ArgumentException("Request: truncated."); }
-    }
-    private static object? DecodeResponse(byte* reply, int count, byte expectedTag, string name)
+    private static object? DecodeResponse(byte* reply, int count, ValueSpec expected, string name)
     {
         using var stream = new UnmanagedMemoryStream(reply, count);
-        using var reader = new BinaryReader(stream, Utf8, leaveOpen: true);
+        using var reader = new BinaryReader(stream, ScriptHost.Utf8, leaveOpen: true);
         try
         {
-            byte tag = reader.ReadByte();
-            if (tag != expectedTag)
-                throw new InvalidOperationException($"Host call '{name}' returned {DescribeTag(tag)}, expected {DescribeTag(expectedTag)}.");
-            object? value = expectedTag == TagVoid ? null : ReadValue(reader, tag);
+            WireType type = ReadWireType(reader, allowVoid: true, $"Host call '{name}' reply");
+            if (!type.Matches(expected))
+                throw new InvalidOperationException($"Host call '{name}' returned {Describe(type)}, expected {Describe(expected)}.");
+            object? value = expected.Tag == TagVoid ? null : ReadValue(reader, expected);
             long trailing = stream.Length - stream.Position;
             if (trailing != 0) throw new ArgumentException($"Host call '{name}' reply: {trailing} trailing byte(s).");
             return value;
         }
         catch (EndOfStreamException) { throw new ArgumentException($"Host call '{name}' reply: truncated."); }
     }
-    private static byte? TagOf(Type t) =>
-        t == typeof(bool) ? TagBool : t == typeof(int) ? TagInt : t == typeof(uint) ? TagUInt :
-        t == typeof(long) ? TagLong : t == typeof(ulong) ? TagULong : t == typeof(float) ? TagFloat :
-        t == typeof(double) ? TagDouble : t == typeof(string) ? TagString : null;
-    private static bool IsValueTag(byte tag) =>
+    private static ValueSpec? SpecOf(Type t)
+    {
+        if (t == typeof(bool)) return new ValueSpec(TagBool, null, t);
+        if (t == typeof(int)) return new ValueSpec(TagInt, null, t);
+        if (t == typeof(uint)) return new ValueSpec(TagUInt, null, t);
+        if (t == typeof(long)) return new ValueSpec(TagLong, null, t);
+        if (t == typeof(ulong)) return new ValueSpec(TagULong, null, t);
+        if (t == typeof(float)) return new ValueSpec(TagFloat, null, t);
+        if (t == typeof(double)) return new ValueSpec(TagDouble, null, t);
+        if (t == typeof(string)) return new ValueSpec(TagString, null, t);
+        if (t.IsValueType && !t.IsPrimitive && !t.IsEnum && typeof(IRustValue).IsAssignableFrom(t))
+        {
+            var attribute = t.GetCustomAttribute<RustValueAttribute>(inherit: false);
+            if (attribute != null) return new ValueSpec(TagStruct, attribute.Schema, t);
+        }
+        return null;
+    }
+    private static bool IsScalarTag(byte tag) =>
         tag is TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
+    private static WireType ReadWireType(BinaryReader reader, bool allowVoid, string context)
+    {
+        byte tag = reader.ReadByte();
+        if (tag == TagStruct)
+        {
+            string schema = ScriptHost.ReadString(reader);
+            if (schema.Length == 0) throw new ArgumentException($"{context}: empty struct schema.");
+            return new WireType(tag, schema);
+        }
+        if (tag == TagVoid)
+        {
+            if (!allowVoid) throw new ArgumentException($"{context}: invalid type tag 0x{tag:x2}.");
+            return new WireType(tag, null);
+        }
+        if (!IsScalarTag(tag)) throw new ArgumentException($"{context}: invalid type tag 0x{tag:x2}.");
+        return new WireType(tag, null);
+    }
+    private static void WriteWireType(BinaryWriter writer, ValueSpec spec)
+    {
+        writer.Write(spec.Tag);
+        if (spec.Tag == TagStruct) ScriptHost.WriteString(writer, spec.Schema!);
+    }
+    private static string Describe(byte tag, string? schema) =>
+        tag == TagStruct ? $"struct '{schema}'" : DescribeTag(tag);
+    private static string Describe(ValueSpec spec) => Describe(spec.Tag, spec.Schema);
+    private static string Describe(WireType type) => Describe(type.Tag, type.Schema);
     private static string DescribeTag(byte tag) => tag switch
     {
         TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
-        TagFloat => "float", TagDouble => "double", TagString => "string", _ => $"tag 0x{tag:x2}",
+        TagFloat => "float", TagDouble => "double", TagString => "string", TagStruct => "struct", _ => $"tag 0x{tag:x2}",
     };
-    private static string SignatureText(byte returnTag, byte[] argTags) =>
-        $"({string.Join(", ", argTags.Select(DescribeTag))}) -> {DescribeTag(returnTag)}";
-    private static string ReadString(BinaryReader reader)
+    private static object? ReadValue(BinaryReader reader, ValueSpec spec)
     {
-        int length = reader.ReadInt32();
-        if (length < 0) throw new ArgumentException($"Negative string length {length}.");
-        var stream = (UnmanagedMemoryStream)reader.BaseStream;
-        long remaining = stream.Length - stream.Position;
-        if (length > remaining) throw new ArgumentException($"String length {length} exceeds remaining {remaining} byte(s).");
-        if (length == 0) return "";
-        string value = DecodeUtf8(new ReadOnlySpan<byte>(stream.PositionPointer, length));
-        stream.Position += length;
-        return value;
+        if (spec.Tag == TagStruct)
+        {
+            object value = Activator.CreateInstance(spec.ClrType)
+                ?? throw new InvalidOperationException($"Could not create struct value of type '{spec.ClrType}'.");
+            ((IRustValue)value).Read(reader);
+            return value;
+        }
+        return ReadScalar(reader, spec.Tag);
     }
-    private static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    private static object ReadScalar(BinaryReader reader, byte tag) => tag switch
     {
-        try { return Utf8.GetString(bytes); }
-        catch (DecoderFallbackException) { throw new ArgumentException("Invalid UTF-8."); }
-    }
-    private static void WriteString(BinaryWriter writer, string value)
-    {
-        byte[] bytes;
-        try { bytes = Utf8.GetBytes(value); }
-        catch (EncoderFallbackException) { throw new ArgumentException("String is not valid Unicode."); }
-        writer.Write(bytes.Length);
-        writer.Write(bytes);
-    }
-    private static object ReadValue(BinaryReader reader, byte tag) => tag switch
-    {
-        TagBool => ReadBool(reader),
+        TagBool => ScriptHost.ReadBool(reader),
         TagInt => reader.ReadInt32(), TagUInt => reader.ReadUInt32(), TagLong => reader.ReadInt64(),
         TagULong => reader.ReadUInt64(), TagFloat => reader.ReadSingle(), TagDouble => reader.ReadDouble(),
-        TagString => ReadString(reader),
+        TagString => ScriptHost.ReadString(reader),
         TagVoid => throw new ArgumentException("Void tag cannot be used for a value."),
         _ => throw new ArgumentException($"Unknown type tag 0x{tag:x2}."),
     };
-    private static bool ReadBool(BinaryReader reader)
+    private static void WriteValue(BinaryWriter writer, ValueSpec spec, object? value)
     {
-        byte b = reader.ReadByte();
-        return b <= 1 ? b != 0 : throw new ArgumentException($"Invalid bool byte {b}.");
+        if (spec.Tag == TagVoid) return;
+        if (spec.Tag == TagStruct)
+        {
+            if (value == null || !spec.ClrType.IsInstanceOfType(value))
+                throw new InvalidOperationException($"Expected struct '{spec.Schema}' value, got {(value == null ? "null" : $"'{value.GetType()}'")}.");
+            ((IRustValue)value).Write(writer);
+            return;
+        }
+        WriteScalar(writer, spec.Tag, value);
     }
-    private static void WriteValue(BinaryWriter writer, byte tag, object? value)
+    private static void WriteScalar(BinaryWriter writer, byte tag, object? value)
     {
-        if (tag == TagVoid) return;
         if (tag == TagBool && value is bool b) writer.Write(b);
         else if (tag == TagInt && value is int i) writer.Write(i);
         else if (tag == TagUInt && value is uint u) writer.Write(u);
@@ -375,7 +488,7 @@ public static unsafe class Bridge
         else if (tag == TagULong && value is ulong ul) writer.Write(ul);
         else if (tag == TagFloat && value is float f) writer.Write(f);
         else if (tag == TagDouble && value is double d) writer.Write(d);
-        else if (tag == TagString && value is string s) WriteString(writer, s);
+        else if (tag == TagString && value is string s) ScriptHost.WriteString(writer, s);
         else throw new InvalidOperationException($"Expected {DescribeTag(tag)} value, got {(value == null ? "null" : $"'{value.GetType()}'")}.");
     }
 

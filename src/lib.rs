@@ -1,9 +1,24 @@
 //! In-process C# scripts for trusted desktop applications. See the README for
 //! the directory layout and the synchronous RustCS.Host API.
+// Allow the derive's `::rust_cs` path in this crate's own tests too.
+#[cfg(test)]
+extern crate self as rust_cs;
+
 mod bindings;
 mod host;
 mod interop;
 mod reload;
+mod value;
+
+pub use rust_cs_derive::CSharpType;
+pub use value::CSharpType;
+
+// Expansion target for #[derive(CSharpType)]; not a stable manual codec API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::interop::Cursor;
+    pub use crate::value::{Field, field, read_field, write_field};
+}
 
 use reload::ReloadState;
 use std::time::{Duration, Instant};
@@ -46,6 +61,12 @@ pub struct CSharp {
 impl CSharp {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Expose a derived value type and its nested fields as C# structs. This
+    /// is automatic for types used in registered Rust function signatures.
+    pub fn register_type<T: CSharpType>(&mut self) -> Result<(), Error> {
+        self.registry.register_type::<T>()
     }
 
     /// Register a Rust callback, e.g. `add_score` becomes `Host.AddScore` in C#.
@@ -147,6 +168,7 @@ impl Plugin {
     /// Arguments are a tuple (`()` for none, `(value,)` for one). Both the
     /// argument and return types are checked before invoking the delegate.
     pub fn call<R: ReturnValue>(&mut self, name: &str, args: impl Arguments) -> Result<R, Error> {
+        self.host.registry.check_call::<R, _>(&args)?;
         let request = interop::request::<R>(name, args)?;
         let out = call(
             &self.host.registry,

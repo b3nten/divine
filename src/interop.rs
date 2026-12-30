@@ -7,8 +7,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::Error;
-use sealed::{Arg, Args, Cursor, Ret, Wire};
+use crate::{
+    CSharpType, Error,
+    value::{Field, Structs, ValueType},
+};
+pub use sealed::Cursor;
+pub(crate) use sealed::{Arg, Wire};
+use sealed::{Args, Ret};
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -16,10 +21,9 @@ use std::{
     sync::Arc,
 };
 
-/// Wire types and sealed markers. Only the scalar types below (plus `()` for
-/// return values) cross the boundary, so none of these traits leave the module.
+/// Codec machinery shared by built-in values and derived Rust structs.
 mod sealed {
-    use super::{Error, finish, mismatch};
+    use super::{Error, Field, ValueType, finish, mismatch};
 
     /// A bounds-checked read position in a wire payload.
     pub struct Cursor<'a> {
@@ -56,7 +60,8 @@ mod sealed {
     }
 
     /// A value with a wire tag and a C# keyword.
-    pub trait Wire: Sized {
+    pub trait Wire: Sized + 'static {
+        const FIELDS: &'static [Field] = &[];
         const TAG: u8;
         const CSHARP: &'static str;
         fn write(&self, out: &mut Vec<u8>) -> Result<(), Error>;
@@ -70,7 +75,7 @@ mod sealed {
     /// Wire types accepted as return values (scalar types plus `()`).
     pub trait Ret: Wire {
         fn encode_response(self, out: &mut Vec<u8>) -> Result<(), Error> {
-            out.push(Self::TAG);
+            ValueType::of::<Self>().write_tag(out)?;
             self.write(out)
         }
 
@@ -85,6 +90,7 @@ mod sealed {
                     mismatch(Self::TAG, Self::CSHARP, tag)
                 )));
             }
+            ValueType::of::<Self>().check_schema(&mut cursor)?;
             let value = Self::read(&mut cursor)?;
             finish(&cursor, "response")?;
             Ok(value)
@@ -93,20 +99,20 @@ mod sealed {
 
     /// Codec for argument tuples: `()` and 1 to 4 element tuples of `Arg`.
     pub trait Args: Sized {
-        const TYPES: &'static [&'static str];
+        const TYPES: &'static [ValueType];
         fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error>;
         fn decode(bytes: &[u8]) -> Result<Self, Error>;
     }
 }
 
 /// Argument tuples accepted by host functions: `()` and 1 to 4 element tuples
-/// of `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or `String`.
+/// of scalars, owned strings or structs deriving [`CSharpType`].
 pub trait Arguments: Args {}
 
 impl<T: Args> Arguments for T {}
 
 /// Return types: `()`, `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or
-/// `String`.
+/// `String` and structs deriving [`CSharpType`].
 pub trait ReturnValue: Ret {}
 
 impl<T: Ret> ReturnValue for T {}
@@ -137,7 +143,7 @@ pub(crate) struct Signature {
 #[derive(Clone)]
 struct Entry {
     signature: Signature,
-    result_tag: u8,
+    result_type: ValueType,
     handler: Handler,
 }
 
@@ -146,9 +152,25 @@ struct Entry {
 pub(crate) struct Registry {
     // Keyed by original name so signatures are always in a stable order.
     entries: BTreeMap<String, Entry>,
+    structs: Structs,
 }
 
 impl Registry {
+    pub(crate) fn register_type<T: CSharpType>(&mut self) -> Result<(), Error> {
+        self.structs.register([ValueType::of::<T>()])
+    }
+
+    pub(crate) fn structs(&self) -> impl Iterator<Item = &ValueType> {
+        self.structs.iter()
+    }
+
+    pub(crate) fn check_call<R: ReturnValue, A: Arguments>(&self, _args: &A) -> Result<(), Error> {
+        for ty in A::TYPES.iter().copied().chain([ValueType::of::<R>()]) {
+            self.structs.require(ty)?;
+        }
+        Ok(())
+    }
+
     /// Registers a typed host function under a unique lower_snake_case name.
     pub(crate) fn register<A: Arguments, R: ReturnValue>(
         &mut self,
@@ -166,10 +188,13 @@ impl Registry {
                 existing.signature.name
             )));
         }
+        let result_type = ValueType::of::<R>();
+        self.structs
+            .register(A::TYPES.iter().copied().chain([result_type]))?;
         let signature = Signature {
             name: name.to_owned(),
             method,
-            args: A::TYPES.to_vec(),
+            args: A::TYPES.iter().map(|ty| ty.name).collect(),
             result: R::CSHARP,
         };
         let handler: Handler = Arc::new(move |bytes| encode_response(f.call(A::decode(bytes)?)));
@@ -177,7 +202,7 @@ impl Registry {
             name.to_owned(),
             Entry {
                 signature,
-                result_tag: R::TAG,
+                result_type,
                 handler,
             },
         );
@@ -200,21 +225,21 @@ impl Registry {
                 describe_tag(return_tag)
             )));
         }
-        let arg_count = cursor
-            .byte()
-            .ok_or_else(|| Error("invalid request: missing argument count".into()))?;
-
         let entry = self
             .entries
             .get(&name)
             .ok_or_else(|| Error(format!("unknown host function `{name}`")))?;
-        if return_tag != entry.result_tag {
+        if return_tag != entry.result_type.tag {
             return Err(Error(format!(
                 "host function `{name}` returns {}, but the request expects {}",
-                describe_tag(entry.result_tag),
+                describe_tag(entry.result_type.tag),
                 describe_tag(return_tag)
             )));
         }
+        entry.result_type.check_schema(&mut cursor)?;
+        let arg_count = cursor
+            .byte()
+            .ok_or_else(|| Error("invalid request: missing argument count".into()))?;
         let expected = entry.signature.args.len();
         let provided = usize::from(arg_count);
         if provided != expected {
@@ -251,7 +276,7 @@ pub(crate) fn request<R: ReturnValue>(name: &str, args: impl Arguments) -> Resul
     fn encode<R: ReturnValue, A: Arguments>(name: &str, args: A) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         write_string(&mut out, name)?;
-        out.push(R::TAG);
+        ValueType::of::<R>().write_tag(&mut out)?;
         let count = u8::try_from(A::TYPES.len())
             .map_err(|_| Error("too many arguments for the wire format".into()))?;
         out.push(count);
@@ -292,7 +317,7 @@ host_function!((A, a), (B, b), (C, c));
 host_function!((A, a), (B, b), (C, c), (D, d));
 
 impl Args for () {
-    const TYPES: &'static [&'static str] = &[];
+    const TYPES: &'static [ValueType] = &[];
 
     fn encode(&self, _out: &mut Vec<u8>) -> Result<(), Error> {
         Ok(())
@@ -306,7 +331,7 @@ impl Args for () {
 macro_rules! impl_args {
     ($(($T:ident, $index:tt)),+ $(,)?) => {
         impl<$($T: Arg),+> Args for ($($T,)+) {
-            const TYPES: &'static [&'static str] = &[$($T::CSHARP),+];
+            const TYPES: &'static [ValueType] = &[$(ValueType::of::<$T>()),+];
 
             fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
                 $(write_tagged(&self.$index, out)?;)+
@@ -329,6 +354,46 @@ impl_args!((A, 0));
 impl_args!((A, 0), (B, 1));
 impl_args!((A, 0), (B, 1), (C, 2));
 impl_args!((A, 0), (B, 1), (C, 2), (D, 3));
+
+impl<T: CSharpType> Wire for T {
+    const TAG: u8 = b'S';
+    const CSHARP: &'static str = T::NAME;
+    const FIELDS: &'static [Field] = <T as CSharpType>::FIELDS;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.write_fields(out)
+    }
+
+    fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
+        T::read_fields(cursor)
+    }
+}
+
+impl<T: CSharpType> Arg for T {}
+impl<T: CSharpType> Ret for T {}
+
+impl ValueType {
+    fn write_tag(self, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.push(self.tag);
+        if self.tag == b'S' {
+            write_string(out, &self.schema())?;
+        }
+        Ok(())
+    }
+
+    fn check_schema(self, cursor: &mut Cursor<'_>) -> Result<(), Error> {
+        if self.tag == b'S' {
+            let received = read_string(cursor)?;
+            let expected = self.schema();
+            if received != expected {
+                return Err(Error(format!(
+                    "struct mismatch: expected {expected}, got {received}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 impl Wire for () {
     const TAG: u8 = b'v';
@@ -418,7 +483,7 @@ impl_wire_number! {
 }
 
 fn write_tagged<T: Wire>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
-    out.push(T::TAG);
+    ValueType::of::<T>().write_tag(out)?;
     value.write(out)
 }
 
@@ -433,6 +498,7 @@ fn read_tagged<T: Wire>(cursor: &mut Cursor<'_>, index: usize) -> Result<T, Erro
             mismatch(T::TAG, T::CSHARP, tag)
         )));
     }
+    ValueType::of::<T>().check_schema(cursor)?;
     T::read(cursor).map_err(|e| Error(format!("argument {}: {e}", index + 1)))
 }
 
@@ -482,6 +548,7 @@ fn describe_tag(tag: u8) -> String {
         b'L' => "ulong ('L')".into(),
         b'f' => "float ('f')".into(),
         b'd' => "double ('d')".into(),
+        b'S' => "struct ('S')".into(),
         b's' => "string ('s')".into(),
         other if other.is_ascii_graphic() => {
             format!("unknown '{}' (0x{other:02x})", char::from(other))
@@ -490,7 +557,7 @@ fn describe_tag(tag: u8) -> String {
     }
 }
 
-const RETURN_TAGS: &[u8] = b"vbiulLfds";
+const RETURN_TAGS: &[u8] = b"vbiulLfdsS";
 
 fn is_return_tag(tag: u8) -> bool {
     RETURN_TAGS.contains(&tag)
