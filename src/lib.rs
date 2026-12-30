@@ -3,6 +3,10 @@
 mod bindings;
 mod host;
 mod interop;
+mod reload;
+
+use reload::ReloadState;
+use std::time::{Duration, Instant};
 
 use host::{Op, call};
 use interop::Registry;
@@ -75,12 +79,13 @@ impl CSharp {
         payload.extend_from_slice(text.as_bytes());
         payload.extend_from_slice(self.bindings().as_bytes());
         let out = call(&self.registry, Op::Load, 0, &payload, 0.)?;
-        let instance = Instance::from_load(&self.registry, out)?;
+        let (instance, hash) = Instance::from_load(&self.registry, out)?;
         Ok(Plugin {
             path,
             host: self.clone(),
             payload,
             instance,
+            watch: ReloadState::new(hash),
         })
     }
 }
@@ -93,6 +98,7 @@ pub struct Plugin {
     // Absolute path and generated bindings stay fixed across reloads.
     payload: Vec<u8>,
     instance: Instance,
+    watch: ReloadState,
 }
 
 struct Instance {
@@ -102,18 +108,22 @@ struct Instance {
 }
 
 impl Instance {
-    fn from_load(registry: &Registry, out: host::Outcome) -> Result<Self, Error> {
+    fn from_load(registry: &Registry, out: host::Outcome) -> Result<(Self, [u8; 32]), Error> {
         if out.id <= 0 || out.result.len() != 33 || out.result[32] > 1 {
             if out.id > 0 {
                 let _ = call(registry, Op::Release, out.id, &[], 0.);
             }
             return Err(Error("invalid bridge load response".into()));
         }
-        Ok(Self {
-            id: out.id,
-            logs: out.logs,
-            cache_hit: out.result[32] == 1,
-        })
+        let hash = out.result[..32].try_into().unwrap();
+        Ok((
+            Self {
+                id: out.id,
+                logs: out.logs,
+                cache_hit: out.result[32] == 1,
+            },
+            hash,
+        ))
     }
 }
 
@@ -164,10 +174,52 @@ impl Plugin {
     }
 
     fn install(&mut self, out: host::Outcome) -> Result<(), Error> {
-        let candidate = Instance::from_load(&self.host.registry, out)?;
+        let (candidate, hash) = Instance::from_load(&self.host.registry, out)?;
+        self.watch.installed(hash);
         let old = std::mem::replace(&mut self.instance, candidate);
         let _ = call(&self.host.registry, Op::Release, old.id, &[], 0.);
         Ok(())
+    }
+
+    /// Configure how often [`Self::poll_reload`] scans sources and how long
+    /// changes must remain stable. Defaults: 200 ms interval, 150 ms debounce.
+    /// Use zero durations to check and apply changes on every poll.
+    pub fn set_reload_timing(&mut self, interval: Duration, debounce: Duration) {
+        self.watch.configure(interval, debounce);
+    }
+
+    /// Call at a frame boundary to opt into hot reloading. Returns `true` when
+    /// a replacement has started, `false` if nothing was applied. Compilation
+    /// and startup run synchronously. On error, keep updating the old plugin:
+    /// the same broken revision is not retried until another edit or `reload()`.
+    pub fn poll_reload(&mut self) -> Result<bool, Error> {
+        let now = Instant::now();
+        if !self.watch.due(now) {
+            return Ok(false);
+        }
+        let probe = match call(&self.host.registry, Op::Probe, 0, &self.payload, 0.) {
+            Ok(out) => out,
+            Err(error) if self.watch.report_error(&error.0) => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        let hash = probe
+            .result
+            .try_into()
+            .map_err(|_| Error("invalid source fingerprint".into()))?;
+        if !self.watch.observe(now, hash) {
+            return Ok(false);
+        }
+        // The editor can save again between the probe and the compile. Only
+        // run startup if the snapshot still matches the debounced revision.
+        let mut request = hash.to_vec();
+        request.extend_from_slice(&self.payload);
+        let out = call(&self.host.registry, Op::LoadIfCurrent, 0, &request, 0.)?;
+        if out.id == 0 {
+            self.watch.stale();
+            return Ok(false);
+        }
+        self.install(out)?;
+        Ok(true)
     }
 
     /// Whether the current instance reused cached assembly bytes. Startup

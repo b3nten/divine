@@ -207,6 +207,8 @@ pub(crate) enum Op {
     Update = 2,
     Release = 3,
     Call = 4,
+    Probe = 5,
+    LoadIfCurrent = 6,
 }
 
 thread_local! {
