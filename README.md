@@ -261,6 +261,29 @@ Catch gold and avoid pink. Steer with **A/D**, **←/→**, a left mouse drag, t
 
 [Starfall.cs](bevy/examples/starfall/Starfall.cs) controls movement, spawning, collisions, lives, scoring, particles and restart. The [Rust host](bevy/examples/starfall/main.rs) provides frame time, the window title and a `Visual` component for drawing. Starfall reads input and maps controls directly in C#. Compatible watch-mode edits preserve entities and the Bevy-owned `GameState` resource, including score, lives and timers. C# statics such as the random generator still reset.
 
+### Bevy audio
+
+Enable `audio` for non-spatial WAV and Ogg Vorbis playback. This feature works without a renderer. Install Bevy's `AssetPlugin` and `AudioPlugin` (included in `DefaultPlugins` when enabled) and call `let sounds = builder.register_audio(app.world().resource::<AssetServer>())?;`. The [sound example](bevy/examples/sound/Game.cs) requests a short interface click. Its headless mode loads and decodes the file without opening a device.
+
+```sh
+cargo run -p rust-cs-bevy --features audio --example sound
+cargo run -p rust-cs-bevy --features audio --example sound -- --headless
+cargo run -p rust-cs-bevy --features audio --example sound -- --generate
+```
+
+```csharp
+// Inside a startup or update system
+Audio.Play("click.wav", volume: 0.6f);
+var engine = Host.LoadSound("engine.ogg");
+Commands.Spawn(Audio.Player(engine, loop: true, volume: 0.3f));
+```
+
+`Host.LoadSound(path)` requests a strong asset handle. `Host.Sound(name)` only looks up an existing binding. `Host.SoundReady(handle)` checks loading status. Bevy waits for the asset before starting playback. A successfully loaded file still needs valid audio data and an available output device.
+
+- `Audio.Play` queues a dedicated entity. `Audio.Player` returns the equivalent prefab so you can add components or attach it to a parent. Helpers reject unknown handles, negative or nonfinite volume and nonpositive or nonfinite speed. One-shots despawn on completion. Despawn a looping player entity when finished.
+- `AudioPlayer.Source` and `PlaybackSettings` configure new playback. Settings expose linear `Volume`, `Speed`, `Looping`, `Despawn`, `Paused` and `Muted`. A loop takes precedence over automatic despawn.
+- For running audio, use `Query<Write<AudioSink>>`. Bevy inserts this component when playback starts. Change `Volume`, `Speed`, `Paused` or `Muted`, set `Stop = true` to stop, or inspect `Finished`. To replay, spawn another player. See [the sink tests](bevy/tests/audio.rs) and [the button-to-audio test](bevy/tests/ui.rs).
+
 ### Bevy UI
 
 Enable `ui` and call `builder.register_ui()?` before loading C#. The feature includes graphics. Call `builder.register_graphics(server)?` too for a script-owned camera. The [counter menu](bevy/examples/menu/Game.cs) uses Bevy's native layout, text, picking and widget systems.
@@ -662,7 +685,7 @@ app.insert_resource(textures.clone());
 Commands.Spawn(new Avatar { Portrait = Host.Texture("pilot") });
 ```
 
-A missing name gives an empty handle (`.IsEmpty`). Read `rust_cs::AssetId` from the shared field and call `textures.resolve(id)` for an `Option<Handle<Image>>`. The registry keeps strong handles alive across script reloads. Rebinding a name updates existing references. Removing a name permanently invalidates its key. C# uses one opaque handle type for all assets. Rust checks the originating registry on resolution. Bevy manages loading and readiness.
+A missing name gives an empty handle (`.IsEmpty`). Read `rust_cs::AssetId` from the shared field and call `textures.resolve(id)` for an `Option<Handle<Image>>`. The registry keeps strong handles alive across script reloads. Use `builder.register_asset_loader::<A>(server, name)?` for named lookup, loading and readiness functions on another Bevy asset type with a registered loader. Rebinding a name updates existing references. Removing a name permanently invalidates its key. C# uses one opaque handle type for all assets. Rust checks the originating registry on resolution. Bevy manages loading and readiness.
 
 ### Enums
 

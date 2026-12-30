@@ -9,6 +9,8 @@ extern crate self as rust_cs_bevy;
 mod assets;
 #[cfg(feature = "assets")]
 pub use assets::ScriptAssets;
+#[cfg(feature = "audio")]
+mod audio;
 mod dynamic;
 mod events;
 #[cfg(feature = "graphics")]

@@ -86,6 +86,41 @@ impl<A: Asset> ScriptAssets<A> {
 }
 
 impl DynamicBuilder {
+    /// Add named lookup, asynchronous load and readiness functions for an asset type.
+    /// For example, "sound" generates Host.Sound, Host.LoadSound and Host.SoundReady.
+    pub fn register_asset_loader<A: Asset>(
+        &mut self,
+        server: &bevy_asset::AssetServer,
+        name: &str,
+    ) -> Result<ScriptAssets<A>, Error> {
+        let assets = self.register_assets::<A>(name)?;
+        let loader = server.clone();
+        let cache = assets.clone();
+        self.host
+            .register_function(&format!("load_{name}"), move |name: String| {
+                if let Some(id) = cache.lookup(&name) {
+                    return id;
+                }
+                if name.is_empty() {
+                    return AssetId::default();
+                }
+                let Ok(path) = bevy_asset::AssetPath::try_parse(&name) else {
+                    return AssetId::default();
+                };
+                let handle = loader.load::<A>(path.into_owned());
+                cache.insert(name, handle).unwrap_or_default()
+            })?;
+        let server = server.clone();
+        let cache = assets.clone();
+        self.host
+            .register_function(&format!("{name}_ready"), move |id: AssetId| {
+                cache
+                    .resolve(id)
+                    .is_some_and(|handle| server.is_loaded_with_dependencies(handle.id()))
+            })?;
+        Ok(assets)
+    }
+
     /// Generate a Host lookup function taking a string and returning an
     /// AssetHandle. The function returns an empty key for unknown names.
     pub fn register_assets<A: Asset>(&mut self, function: &str) -> Result<ScriptAssets<A>, Error> {

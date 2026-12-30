@@ -1,12 +1,9 @@
 //! Opt-in 2D bindings. All entity data stays in the native Bevy components.
 use crate::{DynamicBuilder, ScriptAssets};
-use bevy::{
-    asset::AssetPath,
-    prelude::{
-        AssetServer, Camera as NativeCamera, Camera2d as NativeCamera2d, Color as NativeColor,
-        GlobalTransform as NativeGlobal, Image, Sprite as NativeSprite, Vec2,
-        Visibility as NativeVisibility,
-    },
+use bevy::prelude::{
+    AssetServer, Camera as NativeCamera, Camera2d as NativeCamera2d, Color as NativeColor,
+    GlobalTransform as NativeGlobal, Image, Sprite as NativeSprite, Vec2,
+    Visibility as NativeVisibility,
 };
 use rust_cs::{AssetId, CSharpPod, Error, PodBool};
 
@@ -147,28 +144,7 @@ impl DynamicBuilder {
             |c, view| c.is_active = view.active.get(),
         )?;
 
-        let images = self.register_assets::<Image>("image")?;
-        let loader = server.clone();
-        let cache = images.clone();
-        self.host
-            .register_function("load_image", move |name: String| {
-                if let Some(id) = cache.lookup(&name) {
-                    return id;
-                }
-                let Ok(path) = AssetPath::try_parse(&name) else {
-                    return AssetId::default();
-                };
-                let image = loader.load::<Image>(path.into_owned());
-                cache.insert(name, image).unwrap_or_default()
-            })?;
-        let assets = server.clone();
-        let cache = images.clone();
-        self.host
-            .register_function("image_ready", move |id: AssetId| {
-                cache
-                    .resolve(id)
-                    .is_some_and(|image| assets.is_loaded_with_dependencies(image.id()))
-            })?;
+        let images = self.register_asset_loader::<Image>(server, "image")?;
         let read = images.clone();
         let write = images.clone();
         let create = images.clone();
