@@ -13,7 +13,11 @@ const HOST_HEADER: &str =
     "\n#nullable enable\n\nnamespace RustCS\n{\n    public static class Host\n    {";
 const SH: &str = "global::RustCS.ScriptHost";
 const STUB_BODY: &str = "throw new global::System.NotSupportedException()";
-const WRAPPERS: [(&str, &str); 3] = [
+const WRAPPERS: [(&str, &str); 4] = [
+    (
+        "void ExportBatch<W, R>(string name, global::System.Action<global::System.Span<W>, global::System.ReadOnlySpan<R>, float> callback) where W : unmanaged where R : unmanaged",
+        "ExportBatch<W, R>(name, callback)",
+    ),
     ("void Log(string message)", "Log(message)"),
     (
         "void OnUpdate(global::System.Action<float> callback)",
@@ -85,6 +89,23 @@ fn read_field(out: &mut String, field: &Field) {
 
 fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
     out.push('\n');
+    if let Some(layout) = ty.pod {
+        const INTEROP: &str = "global::System.Runtime.InteropServices";
+        writeln!(
+            out,
+            "    [{INTEROP}.StructLayout({INTEROP}.LayoutKind.Explicit, Size = {})]",
+            layout.size
+        )
+        .unwrap();
+        if runtime {
+            writeln!(
+                out,
+                "    [global::RustCS.RustPodAttribute(\"{}\")]",
+                ty.schema()
+            )
+            .unwrap();
+        }
+    }
     if runtime {
         writeln!(
             out,
@@ -102,7 +123,15 @@ fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
         writeln!(out, "    public struct {}", ty.name).unwrap();
     }
     writeln!(out, "    {{").unwrap();
-    for field in ty.fields {
+    for (index, field) in ty.fields.iter().enumerate() {
+        if let Some(layout) = ty.pod {
+            writeln!(
+                out,
+                "        [global::System.Runtime.InteropServices.FieldOffset({})]",
+                layout.offsets[index]
+            )
+            .unwrap();
+        }
         writeln!(
             out,
             "        public {} {};",

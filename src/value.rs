@@ -1,6 +1,6 @@
 //! Derive support and the schema shared by Rust codecs and generated C# code.
-use crate::Error;
 use crate::interop::{Arg, Cursor, Wire};
+use crate::{Error, batch::PodLayout};
 use std::{any::TypeId, collections::BTreeMap};
 
 /// A named value passed field-by-field to C#. Use `#[derive(CSharpType)]`.
@@ -9,6 +9,8 @@ pub trait CSharpType: Sized + 'static {
     const NAME: &'static str;
     #[doc(hidden)]
     const FIELDS: &'static [Field];
+    #[doc(hidden)]
+    const POD: Option<PodLayout> = None;
     #[doc(hidden)]
     fn write_fields(&self, out: &mut Vec<u8>) -> Result<(), Error>;
     #[doc(hidden)]
@@ -27,6 +29,7 @@ pub struct ValueType {
     pub tag: u8,
     pub fields: &'static [Field],
     pub(crate) object: bool,
+    pub(crate) pod: Option<PodLayout>,
     pub rust_id: fn() -> TypeId,
 }
 
@@ -37,6 +40,7 @@ impl ValueType {
             tag: T::TAG,
             fields: T::FIELDS,
             object: T::OBJECT,
+            pod: T::POD,
             rust_id: TypeId::of::<T>,
         }
     }
@@ -72,21 +76,37 @@ impl ValueType {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Structs(BTreeMap<&'static str, ValueType>);
+pub(crate) struct Structs {
+    types: BTreeMap<&'static str, ValueType>,
+    // Computed once, not on the hot path of every batch call.
+    layouts: BTreeMap<TypeId, String>,
+}
 
 impl Structs {
+    pub fn pod_descriptor<T: crate::CSharpPod>(&self) -> Result<&str, Error> {
+        self.layouts
+            .get(&TypeId::of::<T>())
+            .map(String::as_str)
+            .ok_or_else(|| {
+                Error(format!(
+                    "{} is not registered for batches; register_pod before load",
+                    T::NAME
+                ))
+            })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ValueType> {
-        self.0.values()
+        self.types.values()
     }
 
     pub fn register_object(&mut self, ty: ValueType) -> Result<(), Error> {
-        if self.0.contains_key(ty.name) {
+        if self.types.contains_key(ty.name) {
             return Err(Error(format!(
                 "conflicting Rust types map to RustCS.{}",
                 ty.name
             )));
         }
-        self.0.insert(ty.name, ty);
+        self.types.insert(ty.name, ty);
         Ok(())
     }
 
@@ -96,7 +116,7 @@ impl Structs {
         let mut pending = BTreeMap::new();
         let mut stack: Vec<_> = types.into_iter().filter(|t| t.tag == b'S').collect();
         while let Some(ty) = stack.pop() {
-            if let Some(existing) = self.0.get(ty.name).or_else(|| pending.get(ty.name)) {
+            if let Some(existing) = self.types.get(ty.name).or_else(|| pending.get(ty.name)) {
                 if (ty.rust_id)() != (existing.rust_id)() {
                     return Err(Error(format!(
                         "conflicting Rust types map to RustCS.{}",
@@ -114,14 +134,19 @@ impl Structs {
             pending.insert(ty.name, ty);
             stack.extend(ty.fields.iter().map(|f| f.ty).filter(|t| t.tag == b'S'));
         }
-        self.0.append(&mut pending);
+        for ty in pending.values() {
+            if let Some(layout) = ty.pod {
+                self.layouts.insert((ty.rust_id)(), layout.descriptor(*ty));
+            }
+        }
+        self.types.append(&mut pending);
         Ok(())
     }
 
     pub fn require(&self, ty: ValueType) -> Result<(), Error> {
         if ty.tag == b'S'
             && !self
-                .0
+                .types
                 .get(ty.name)
                 .is_some_and(|t| (t.rust_id)() == (ty.rust_id)())
         {

@@ -63,6 +63,7 @@ mod sealed {
     pub trait Wire: Sized + 'static {
         const FIELDS: &'static [Field] = &[];
         const OBJECT: bool = false;
+        const POD: Option<crate::batch::PodLayout> = None;
         const TAG: u8;
         const CSHARP: &'static str;
         fn write(&self, out: &mut Vec<u8>) -> Result<(), Error>;
@@ -158,6 +159,10 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    pub(crate) fn pod_descriptor<T: crate::CSharpPod>(&self) -> Result<&str, Error> {
+        self.structs.pod_descriptor::<T>()
+    }
+
     pub(crate) fn register_type<T: CSharpType>(&mut self) -> Result<(), Error> {
         self.structs.register([ValueType::of::<T>()])
     }
@@ -479,6 +484,7 @@ impl<T: CSharpType> Wire for T {
     const TAG: u8 = b'S';
     const CSHARP: &'static str = T::NAME;
     const FIELDS: &'static [Field] = <T as CSharpType>::FIELDS;
+    const POD: Option<crate::batch::PodLayout> = <T as CSharpType>::POD;
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         self.write_fields(out)
@@ -622,7 +628,7 @@ fn read_tagged<T: Wire>(cursor: &mut Cursor<'_>, index: usize) -> Result<T, Erro
     T::read(cursor).map_err(|e| Error(format!("argument {}: {e}", index + 1)))
 }
 
-fn write_string(out: &mut Vec<u8>, text: &str) -> Result<(), Error> {
+pub(crate) fn write_string(out: &mut Vec<u8>, text: &str) -> Result<(), Error> {
     let len = i32::try_from(text.len())
         .map_err(|_| Error("string too long for the wire format".into()))?;
     out.extend_from_slice(&len.to_le_bytes());
@@ -736,6 +742,7 @@ const RESERVED: &[&str] = &[
     "Log",
     "OnUpdate",
     "Export",
+    "ExportBatch",
     "Host",
     // Methods inherited from object by every generated static class.
     "Equals",

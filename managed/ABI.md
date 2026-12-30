@@ -1,12 +1,13 @@
-# Script bridge ABI v5
+# Script bridge ABI v6
 
-The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV5` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
+The Rust host loads `RustCS.Bridge.dll` through `hostfxr` and requests `RustCS.Bridge, RustCS.Bridge` / `DispatchV6` with `UNMANAGEDCALLERSONLY_METHOD`. The entry point name is versioned: changing a parameter without changing that name could make a stale bundle unsafe to load.
 
 ```cs
 [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-public static unsafe long DispatchV5(int op, long id, byte* payload, int len, float dt, void* context,
+public static unsafe long DispatchV6(int op, long id, byte* payload, int len, float dt, void* context,
     delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
-    delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
+    delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
+    void* writable, void* readable, int count)
 ```
 
 All calls are synchronous. Rust serializes entry across the process; no same-thread re-entry. Never block a callback waiting for another thread to enter the runtime. The managed bridge clears its thread-local pointers in `finally`. Neither side unwinds across the boundary. Errors use emit kind 1 and a negative status. Only trusted scripts are supported.
@@ -19,6 +20,9 @@ All calls are synchronous. Rust serializes entry across the process; no same-thr
 | 4: call script export | plugin ID, [typed request](interop.md) | 0 with one kind-2 response |
 | 5: probe | same payload as 1 | 0, kind 2 = 32-byte fingerprint only; no compile, startup or cache mutation |
 | 6: conditional load | expected 32-byte fingerprint followed by op 1 payload | like op 1 if snapshot matches, otherwise 0 with no result and no side effects |
+| 7: [batch](batches.md) | plugin ID, name and two layout descriptors, `dt`, two borrowed columns and row count | 0 after the synchronous span callback returns |
+
+Only op 7 uses the last three arguments. All other calls supply null pointers and zero. The host must keep both slices alive and uphold their Rust borrows until dispatch returns. An error does not roll back writes.
 
 The fingerprint covers generated bindings, ordered source paths and decoded contents of the exact in-memory snapshot used for compilation. Probes and loads share source discovery. An empty directory can be probed; a load with no sources is an error. Only successful compilations may cache PE/PDB bytes, never delegates or assemblies. Cache access is serialized by Rust; each load still initializes a fresh collectible instance. Rust polls at the host's frame boundary and debounces before conditional loading.
 

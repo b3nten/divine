@@ -48,7 +48,19 @@ type LoadAssembly = unsafe extern "system" fn(
 ) -> i32;
 type Emit = unsafe extern "C" fn(Handle, i32, *const u8, i32);
 type Invoke = unsafe extern "C" fn(Handle, *const u8, i32, *mut *const u8) -> i32;
-type Dispatch = unsafe extern "C" fn(i32, i64, *const u8, i32, f32, Handle, Emit, Invoke) -> i64;
+type Dispatch = unsafe extern "C" fn(
+    i32,
+    i64,
+    *const u8,
+    i32,
+    f32,
+    Handle,
+    Emit,
+    Invoke,
+    *mut c_void,
+    *const c_void,
+    i32,
+) -> i64;
 
 struct Runtime {
     _hostfxr: Library,
@@ -110,11 +122,11 @@ fn initialize() -> Result<Runtime, Error> {
         }
         let load: LoadAssembly = std::mem::transmute(loader);
         check(
-            "load RustCS.Bridge.DispatchV5",
+            "load RustCS.Bridge.DispatchV6",
             load(
                 assembly.as_ptr(),
                 native(OsStr::new("RustCS.Bridge, RustCS.Bridge")).as_ptr(),
-                native(OsStr::new("DispatchV5")).as_ptr(),
+                native(OsStr::new("DispatchV6")).as_ptr(),
                 UNMANAGED_CALLERS_ONLY,
                 ptr::null_mut(),
                 &mut entry,
@@ -209,6 +221,7 @@ pub(crate) enum Op {
     Call = 4,
     Probe = 5,
     LoadIfCurrent = 6,
+    Batch = 7,
 }
 
 thread_local! {
@@ -223,6 +236,42 @@ pub(crate) fn call(
     id: i64,
     bytes: &[u8],
     dt: f32,
+) -> Result<Outcome, Error> {
+    dispatch(registry, op, id, bytes, dt, Columns::default())
+}
+
+#[derive(Default)]
+struct Columns {
+    writable: *mut c_void,
+    readable: *const c_void,
+    count: i32,
+}
+
+// The caller verifies equal lengths, byte limits, descriptors and the safety
+// contract of Plugin::call_batch. Neither address is integer-encoded.
+pub(crate) unsafe fn batch<W: crate::CSharpPod, R: crate::CSharpPod>(
+    registry: &Registry,
+    id: i64,
+    bytes: &[u8],
+    dt: f32,
+    writable: &mut [W],
+    readable: &[R],
+) -> Result<Outcome, Error> {
+    let columns = Columns {
+        writable: writable.as_mut_ptr().cast(),
+        readable: readable.as_ptr().cast(),
+        count: i32::try_from(writable.len()).map_err(|_| Error("too many batch rows".into()))?,
+    };
+    dispatch(registry, Op::Batch, id, bytes, dt, columns)
+}
+
+fn dispatch(
+    registry: &Registry,
+    op: Op,
+    id: i64,
+    bytes: &[u8],
+    dt: f32,
+    columns: Columns,
 ) -> Result<Outcome, Error> {
     static RUNTIME: OnceLock<Result<Mutex<Runtime>, Error>> = OnceLock::new();
     let runtime = RUNTIME
@@ -245,8 +294,9 @@ pub(crate) fn call(
         errors: Vec::new(),
         reply: Vec::new(),
     };
-    // SAFETY: the bridge only borrows bytes and ctx during DispatchV5. Both
-    // callbacks run synchronously, never concurrently or recursively.
+    // SAFETY: bytes, ctx and any borrowed columns outlive synchronous dispatch.
+    // Only `batch` passes nonempty columns, under the call_batch contract.
+    // Both callbacks run synchronously, never concurrently or recursively.
     let result = unsafe {
         (guard.dispatch)(
             op as i32,
@@ -257,6 +307,9 @@ pub(crate) fn call(
             (&raw mut ctx).cast(),
             emit,
             invoke,
+            columns.writable,
+            columns.readable,
+            columns.count,
         )
     };
     let deferred = DEFERRED.take().unwrap();

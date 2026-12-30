@@ -4,6 +4,7 @@
 #[cfg(test)]
 extern crate self as rust_cs;
 
+mod batch;
 mod bindings;
 mod host;
 mod interop;
@@ -11,13 +12,15 @@ mod reload;
 mod store;
 mod value;
 
-pub use rust_cs_derive::{CSharpObject, CSharpType, csharp};
+pub use batch::CSharpPod;
+pub use rust_cs_derive::{CSharpObject, CSharpPod, CSharpType, csharp};
 pub use store::{CSharpObject, Handle, ObjectStore};
 pub use value::CSharpType;
 
 // Expansion target for #[derive(CSharpType)]; not a stable manual codec API.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::batch::{PodLayout, assert_pod_field};
     pub use crate::interop::{Cursor, Methods, ObjectMethods};
     pub use crate::value::{Field, field, read_field, write_field};
 }
@@ -69,6 +72,11 @@ impl CSharp {
     /// is automatic for types used in registered Rust function signatures.
     pub fn register_type<T: CSharpType>(&mut self) -> Result<(), Error> {
         self.registry.register_type::<T>()
+    }
+
+    /// Register a numeric column type for `Host.ExportBatch` and ordinary value calls.
+    pub fn register_pod<T: CSharpPod>(&mut self) -> Result<(), Error> {
+        self.register_type::<T>()
     }
 
     /// Register a Rust-owned type and its public `#[csharp]` methods. Repeated

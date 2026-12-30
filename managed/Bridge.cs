@@ -20,6 +20,8 @@ public static class ScriptHost
     public static void Log(string message) => Bridge.Emit(0, message);
     public static void OnUpdate(Action<float> callback) => Bridge.RegisterUpdate(callback);
     public static void Export(string name, Delegate callback) => Bridge.RegisterExport(name, callback);
+    public static void ExportBatch<W, R>(string name, Action<Span<W>, ReadOnlySpan<R>, float> callback)
+        where W : unmanaged where R : unmanaged => Bridge.RegisterBatch(name, callback);
     public static object? Invoke(string name, Type result, params object[] args) => Bridge.InvokeHost(name, result, args);
 
     public static bool ReadBool(BinaryReader reader)
@@ -93,6 +95,18 @@ public sealed class RustValueAttribute : Attribute
     }
 }
 
+[AttributeUsage(AttributeTargets.Struct, Inherited = false, AllowMultiple = false)]
+public sealed class RustPodAttribute : Attribute
+{
+    public string Schema { get; }
+    public RustPodAttribute(string schema)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        if (schema.Length == 0) throw new ArgumentException("Schema must not be empty.", nameof(schema));
+        Schema = schema;
+    }
+}
+
 public interface IRustValue
 {
     void Write(BinaryWriter writer);
@@ -125,10 +139,13 @@ public static unsafe class Bridge
     {
         public Action<float>? Update;
         public readonly Dictionary<string, Export> Exports = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, BatchExport> BatchExports = new(StringComparer.Ordinal);
         protected override Assembly? Load(AssemblyName name) =>
             name.Name == typeof(ScriptHost).Assembly.GetName().Name ? typeof(ScriptHost).Assembly : null;
     }
     private sealed record Export(Delegate Callback, ValueSpec Return, ValueSpec[] Args);
+    private sealed record BatchExport(BatchInvoker Invoke, string WritableDescriptor, string ReadableDescriptor, int WritableSize, int ReadableSize);
+    private delegate void BatchInvoker(void* writable, void* readable, int count, float dt);
     // Keep CLR type references scoped to their plugin or the current call.
     private readonly record struct ValueSpec(byte Tag, string? Schema, Type ClrType);
     private readonly record struct WireType(byte Tag, string? Schema)
@@ -170,9 +187,90 @@ public static unsafe class Bridge
         var plugin = starting ?? throw new InvalidOperationException("Register exports during startup only.");
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Export name must not be blank.", nameof(name));
         ArgumentNullException.ThrowIfNull(callback);
-        if (plugin.Exports.ContainsKey(name))
+        if (plugin.Exports.ContainsKey(name) || plugin.BatchExports.ContainsKey(name))
             throw new InvalidOperationException($"Export '{name}' is already registered; export names must be unique.");
         plugin.Exports.Add(name, CreateExport(name, callback));
+    }
+    internal static void RegisterBatch<W, R>(string name, Action<Span<W>, ReadOnlySpan<R>, float> callback)
+        where W : unmanaged where R : unmanaged
+    {
+        var plugin = starting ?? throw new InvalidOperationException("Register exports during startup only.");
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Export name must not be blank.", nameof(name));
+        ArgumentNullException.ThrowIfNull(callback);
+        if (plugin.Exports.ContainsKey(name) || plugin.BatchExports.ContainsKey(name))
+            throw new InvalidOperationException($"Export '{name}' is already registered; export names must be unique.");
+        if (HasAsyncHandler(callback))
+            throw new ArgumentException($"Export '{name}' must be synchronous; async callbacks are not supported.", nameof(callback));
+        var (writable, writableSize) = PodLayout<W>(name, "writable");
+        var (readable, readableSize) = PodLayout<R>(name, "readable");
+        BatchInvoker invoke = (writablePtr, readablePtr, count, dt) => callback(
+            new Span<W>(writablePtr, count), new ReadOnlySpan<R>(readablePtr, count), dt);
+        plugin.BatchExports.Add(name, new BatchExport(invoke, writable, readable, writableSize, readableSize));
+    }
+    private static (string Descriptor, int Size) PodLayout<T>(string export, string column) where T : unmanaged
+    {
+        var type = typeof(T);
+        if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsGenericType || type.ContainsGenericParameters)
+            throw new ArgumentException($"Export '{export}' {column} type '{type}' must be a non-generic POD struct.");
+        var pod = type.GetCustomAttribute<RustPodAttribute>(inherit: false)
+            ?? throw new ArgumentException($"Export '{export}' {column} type '{type}' must have [RustPodAttribute].");
+        if (type.StructLayoutAttribute is not { Value: LayoutKind.Explicit } layout || layout.Size <= 0)
+            throw new ArgumentException($"Export '{export}' {column} type '{type}' must use explicit StructLayout with a positive Size.");
+        if (!IsCanonicalName(type.Name))
+            throw new ArgumentException($"Export '{export}' {column} type name '{type.Name}' is not canonical UpperCamelCase.");
+        var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
+        if (fields.Length == 0)
+            throw new ArgumentException($"Export '{export}' {column} type '{type}' must have at least one field.");
+        var ordered = new List<(int Offset, FieldInfo Field, byte Tag, int Size)>(fields.Length);
+        foreach (var field in fields)
+        {
+            if (field.IsStatic || !field.IsPublic)
+                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' must be a public instance field.");
+            if (!IsCanonicalName(field.Name))
+                throw new ArgumentException($"Export '{export}' {column} type '{type}' field name '{field.Name}' is not canonical UpperCamelCase.");
+            if (!PodField(field.FieldType, out byte tag, out int size))
+                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' has unsupported type '{field.FieldType}'.");
+            var offset = field.GetCustomAttribute<FieldOffsetAttribute>(inherit: false)
+                ?? throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' must have [FieldOffset].");
+            if (offset.Value < 0)
+                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' has negative offset {offset.Value}.");
+            ordered.Add((offset.Value, field, tag, size));
+        }
+        ordered.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+        var schema = new StringBuilder(type.Name).Append('{');
+        var offsets = new StringBuilder();
+        int expected = 0;
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            var (offset, field, tag, size) = ordered[i];
+            if (offset != expected)
+                throw new ArgumentException($"Export '{export}' {column} type '{type}' field '{field.Name}' offset {offset} is not contiguous (expected {expected}).");
+            if (i != 0) { schema.Append(','); offsets.Append(','); }
+            schema.Append(field.Name).Append(':').Append((char)tag);
+            offsets.Append(offset);
+            expected = checked(expected + size);
+        }
+        schema.Append('}');
+        if (expected != layout.Size || expected != sizeof(T))
+            throw new ArgumentException($"Export '{export}' {column} type '{type}' declares size {layout.Size}, CLR stride {sizeof(T)}, expected {expected}.");
+        string canonical = schema.ToString();
+        if (!string.Equals(pod.Schema, canonical, StringComparison.Ordinal))
+            throw new ArgumentException($"Export '{export}' {column} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
+        return ($"{canonical}/{expected}/{offsets}", expected);
+    }
+    private static bool IsCanonicalName(string name)
+    {
+        if (name.Length == 0 || name[0] is < 'A' or > 'Z') return false;
+        foreach (char c in name)
+            if (!char.IsAsciiLetterOrDigit(c)) return false;
+        return true;
+    }
+    private static bool PodField(Type type, out byte tag, out int size)
+    {
+        tag = type == typeof(int) ? TagInt : type == typeof(uint) ? TagUInt : type == typeof(long) ? TagLong
+            : type == typeof(ulong) ? TagULong : type == typeof(float) ? TagFloat : type == typeof(double) ? TagDouble : (byte)0;
+        size = tag is TagInt or TagUInt or TagFloat ? 4 : tag is TagLong or TagULong or TagDouble ? 8 : 0;
+        return tag != 0;
     }
 
     private static Export CreateExport(string name, Delegate callback)
@@ -278,9 +376,10 @@ public static unsafe class Bridge
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static long DispatchV5(int op, long id, byte* payload, int len, float dt, void* context,
+    public static long DispatchV6(int op, long id, byte* payload, int len, float dt, void* context,
         delegate* unmanaged[Cdecl]<void*, int, byte*, int, void> emit,
-        delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke)
+        delegate* unmanaged[Cdecl]<void*, byte*, int, byte**, int> invoke,
+        void* writable, void* readable, int count)
     {
         if (active)
         {
@@ -303,10 +402,13 @@ public static unsafe class Bridge
                 case 3:
                     var plugin = GetPlugin(id);
                     Plugins.Remove(id);
-                    plugin.Update = null; plugin.Exports.Clear(); plugin.Unload();
+                    plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Unload();
                     return 0;
                 case 4:
                     InvokeExport(GetPlugin(id), payload, len);
+                    return 0;
+                case 7:
+                    InvokeBatch(GetPlugin(id), payload, len, dt, writable, readable, count);
                     return 0;
                 case 5:
                     DecodeLoadPayload(payload, len, out var probePath, out var probeHost);
@@ -336,6 +438,43 @@ public static unsafe class Bridge
             if (export.Return.Tag != TagVoid) WriteValue(writer, export.Return, result);
         }
         EmitBytes(2, stream.GetBuffer(), (int)stream.Length);
+    }
+    private static void InvokeBatch(Plugin plugin, byte* payload, int len, float dt, void* writable, void* readable, int count)
+    {
+        var export = DecodeBatch(plugin, payload, len);
+        if (count < 0) throw new ArgumentException($"Batch element count must not be negative: {count}.");
+        CheckBuffer(writable, count, export.WritableSize, "writable");
+        CheckBuffer(readable, count, export.ReadableSize, "readable");
+        export.Invoke(writable, readable, count, dt);
+    }
+    private static void CheckBuffer(void* buffer, int count, int size, string column)
+    {
+        if ((long)count * size > int.MaxValue)
+            throw new ArgumentException($"Batch {column} byte size exceeds Int32.MaxValue.");
+        if (count > 0 && buffer == null)
+            throw new ArgumentException($"Batch {column} buffer is null for {count} element(s).");
+    }
+    private static BatchExport DecodeBatch(Plugin plugin, byte* payload, int len)
+    {
+        using var stream = Payload(payload, len);
+        using var reader = new BinaryReader(stream, ScriptHost.Utf8, leaveOpen: true);
+        try
+        {
+            string name = ScriptHost.ReadString(reader);
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Batch request: function name must not be blank.");
+            string writable = ScriptHost.ReadString(reader);
+            string readable = ScriptHost.ReadString(reader);
+            long trailing = stream.Length - stream.Position;
+            if (trailing != 0) throw new ArgumentException($"Batch request: {trailing} trailing byte(s).");
+            if (!plugin.BatchExports.TryGetValue(name, out var export))
+                throw new InvalidOperationException($"Unknown batch export '{name}'.");
+            if (!string.Equals(writable, export.WritableDescriptor, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Batch export '{name}' writable descriptor mismatch: expected '{export.WritableDescriptor}', got '{writable}'.");
+            if (!string.Equals(readable, export.ReadableDescriptor, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Batch export '{name}' readable descriptor mismatch: expected '{export.ReadableDescriptor}', got '{readable}'.");
+            return export;
+        }
+        catch (EndOfStreamException) { throw new ArgumentException("Batch request: truncated."); }
     }
     private static (Export Export, object?[]? Args) DecodeRequest(Plugin plugin, byte* payload, int len)
     {
@@ -662,6 +801,6 @@ public static unsafe class Bridge
             Plugins.Add(id, plugin);
             return id;
         }
-        catch { plugin.Update = null; plugin.Exports.Clear(); plugin.Unload(); throw; }
+        catch { plugin.Update = null; plugin.Exports.Clear(); plugin.BatchExports.Clear(); plugin.Unload(); throw; }
     }
 }
