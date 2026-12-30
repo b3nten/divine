@@ -1,4 +1,7 @@
 //! Plugin-local backing storage for values referenced by fixed-size records.
+mod collections;
+pub use collections::{CollectionId, CollectionKey, CollectionValue};
+
 use crate::Error;
 use std::{
     collections::HashMap,
@@ -35,6 +38,7 @@ pub struct SharedValues(Arc<Mutex<Store>>);
 
 #[derive(Default)]
 struct Store {
+    collections: HashMap<CollectionId, collections::Collection>,
     strings: HashMap<StringId, Arc<str>>,
     ids: HashMap<Arc<str>, StringId>,
 }
@@ -95,6 +99,7 @@ impl SharedValues {
                 crate::interop::write_string(&mut out, &text)?;
                 Ok(out)
             }
+            Some((&op @ 10..=21, data)) => self.collection_request(op, data),
             _ => Err(Error::new("unknown shared value operation")),
         }
     }

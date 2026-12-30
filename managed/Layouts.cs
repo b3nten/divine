@@ -76,8 +76,59 @@ public static unsafe partial class Bridge
         return new RecordLayout(schema.ToString(), width, width, "") { AllowsPadding = true };
     }
 
+    private static bool IsCollection(Type type) => type.IsGenericType &&
+        (type.GetGenericTypeDefinition() == typeof(Ecs.Vec<>) ||
+         type.GetGenericTypeDefinition() == typeof(Ecs.HashMap<,>));
+
+    private static RecordLayout ElementLayout(Type type, bool key)
+    {
+        if (type.IsEnum) return EnumLayout(type, "collection");
+        if (PodField(type, out byte tag, out int size) &&
+            !(key && tag is TagFloat or TagDouble or TagCollection))
+        {
+            var value = new RecordLayout(((char)tag).ToString(), size, size, "");
+            if (tag == TagBool) value.Booleans.Add(0);
+            return value;
+        }
+        if (key) throw new ArgumentException($"Unsupported HashMap key '{type}'.");
+        return InspectRecord(type, "collection element", type.IsDefined(typeof(RustPodAttribute), false),
+            collections: false);
+    }
+
+    internal static string CollectionShape(Type type)
+    {
+        string Part(Type t, bool key)
+        {
+            var layout = ElementLayout(t, key);
+            return layout.Size.ToString(CultureInfo.InvariantCulture) + ":" + layout.Schema;
+        }
+        var args = type.GetGenericArguments();
+        return args.Length == 1 ? "V" + Part(args[0], false)
+            : "M" + Part(args[0], true) + "|" + Part(args[1], false);
+    }
+
+    // Each closed codec belongs to its element's loader context.
+    internal static class Element<T> where T : unmanaged
+    {
+        private static readonly RecordLayout Layout = ElementLayout(typeof(T), false);
+        internal static void Write(System.IO.BinaryWriter writer, T value)
+        {
+            Span<byte> bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref value, 1));
+            foreach (int gap in Layout.Padding) bytes[gap] = 0;
+            Layout.Validate(bytes);
+            writer.Write(bytes);
+        }
+
+        internal static void Read(System.IO.BinaryReader reader, Span<T> values)
+        {
+            var bytes = MemoryMarshal.AsBytes(values);
+            reader.BaseStream.ReadExactly(bytes);
+            Layout.Validate(bytes);
+        }
+    }
+
     // Do not cache Type or FieldInfo across collectible plugin lifetimes.
-    private static RecordLayout InspectRecord(Type type, string context, bool native, int depth = 0)
+    private static RecordLayout InspectRecord(Type type, string context, bool native, int depth = 0, bool collections = true)
     {
         if (depth >= 32) throw new ArgumentException($"{context} exceeds 32 levels of nesting.");
         if (!type.IsValueType || type.IsEnum || type.IsPrimitive || type.IsByRefLike || type.IsPointer ||
@@ -115,13 +166,21 @@ public static unsafe partial class Bridge
             {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
                 if (tag == TagBool) value.Booleans.Add(0);
-                value.AllowsPadding = tag is TagEntity or TagSharedString or TagAsset;
+                value.AllowsPadding = tag is TagEntity or TagSharedString or TagAsset or TagCollection;
+            }
+            else if (!native && collections && IsCollection(field.FieldType))
+            {
+                if (ManagedSize(field.FieldType) != 8)
+                    throw new ArgumentException($"{path} has invalid collection stride.");
+                string shape = CollectionShape(field.FieldType);
+                string token = "!" + Convert.ToHexString(Encoding.UTF8.GetBytes(shape));
+                value = new RecordLayout(token, 8, 8, "") { AllowsPadding = true };
             }
             else if (!native && field.FieldType.IsEnum)
                 value = EnumLayout(field.FieldType, path);
             else
                 value = InspectRecord(field.FieldType, path,
-                    native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1);
+                    native || field.FieldType.IsDefined(typeof(RustPodAttribute), false), depth + 1, collections);
 
             int offset = ManagedOffset(type, field);
             if (native && field.GetCustomAttribute<FieldOffsetAttribute>()?.Value != offset)

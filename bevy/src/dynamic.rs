@@ -48,6 +48,7 @@ fn field_offset<T: 'static>(
     let types = [
         (b'b', TypeId::of::<bool>()),
         (b'e', TypeId::of::<rust_cs::EntityId>()),
+        (b'k', TypeId::of::<rust_cs::CollectionId>()),
         (b'a', TypeId::of::<rust_cs::AssetId>()),
         (b't', TypeId::of::<rust_cs::StringId>()),
         (b'C', TypeId::of::<u8>()),

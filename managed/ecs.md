@@ -51,6 +51,8 @@ Entity fields use tag `e`, size and alignment 8. Only the bridge's `RustCS.Ecs.E
 
 The leaf `a` stores an eight-byte opaque asset key. The leaf `t` stores an eight-byte StringId, with zero denoting empty text. Its backing store belongs to the plugin and survives assembly replacement.
 
+A `k` leaf stores a CollectionId. Typed script collection fields use `!` followed by the uppercase hex encoding of their UTF-8 [collection signature](interop.md). Both have size and alignment 8. Changing the collection kind, keys, values or nested element layout changes the reload contract. Collection contents are owned separately and have no effect on Bevy change ticks.
+
 A script enum leaf is `~<backing>:<name>;Member=value;...`. Flags use `^` instead of `~`. Members are sorted by ordinal name and use canonical decimal values. The backing tags are `c/C` (signed/unsigned 8-bit), `h/H` (16-bit), `i/u` (32-bit) and `l/L` (64-bit). Rust validates widths, ranges and ordering and exposes only the underlying integers. Enum fields permit natural alignment in script-owned records.
 
 ## Startup

@@ -479,14 +479,24 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             let (tag, width) = match ty.as_bytes() {
                 [t @ b'b'] => (*t, 1),
                 [t @ (b'i' | b'u' | b'f')] => (*t, 4),
-                [t @ (b'l' | b'L' | b'd' | b'e' | b't' | b'a')] => (*t, 8),
+                [t @ (b'l' | b'L' | b'd' | b'e' | b't' | b'a' | b'k')] => (*t, 8),
+                // The collection signature is part of the reload contract.
+                // Only its opaque token is ever stored in a table.
+                [b'!', hex @ ..]
+                    if !native
+                        && hex.len() >= 8
+                        && hex.len().is_multiple_of(2)
+                        && hex.iter().all(u8::is_ascii_hexdigit) =>
+                {
+                    (b'k', 8)
+                }
                 [b'~' | b'^', ..] if !native => {
                     flexible = true;
                     enum_type(ty)?
                 }
                 _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
             };
-            flexible |= matches!(tag, b'b' | b'e' | b't' | b'a');
+            flexible |= matches!(tag, b'b' | b'e' | b't' | b'a' | b'k');
             *input = &rest[end..];
             (width, width, FieldKind::Scalar(tag))
         };

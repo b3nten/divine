@@ -17,3 +17,24 @@ Both sides check all tags, arity and expected result **before** invoking user co
 Tag `t` carries a little-endian u64 interned string ID. Shared storage requests use a reserved i32 name length of -1 and a one-byte operation. Op 1 consumes the remaining bytes as UTF-8 and returns the ID. Op 2 consumes exactly one ID and returns i32-length-prefixed UTF-8. Errors use the normal callback error path. Nonzero IDs are unique across stores and only resolve in their originating store.
 
 Tag `a` carries a little-endian u64 host asset key. Zero means no asset. The host resolves keys in a typed registry and owns the underlying handles.
+
+### Collections
+
+Tag `k` carries a little-endian u64 collection ID. Shared ops 10–21 carry an ID and a length-prefixed UTF-8 signature followed by the operation payload. Signatures use `V<element>` or `M<key>|<value>`. Elements use decimal byte width, a colon and the scalar tag, enum schema or canonical record schema. For example, `M8:t|4:i` stores shared string keys and signed 32-bit values. Check the complete signature before accessing a collection. Values use fixed-width bytes with zeroed padding. Keys use canonical scalar bytes.
+
+| Op | Request after signature | Success reply |
+| --- | --- | --- |
+| 10 create | Empty, ID must be zero | New u64 ID |
+| 11 count | Empty | i32 count |
+| 12 append | Zero or more vector elements | 1 |
+| 13 get | i32 index | Element |
+| 14 set | i32 index and element | 1 |
+| 15 remove at | i32 index | 1 |
+| 16 put | Key and value | 1 |
+| 17 find | Key | Boolean followed by value if present |
+| 18 remove | Key | Boolean indicating removal |
+| 19 clear | Empty | 1 |
+| 20 release | Empty | 1 |
+| 21 snapshot | Empty | 1 followed by vector contents or map keys |
+
+Booleans and the success marker occupy one byte. An empty snapshot has only the marker.

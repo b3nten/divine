@@ -564,6 +564,7 @@ macro_rules! shared_token {
 }
 
 shared_token!(crate::StringId, b't', "Ecs.SharedString");
+shared_token!(crate::CollectionId, b'k', "Ecs.CollectionId");
 shared_token!(crate::AssetId, b'a', "Ecs.AssetHandle");
 
 impl Wire for crate::EntityId {
@@ -726,6 +727,7 @@ fn mismatch(expected_tag: u8, expected: &str, actual_tag: u8) -> String {
 fn describe_tag(tag: u8) -> String {
     match tag {
         b'v' => "void ('v')".into(),
+        b'k' => "CollectionId ('k')".into(),
         b'a' => "AssetHandle ('a')".into(),
         b't' => "SharedString ('t')".into(),
         b'e' => "Entity ('e')".into(),
@@ -745,7 +747,7 @@ fn describe_tag(tag: u8) -> String {
     }
 }
 
-const RETURN_TAGS: &[u8] = b"vbiulLfdsetaS";
+const RETURN_TAGS: &[u8] = b"vbiulLfdsetakS";
 
 fn is_return_tag(tag: u8) -> bool {
     RETURN_TAGS.contains(&tag)

@@ -502,3 +502,118 @@ static class Game {
     assert_ne!(folders.insert("level", first).unwrap(), id);
     assert!(folders.resolve(id).is_none());
 }
+
+#[test]
+fn shared_collections_keep_aliases_and_element_contracts_across_reload() {
+    use rust_cs::{CollectionId, StringId};
+    use rust_cs_bevy::ScriptValues;
+    use std::collections::HashMap;
+    let source = r#"using RustCS; using RustCS.Ecs;
+public struct Item { public bool Rare; public int Price; }
+[Resource] struct Inventory {
+    public Vec<int> Scores;
+    public HashMap<SharedString,int> Counts;
+    public Vec<Item> Items;
+}
+[Component] struct Alias { public Vec<int> Scores; }
+static class Game {
+    [System(Schedule.Startup)] static void Init() {
+        var inventory = new Inventory {
+            Scores = new Vec<int>(), Counts = new HashMap<SharedString,int>(), Items = new Vec<Item>()
+        };
+        inventory.Scores.AddRange(5, 2, 3);
+        inventory.Scores.RemoveAt(1);
+        inventory.Scores[0] = 9;
+        inventory.Counts["gold"] = 2;
+        inventory.Counts["discard"] = 0;
+        if (!inventory.Counts.Remove("discard") || inventory.Counts.ContainsKey("discard"))
+            throw new System.Exception("remove");
+        inventory.Items.Push(new Item { Rare = true, Price = 5 });
+        Commands.InsertResource(inventory);
+        Commands.Spawn(new Alias { Scores = inventory.Scores });
+    }
+    [System(Schedule.Update)] static void Run(ResMut<Inventory> inventory, Query<Read<Alias>> q) {
+        var inv = inventory.Value;
+        inv.Scores.Push(7);
+        inv.Counts["gold"]++;
+        if (inv.Counts.Keys[0] != "gold" || inv.Counts.Count != 1 || !inv.Items[0].Rare)
+            throw new System.Exception("bad values");
+        foreach (var batch in q.Batches()) {
+            var scores = batch.Read<Alias>()[0].Scores;
+            Host.Log($"v1 {scores.Count} {scores.ToArray()[0]} {inv.Counts["gold"]}");
+        }
+    }
+}"#;
+    let (dir, mut app) = install(DynamicPlugin::builder(CSharp::new()), source);
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["v1 3 9 3"], "{report:?}");
+    let values = world.resource::<ScriptValues>().clone();
+    let resources = world.resource::<ScriptResources>();
+    let id = |field| {
+        resources
+            .read::<CollectionId>(world, "Inventory", field)
+            .unwrap()
+    };
+    let scores = id("Scores");
+    let counts = id("Counts");
+    let gold = values.intern("gold").unwrap();
+    assert_eq!(values.vec::<i32>(scores).unwrap(), [9, 3, 7]);
+    assert_eq!(
+        values.map::<StringId, i32>(counts).unwrap(),
+        HashMap::from([(gold, 3)])
+    );
+    assert_eq!(
+        values.map::<String, i32>(counts).unwrap(),
+        HashMap::from([("gold".to_owned(), 3)])
+    );
+    assert!(values.vec::<u32>(scores).is_err());
+    assert!(
+        values
+            .replace_map(counts, HashMap::from([(gold, 5_u32)]))
+            .is_err()
+    );
+    values
+        .replace_map(counts, HashMap::from([("gold".to_owned(), 10)]))
+        .unwrap();
+    values.replace_vec(scores, vec![12]).unwrap();
+    fs::write(dir.path().join("Game.cs"), source.replace("v1", "v2")).unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.reloaded && report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.logs, ["v2 2 12 11"]);
+    fs::write(
+        dir.path().join("Game.cs"),
+        source.replace("int Price", "uint Price"),
+    )
+    .unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(
+        !report.reloaded && report.errors[0].contains("schema changed"),
+        "{report:?}"
+    );
+    assert_eq!(report.logs, ["v2 3 12 12"]);
+}
+
+#[test]
+fn unsupported_collection_types_fail_before_startup() {
+    for field in ["HashMap<float,int>", "Vec<decimal>", "Vec<Vec<int>>"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Game.cs"),
+            format!("using RustCS.Ecs; [Resource] struct State {{ public {field} Data; }}"),
+        )
+        .unwrap();
+        // SAFETY: no callbacks or borrowed data in this fixture.
+        let err = unsafe { DynamicPlugin::load(CSharp::new(), dir.path()) }
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("HashMap key")
+                || err.to_string().contains("collection element"),
+            "{field}: {err}"
+        );
+    }
+}

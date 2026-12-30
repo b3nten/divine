@@ -199,7 +199,7 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 });
 ```
 
-- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. Use `rust_cs::PodBool` for C# boolean fields and `rust_cs::EntityId` for `RustCS.Ecs.Entity`. The derive rejects padding, packed layouts, special alignment and Rust `bool`, whose bit patterns are restricted. Ordinary `Plugin::call` still passes these structs by value.
+- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. Use `rust_cs::PodBool` for C# boolean fields and `rust_cs::EntityId` for `RustCS.Ecs.Entity`. For shared storage, `StringId`, `AssetId` and `CollectionId` are eight-byte POD fields. The derive rejects padding, packed layouts, special alignment and Rust `bool`, whose bit patterns are restricted. Ordinary `Plugin::call` still passes these structs by value.
 - This first batch shape requires equal-length contiguous columns, at most `i32::MAX` bytes each. Their strides may differ. Rust generates explicit offsets and size; the bridge checks the CLR layout at registration and compares both descriptors before building spans. See the [batch ABI](managed/batches.md).
 - **Safety:** `call_batch` is `unsafe` because Rust cannot enforce how foreign code uses borrowed memory. Only run trusted handlers (including reloaded code) that use the spans synchronously, stay in bounds, never retain pointers, never mutate the read-only input, and don't access the writable column through other aliases or callbacks. An exception returns an error **without rolling back writes**.
 - `cargo run --example batch -- --generate` emits the optional editor project and layout-aware stubs.
@@ -499,6 +499,51 @@ Use `SharedString` for labels, keys and other reusable text in shared records. F
 
 Rust can use `rust_cs::StringId` in a POD, host function or typed field accessor. Call `world.resource::<ScriptValues>().intern("Pilot")?` to get an ID and `.resolve(id)?` to get an `Arc<str>`. Standalone plugins expose the same store via `plugin.shared_values()`. Each distinct string stays interned until the last owner of that plugin's store drops, including across compatible reloads. Avoid interning unbounded streams of unique text. Ordinary by-value functions can still pass owned strings.
 
+### Shared collections
+
+`RustCS.Ecs.Vec<T>` and `HashMap<K,V>` are eight-byte references to Rust-owned collections. Initialize them with `new`. A default token is uninitialized. Run the [inventory example](bevy/examples/inventory) to see C# collect loot, Rust award ten bonus coins and C# pick up the new balance on the next frame.
+
+```sh
+cargo run -p rust-cs-bevy --example inventory
+cargo run -p rust-cs-bevy --example inventory -- --generate
+```
+
+In [Game.cs](bevy/examples/inventory/Game.cs), each item has a shared name and a rarity enum. The startup system builds both collections. The update system copies the loot into a managed array in a single call.
+
+```csharp
+[Resource]
+public struct Inventory
+{
+    public Vec<Item> Loot;
+    public HashMap<SharedString, int> Counts;
+}
+
+// Inside a system taking ResMut<Inventory> inventory
+var bag = inventory.Value;
+foreach (var item in bag.Loot.ToArray())
+{
+    bag.Counts.TryGetValue(item.Name, out int previous);
+    bag.Counts[item.Name] = previous + 1;
+}
+```
+
+The [Rust host](bevy/examples/inventory/main.rs) takes a snapshot and replaces contents through the same ID.
+
+```rust
+let world = app.world();
+let values = world.resource::<ScriptValues>();
+let resources = world.resource::<ScriptResources>();
+let id = resources.read::<rust_cs::CollectionId>(world, "Inventory", "Counts")?;
+let mut counts = values.map::<String, i32>(id)?;
+*counts.entry("coin".to_owned()).or_default() += 10;
+values.replace_map(id, counts)?;
+```
+
+- Rust also has `insert_vec`, `insert_map`, `vec::<T>` and `replace_vec`. `String` and `StringId` both map to C# `SharedString`. For standalone calls or generated PODs, pass `CollectionId`, wrap it with `new Vec<int>(id)` or `new HashMap<SharedString, int>(id)` and return `.Id`. See the [standalone](tests/collections.rs) and [Bevy](bevy/tests/shared.rs) tests.
+- Values support the shared numeric types, booleans, strings, entities, asset handles, enums and fixed-size structs. Keys support integers, enums, booleans, shared strings, entities and assets. Use `SharedString` for text. Directly nested collection types are unsupported. Rust can decode matching `CSharpPod` elements. C# enums retain their own schema, so Rust integer collections have a different type.
+- Both types support indexing, `Count`, `Clear()` and `Release()`. Vectors also support `Push`, `Add`, `AddRange`, `RemoveAt` and `ToArray()`. Maps have `ContainsKey`, `TryGetValue`, `Remove` and an unordered `Keys` snapshot. Each operation crosses the bridge. Prefer bulk operations for loops.
+- Copies share storage across compatible reloads. Changes to collection contents alone do not mark a Bevy component or resource changed. A read-only view can still copy a handle and mutate its target. Replacing a field or despawning an entity leaves other references usable. Call `Release()` or Rust `values.release(id)?` when finished to invalidate **all** copies. Remaining collections drop with the store. Stale, foreign and incorrectly typed accesses fail.
+
 ### Asset handles
 
 Enable the `rust-cs-bevy` feature `assets` (also enabled by `graphics`). Register a lookup function per asset type and supply the Bevy handles from Rust.
@@ -697,7 +742,7 @@ app.update();
 
 In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates shared layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` [shared strings](#shared-strings), [asset handles](#asset-handles), [enums](#enums) or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
+- Components are non-generic structs with public numeric fields (`int`, `uint`, `long`, `ulong`, `float`, `double`), [booleans](#boolean-flags), [entities](#entity-references), [shared strings](#shared-strings), [collections](#shared-collections), [asset handles](#asset-handles), [enums](#enums) or [nested values](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase component and field names and default sequential layout. Natural alignment gaps are supported around flags, enums and shared tokens. Keep CLR references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.

@@ -51,6 +51,14 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
         b'b' | b'i' | b'u' | b'l' | b'L' | b'f' | b'd' => {
             writeln!(out, "            writer.Write(this.{});", field.name).unwrap();
         }
+        b'k' => {
+            writeln!(
+                out,
+                "            {SH}.WriteCollectionId(writer, this.{});",
+                field.name
+            )
+            .unwrap();
+        }
         b'a' => {
             writeln!(
                 out,
@@ -97,6 +105,7 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
 
 fn read_field(out: &mut String, field: &Field) {
     let value = match field.ty.tag {
+        b'k' => format!("{SH}.ReadCollectionId(reader)"),
         b'a' => format!("{SH}.ReadAssetHandle(reader)"),
         b't' => format!("{SH}.ReadSharedString(reader)"),
         b'e' => format!("{SH}.ReadEntity(reader)"),
@@ -263,7 +272,22 @@ fn render(registry: &Registry, runtime: bool) -> String {
     }
     out.push_str("}\n");
     if !runtime {
-        out.push_str(include_str!("../managed/Values.cs"));
+        // The shared value types use single-level guards around their
+        // bridge internals. Keep only the public API and editor bodies.
+        let mut bridge_only = false;
+        for line in concat!(
+            include_str!("../managed/Values.cs"),
+            include_str!("../managed/Collections.cs")
+        )
+        .lines()
+        {
+            match line {
+                "#if RUST_CS_BRIDGE" => bridge_only = true,
+                "#else" | "#endif" => bridge_only = false,
+                _ if !bridge_only => writeln!(out, "{line}").unwrap(),
+                _ => {}
+            }
+        }
     }
     if !runtime && (registry.ecs || out.contains("global::RustCS.Ecs.Entity")) {
         out.push_str(include_str!("../managed/EntityStubs.cs"));

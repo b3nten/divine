@@ -64,6 +64,8 @@ public static class ScriptHost
         writer.Write(bytes.Length);
         writer.Write(bytes);
     }
+    public static Ecs.CollectionId ReadCollectionId(BinaryReader reader) => new(reader.ReadUInt64());
+    public static void WriteCollectionId(BinaryWriter writer, Ecs.CollectionId key) => writer.Write(key.Id);
     public static Ecs.AssetHandle ReadAssetHandle(BinaryReader reader) => new(reader.ReadUInt64());
     public static void WriteAssetHandle(BinaryWriter writer, Ecs.AssetHandle asset) => writer.Write(asset.Id);
     public static Ecs.SharedString ReadSharedString(BinaryReader reader) => new(reader.ReadUInt64());
@@ -140,7 +142,7 @@ public static unsafe partial class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
         TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s',
-        TagAsset = (byte)'a', TagSharedString = (byte)'t', TagEntity = (byte)'e', TagStruct = (byte)'S';
+        TagCollection = (byte)'k', TagAsset = (byte)'a', TagSharedString = (byte)'t', TagEntity = (byte)'e', TagStruct = (byte)'S';
 
     // Script statics live in a collectible ALC, but must share this bridge assembly.
     private sealed class Plugin() : AssemblyLoadContext(isCollectible: true)
@@ -231,6 +233,7 @@ public static unsafe partial class Bridge
     }
     private static bool PodField(Type type, out byte tag, out int size)
     {
+        if (type == typeof(Ecs.CollectionId)) { tag = TagCollection; size = sizeof(Ecs.CollectionId); return true; }
         if (type == typeof(Ecs.AssetHandle)) { tag = TagAsset; size = sizeof(Ecs.AssetHandle); return true; }
         if (type == typeof(Ecs.SharedString)) { tag = TagSharedString; size = sizeof(Ecs.SharedString); return true; }
         if (type == typeof(Ecs.Entity)) { tag = TagEntity; size = sizeof(Ecs.Entity); return true; }
@@ -588,6 +591,7 @@ public static unsafe partial class Bridge
     }
     private static ValueSpec? SpecOf(Type t)
     {
+        if (t == typeof(Ecs.CollectionId)) return new ValueSpec(TagCollection, null, t);
         if (t == typeof(Ecs.AssetHandle)) return new ValueSpec(TagAsset, null, t);
         if (t == typeof(Ecs.SharedString)) return new ValueSpec(TagSharedString, null, t);
         if (t == typeof(Ecs.Entity)) return new ValueSpec(TagEntity, null, t);
@@ -608,7 +612,7 @@ public static unsafe partial class Bridge
         return null;
     }
     private static bool IsScalarTag(byte tag) =>
-        tag is TagAsset or TagSharedString or TagEntity or TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
+        tag is TagCollection or TagAsset or TagSharedString or TagEntity or TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
     private static WireType ReadWireType(BinaryReader reader, bool allowVoid, string context)
     {
         byte tag = reader.ReadByte();
@@ -637,7 +641,7 @@ public static unsafe partial class Bridge
     private static string Describe(WireType type) => Describe(type.Tag, type.Schema);
     private static string DescribeTag(byte tag) => tag switch
     {
-        TagAsset => "AssetHandle", TagSharedString => "SharedString", TagEntity => "Entity", TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
+        TagCollection => "CollectionId", TagAsset => "AssetHandle", TagSharedString => "SharedString", TagEntity => "Entity", TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
         TagFloat => "float", TagDouble => "double", TagString => "string", TagStruct => "struct", _ => $"tag 0x{tag:x2}",
     };
     private static object? ReadValue(BinaryReader reader, ValueSpec spec)
@@ -660,6 +664,7 @@ public static unsafe partial class Bridge
     }
     private static object ReadScalar(BinaryReader reader, byte tag) => tag switch
     {
+        TagCollection => ScriptHost.ReadCollectionId(reader),
         TagAsset => ScriptHost.ReadAssetHandle(reader),
         TagSharedString => ScriptHost.ReadSharedString(reader),
         TagEntity => ScriptHost.ReadEntity(reader),
@@ -691,7 +696,8 @@ public static unsafe partial class Bridge
     }
     private static void WriteScalar(BinaryWriter writer, byte tag, object? value)
     {
-        if (tag == TagAsset && value is Ecs.AssetHandle asset) ScriptHost.WriteAssetHandle(writer, asset);
+        if (tag == TagCollection && value is Ecs.CollectionId key) ScriptHost.WriteCollectionId(writer, key);
+        else if (tag == TagAsset && value is Ecs.AssetHandle asset) ScriptHost.WriteAssetHandle(writer, asset);
         else if (tag == TagSharedString && value is Ecs.SharedString text) ScriptHost.WriteSharedString(writer, text);
         else if (tag == TagEntity && value is Ecs.Entity entity) ScriptHost.WriteEntity(writer, entity);
         else if (tag == TagBool && value is bool b) writer.Write(b);
