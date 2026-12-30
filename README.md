@@ -199,7 +199,7 @@ Host.ExportBatch<Position, Velocity>("move_batch", (positions, velocities, dt) =
 });
 ```
 
-- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. Use `rust_cs::PodBool` for C# boolean fields. The derive rejects padding, packed layouts, special alignment and Rust `bool`, whose bit patterns are restricted. Ordinary `Plugin::call` still passes these structs by value.
+- `CSharpPod` includes `CSharpType`; don't derive both. Use `Copy`, `#[repr(C)]` and public fields of `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or another `CSharpPod`. Registration discovers nested types automatically. Use `rust_cs::PodBool` for C# boolean fields and `rust_cs::EntityId` for `RustCS.Ecs.Entity`. The derive rejects padding, packed layouts, special alignment and Rust `bool`, whose bit patterns are restricted. Ordinary `Plugin::call` still passes these structs by value.
 - This first batch shape requires equal-length contiguous columns, at most `i32::MAX` bytes each. Their strides may differ. Rust generates explicit offsets and size; the bridge checks the CLR layout at registration and compares both descriptors before building spans. See the [batch ABI](managed/batches.md).
 - **Safety:** `call_batch` is `unsafe` because Rust cannot enforce how foreign code uses borrowed memory. Only run trusted handlers (including reloaded code) that use the spans synchronously, stay in bounds, never retain pointers, never mutate the read-only input, and don't access the writable column through other aliases or callbacks. An exception returns an error **without rolling back writes**.
 - `cargo run --example batch -- --generate` emits the optional editor project and layout-aware stubs.
@@ -280,7 +280,7 @@ public static class Combat
 - A throwing observer reports its error through `ScriptReport` and loses its queued actions. Other observers still run. Event layouts and observer signatures are checked on reload. Body edits take effect without reinstalling observers.
 - Native observers can accept `On<ScriptEvent>`. To send an event from Rust, build it with `world.resource::<ScriptEvents>().event("Hit", 5_i32.to_ne_bytes())?` and call `world.trigger(event)`. This invokes observers immediately. Call `world.flush()` when manually driving a world to apply their queued actions.
 
-Event payloads follow the same numeric layout rules as messages. Entity-targeted propagation, startup triggers, and direct query or resource parameters on observers are outside this API.
+Event payloads follow the same shared layout rules as messages. Entity-targeted propagation, startup triggers, and direct query or resource parameters on observers are outside this API.
 
 ### Keyboard, mouse and gamepad input
 
@@ -377,7 +377,7 @@ public static class Game
 - `Res<T>.Value` returns a read-only reference. `ResMut<T>.Value` returns a writable reference. Both borrow Bevy storage only for the current call. Taking mutable access marks the resource changed, even if the method throws. An empty query leaves ticks untouched. Row and batch counters measure table work only.
 - Compatible reloads keep values and skip startup. A changed resource schema or access mode rejects the candidate and keeps the live script running. Missing resources produce a `ScriptReport` error.
 
-Rust can inspect and edit fields without declaring a matching struct. Use the exact numeric type for the field. `ScriptResources::id` also supplies the world-local ID for Bevy's resource and change detection APIs.
+Rust can inspect and edit fields without declaring a matching struct. Use the exact Rust scalar type for the field. `ScriptResources::id` also supplies the world-local ID for Bevy's resource and change detection APIs.
 
 ```rust
 let resources = app.world().resource::<rust_cs_bevy::ScriptResources>().clone();
@@ -499,6 +499,29 @@ Use ordinary C# `bool` fields, including in nested records. A managed flag occup
 
 Rust can use `components.read::<bool>(world, entity, "Body", "State.Visible")?` or `resources.write(world, "Settings", "Active", true)?`. For Rust-owned PODs and generated adapter views, use the one-byte `rust_cs::PodBool` wrapper. Convert with `flag.into()` from a Rust boolean and `flag.get()` back. C# sees a normal `bool`. Rust PODs still require no padding, so group flag fields together or use a separate flags component.
 
+### Entity references
+
+Store the `Entity` returned by `batch.Entity(i)` in a component, resource, event or message. Keep the token in its originating world. `IsEmpty` identifies a default value. It cannot tell whether the referenced entity still exists.
+
+```csharp
+[Component] public struct Projectile { public Entity Owner; public float Speed; }
+[Resource] public struct Selection { public Entity Target; }
+[Message] public struct Hit { public Entity Victim; public int Amount; }
+```
+
+Use `Commands.Despawn(hit.Victim)`, `Insert` or `Remove` to act on the entity. At command flush Bevy checks the generation, so a saved token cannot address a replacement occupying the same slot. [Starfall](bevy/examples/starfall/Starfall.cs) stores the ship in `GameState` and checks the recipient of each reward.
+
+Rust uses `rust_cs::EntityId` for this field type in PODs, by-value structs, host functions and exports. It is distinct from `u64`. Convert from Bevy with `EntityId::from_bits(entity.to_bits())` and check liveness in the same world with `resolve_entity`.
+
+```rust
+let selected = resources.read::<rust_cs::EntityId>(world, "Selection", "Target")?;
+if let Some(entity) = rust_cs_bevy::resolve_entity(world, selected) {
+    // The entity and generation are still live.
+}
+```
+
+Compatible hot reloads preserve tokens in Bevy storage. Do not persist them across worlds or application restarts. Spawns remain deferred and return no handle. Adding an entity field to an event carries data and leaves the event global.
+
 ### Bridging third-party Bevy types
 
 A dependency only needs to provide a Bevy component or resource with accessible fields or methods. Use `bridge_component!` and `bridge_resource!` to describe the parts C# should see. Neither macro requires reflection or changes to the dependency. Rust type-checks the paths and functions against the dependency when compiling the host.
@@ -553,7 +576,7 @@ Declare each bridge at module scope. Call its generated `register` function befo
 | `elapsed: f32 { get: read }` | Include the value in the view and skip write-back for this field |
 | `, create: make_component` | Allow component spawn, insert and remove |
 
-If every field has only a getter, the builder rejects writable system access. In a mixed view, C# can assign a getter-only field in its temporary copy. That assignment does not persist in Bevy. The generated view follows `CSharpPod` rules, including nested POD fields and no padding. An explicit mapping can convert richer data, for example a Rust boolean to a `u32` flag. Keep the original object's private state in Rust.
+If every field has only a getter, the builder rejects writable system access. In a mixed view, C# can assign a getter-only field in its temporary copy. That assignment does not persist in Bevy. The generated view follows `CSharpPod` rules, including nested POD fields and no padding. An explicit mapping can convert richer data, for example a Rust boolean to a `rust_cs::PodBool`. Keep the original object's private state in Rust.
 
 The macros generate ordinary adapter registrations. Use the manual APIs below for more complex conversions.
 
@@ -561,7 +584,7 @@ The macros generate ordinary adapter registrations. Use the manual APIs below fo
 
 Use `builder.register_resource::<Settings>()?` to expose a mutable Rust `Resource + CSharpPod` directly. Rust supplies the resource through `app.insert_resource(...)` or a Bevy plugin. C# can use the generated type with `Res<Settings>` or `ResMut<Settings>`. A missing resource produces a `ScriptReport` error on use. `Commands.InsertResource` is reserved for script-defined resources.
 
-For a dependency type, expose just the desired fields through a numeric view.
+For a dependency type, expose just the desired fields through a shared view.
 
 ```rust
 use bevy_time::{Time, Virtual};
@@ -636,9 +659,9 @@ app.insert_resource(ScriptDelta(1.0)).add_plugins(game);
 app.update();
 ```
 
-In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates numeric layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
+In this mode use declarations rather than a `Main` or top-level code. The adapter generates the entry point, discovers `[Component]`, `[Resource]` and `[System]`, and validates shared layouts before registering real Bevy table components. For IDE files call `cs.enable_ecs()` before `cs.generate_project(path)`.
 
-- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
+- Components are non-generic structs with public `int`, `uint`, `long`, `ulong`, `float`, `double` or [nested value fields](#shared-structs-and-math-types). Use unique simple names, ASCII UpperCamelCase names for components and fields, default sequential layout and no padding except natural alignment for [boolean flags](#boolean-flags) and [entity references](#entity-references). Keep strings, managed references, auto-properties and explicit packing out of shared layouts.
 - `[System(Schedule.Startup)]` methods are static, synchronous, parameterless and return `void`. They run once during initial load. `Commands.Spawn(...)` collects validated values, which are installed when adding the plugin. Startup also accepts `Commands.InsertResource`. Updates support all four entity commands. Reload never repeats startup; a new assembly resets C# statics, not the Bevy world.
 - Scheduled methods can take a [query](#querying-multiple-components), resources, [messages](#buffered-messages), `Input` and `Time`. The [borrow rules](managed/batches.md) apply to all columns and resources. Partial writes survive exceptions.
 - The dynamic adapter uses one exclusive runner per active schedule in `CSharpUpdate`. It passes borrowed table columns, not per-row copies. It does not schedule those methods in parallel. A thrown exception stops remaining dynamic work for this frame. `ScriptReport` contains errors and row/batch totals. Use `ScriptComponents::id` for a world-local component ID and `read::<T>` for inspecting scalar fields in Rust.

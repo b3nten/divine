@@ -114,7 +114,7 @@ pub trait Arguments: Args {}
 impl<T: Args> Arguments for T {}
 
 /// Return types: `()`, `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64` or
-/// `String` and structs deriving [`CSharpType`].
+/// `String`, `PodBool`, `EntityId` and structs deriving [`CSharpType`].
 pub trait ReturnValue: Ret {}
 
 impl<T: Ret> ReturnValue for T {}
@@ -540,6 +540,21 @@ impl Wire for () {
 // `()` is a return value only; it deliberately does not implement `Arg`.
 impl Ret for () {}
 
+impl Wire for crate::EntityId {
+    const TAG: u8 = b'e';
+    const CSHARP: &'static str = "Ecs.Entity";
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.to_bits().write(out)
+    }
+
+    fn read(cursor: &mut Cursor<'_>) -> Result<Self, Error> {
+        u64::read(cursor).map(Self::from_bits)
+    }
+}
+impl Arg for crate::EntityId {}
+impl Ret for crate::EntityId {}
+
 impl Wire for crate::PodBool {
     const TAG: u8 = b'b';
     const CSHARP: &'static str = "bool";
@@ -685,6 +700,7 @@ fn mismatch(expected_tag: u8, expected: &str, actual_tag: u8) -> String {
 fn describe_tag(tag: u8) -> String {
     match tag {
         b'v' => "void ('v')".into(),
+        b'e' => "Entity ('e')".into(),
         b'b' => "bool ('b')".into(),
         b'i' => "int ('i')".into(),
         b'u' => "uint ('u')".into(),
@@ -701,7 +717,7 @@ fn describe_tag(tag: u8) -> String {
     }
 }
 
-const RETURN_TAGS: &[u8] = b"vbiulLfdsS";
+const RETURN_TAGS: &[u8] = b"vbiulLfdseS";
 
 fn is_return_tag(tag: u8) -> bool {
     RETURN_TAGS.contains(&tag)

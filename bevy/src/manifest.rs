@@ -398,7 +398,7 @@ fn component_name(r: &mut &[u8], schemas: &BTreeMap<String, Schema>) -> Result<S
     Ok(name.to_owned())
 }
 // Nested records carry their canonical schema inline. Their offsets and
-// stride follow from the field layouts, with natural alignment for flags.
+// stride follow from the field layouts, with natural alignment for flags and entity references.
 struct Record {
     name: String,
     layout: Layout,
@@ -440,7 +440,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             let width = match ty.as_bytes() {
                 [b'b'] => 1,
                 [b'i' | b'u' | b'f'] => 4,
-                [b'l' | b'L' | b'd'] => 8,
+                [b'l' | b'L' | b'd' | b'e'] => 8,
                 _ => bail!("component {name}: field {field:?} has unsupported type {ty:?}"),
             };
             *input = &rest[end..];
@@ -483,7 +483,7 @@ fn parse_record(input: &mut &str, depth: usize, native: bool) -> Result<Record, 
             .strip_prefix(',')
             .ok_or(Error::new("expected ',' or '}'"))?;
     }
-    let allow_gaps = !native && fields.values().any(|f| f.tag == b'b');
+    let allow_gaps = !native && fields.values().any(|f| matches!(f.tag, b'b' | b'e'));
     if allow_gaps {
         running = running
             .checked_next_multiple_of(align)
@@ -628,6 +628,28 @@ mod tests {
         let m = Manifest::parse("N\tPosition{X:f,Y:f}/8/0,4\n").unwrap();
         assert!(m.components["Position"].native && m.systems.is_empty());
     }
+    #[test]
+    fn nested_layout_offsets_and_flags_are_independently_checked() {
+        let record = "State{Active:b,Owner:Ref{Id:e,Team:i},Age:f}/32/0,8,24";
+        let (_, schema) = parse_schema(record, false).unwrap();
+        assert_eq!(schema.layout, Layout::from_size_align(32, 8).unwrap());
+        assert_eq!(schema.fields["Owner.Team"].offset, 16);
+        assert_eq!(schema.fields["Owner.Id"].tag, b'e');
+        assert!(schema.validate_flags(&[2; 32]).is_err());
+        assert!(parse_schema(record, true).is_err());
+        for malformed in [
+            record.replace("0,8,24", "0,4,20"),
+            record.replace("/32/", "/28/"),
+            record.replace("Team:i", "Id:i"),
+            record.replace("Id:e", "Id:z"),
+            record.replace("Team:i}", "Team:i"),
+        ] {
+            assert!(parse_schema(&malformed, false).is_err(), "{malformed}");
+        }
+        let deep = format!("{}X:i{}/4/0", "Nest{Value:".repeat(33), "}".repeat(33));
+        assert!(err(parse_schema(&deep, false)).contains("nesting"));
+    }
+
     #[test]
     fn validates_observers_message_access_and_command_lengths() {
         let schema = "E\tHit{Damage:i}/4/0\nM\tPoints{Amount:i}/4/0\n";

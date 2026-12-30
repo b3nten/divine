@@ -16,7 +16,7 @@ use bevy_ecs::{
     component::{Mutable, StorageType},
     prelude::*,
 };
-pub use dynamic::{DynamicPlugin, ScriptComponents, ScriptResources};
+pub use dynamic::{DynamicPlugin, ScriptComponents, ScriptResources, resolve_entity};
 pub use events::{ScriptEvent, ScriptEvents};
 pub use messages::{ScriptMessage, ScriptMessages};
 pub use native::DynamicBuilder;

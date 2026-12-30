@@ -259,3 +259,98 @@ static class Game {
         );
     }
 }
+
+#[test]
+fn stored_entities_survive_reload_and_reject_recycled_slots() {
+    use rust_cs::EntityId;
+    use rust_cs_bevy::resolve_entity;
+    let source = r#"using RustCS; using RustCS.Ecs;
+[Component] public struct Pilot { public float X; }
+public struct Source { public Entity Owner; public int Team; }
+[Component] public struct Shot { public Source Origin; public float Speed; }
+[Resource] public struct Target { public bool Armed; public Entity Pilot; }
+[Event] public struct Fired { public Entity Pilot; }
+[Message] public struct Hit { public Entity Victim; public int Amount; }
+static class Game {
+    [System(Schedule.Startup)] static void Setup() {
+        Commands.Spawn(new Pilot());
+        Commands.InsertResource(new Target());
+    }
+    [System(Schedule.Update)]
+    static void Fire(Query<Read<Pilot>> q, ResMut<Target> target) {
+        if (!target.Value.Pilot.IsEmpty) return;
+        foreach (var batch in q.Batches()) {
+            var entity = batch.Entity(0);
+            target.Value.Pilot = entity;
+            Commands.Spawn(new Shot { Origin = new Source { Owner = entity, Team = 2 }, Speed = 7 });
+            Commands.Trigger(new Fired { Pilot = entity });
+        }
+    }
+    [Observer] static void OnFired(On<Fired> e, MessageWriter<Hit> hits) =>
+        hits.Write(new Hit { Victim = e.Value.Pilot, Amount = 3 });
+    [System(Schedule.PostUpdate)]
+    static void Check(Query<Read<Shot>> q, ResMut<Target> target, MessageReader<Hit> hits) {
+        foreach (var batch in q.Batches()) {
+            var owner = batch.Read<Shot>()[0].Origin.Owner;
+            foreach (var hit in hits.Read()) {
+                if (owner != hit.Victim || owner != target.Value.Pilot || hit.Amount != 3)
+                    throw new System.Exception("token mismatch");
+                target.Value.Armed = true;
+                Host.Log("armed");
+                return;
+            }
+            if (!target.Value.Armed) Commands.Despawn(owner);
+        }
+    }
+}"#;
+    let (dir, mut app) = install(DynamicPlugin::builder(CSharp::new()), source);
+    app.update();
+    let world = app.world();
+    let report = world.resource::<ScriptReport>();
+    assert_eq!(report.logs, ["armed"], "{report:?}");
+    let res = world.resource::<ScriptResources>().clone();
+    let token = res.read::<EntityId>(world, "Target", "Pilot").unwrap();
+    assert!(!token.is_empty());
+    assert!(res.read::<u64>(world, "Target", "Pilot").is_err());
+    assert_eq!(resolve_entity(world, EntityId::default()), None);
+    let pilot = resolve_entity(world, token).unwrap();
+    let components = world.resource::<ScriptComponents>();
+    let shot_id = components.id("Shot").unwrap();
+    let shot = world
+        .archetypes()
+        .iter()
+        .find(|a| a.contains(shot_id))
+        .unwrap()
+        .entities()[0]
+        .id();
+    assert_eq!(
+        components
+            .read::<EntityId>(world, shot, "Shot", "Origin.Owner")
+            .unwrap(),
+        token
+    );
+    fs::write(dir.path().join("Game.cs"), source.replace("armed", "ready")).unwrap();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.reloaded && report.errors.is_empty(), "{report:?}");
+    assert_eq!(resolve_entity(app.world(), token), Some(pilot));
+    // Hold the slot explicitly. Normal Bevy spawns need not reuse it.
+    let replacement = app.world_mut().despawn_no_free(pilot).unwrap();
+    app.world_mut().spawn_empty_at(replacement).unwrap();
+    res.write(app.world_mut(), "Target", "Armed", false)
+        .unwrap();
+    assert_eq!(replacement.index(), pilot.index());
+    assert_ne!(replacement, pilot);
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(
+        report.errors[0].contains("stale entity handle"),
+        "{report:?}"
+    );
+    assert!(app.world().get_entity(replacement).is_ok());
+    assert_eq!(resolve_entity(app.world(), token), None);
+    let new_token = EntityId::from_bits(replacement.to_bits());
+    res.write(app.world_mut(), "Target", "Pilot", new_token)
+        .unwrap();
+    assert_eq!(resolve_entity(app.world(), new_token), Some(replacement));
+}

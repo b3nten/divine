@@ -34,7 +34,7 @@ pub struct ScriptMessages(pub(crate) Arc<BTreeMap<String, Schema>>);
 
 impl ScriptMessages {
     /// Create a message for World::write_message or a native MessageWriter.
-    /// Supply packed numeric fields in declaration order and native byte order.
+    /// Supply the complete record at its checked offsets in native byte order.
     pub fn message(&self, name: &str, bytes: impl Into<Vec<u8>>) -> Result<ScriptMessage, Error> {
         let schema = self
             .0

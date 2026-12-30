@@ -312,3 +312,48 @@ fn byte_backed_flags_are_bool_in_csharp_batches_and_value_codecs() {
             .get()
     );
 }
+
+#[test]
+fn entity_tokens_keep_their_own_wire_tag_in_values_and_host_calls() {
+    use rust_cs::EntityId;
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, CSharpPod)]
+    struct Link {
+        pub owner: EntityId,
+    }
+    let mut cs = CSharp::new();
+    cs.register_pod::<Link>().unwrap();
+    cs.register_function("pass", |id: EntityId| id).unwrap();
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("Game.cs"),
+        r#"using RustCS; using RustCS.Ecs;
+        Host.Export("token", (Entity e) => Host.Pass(e));
+        Host.Export("wrap", (Link link) => new Link { Owner = Host.Pass(link.Owner) });
+        Host.ExportBatch<Link, Link>("set", (links, other, dt) => {
+            if (links[0].Owner.IsEmpty) links[0].Owner = other[0].Owner;
+        });"#,
+    )
+    .unwrap();
+    cs.generate_project(dir.path()).unwrap();
+    let editor = fs::read_to_string(dir.path().join(".rust-cs/Host.g.cs")).unwrap();
+    assert!(editor.contains("public global::RustCS.Ecs.Entity Owner;"));
+    assert!(editor.contains("public bool IsEmpty"));
+    let mut plugin = cs.load(dir.path()).unwrap();
+    let token = EntityId::from_bits(0x0123_4567_89ab_cdef);
+    let link = Link { owner: token };
+    assert_eq!(plugin.call::<EntityId>("token", (token,)).unwrap(), token);
+    assert!(plugin.call::<u64>("token", (token,)).is_err());
+    assert!(
+        plugin
+            .call::<EntityId>("token", (token.to_bits(),))
+            .is_err()
+    );
+    assert_eq!(plugin.call::<Link>("wrap", (link,)).unwrap(), link);
+    let mut output = [Link {
+        owner: EntityId::default(),
+    }];
+    // SAFETY: the script copies between two disjoint synchronous spans.
+    unsafe { plugin.call_batch("set", &mut output, &[link], 0.) }.unwrap();
+    assert_eq!(output, [link]);
+}

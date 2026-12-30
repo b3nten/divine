@@ -124,7 +124,7 @@ impl DynamicBuilder {
         self.bind::<T, T>(None)
     }
 
-    /// Project an existing table component C into a generated numeric view P.
+    /// Project an existing table component C into a generated POD view P.
     /// The setter runs for every writable row, including on a script exception.
     /// Structural commands require a binding with a constructor.
     pub fn register_component_adapter<C, P>(
@@ -182,7 +182,7 @@ impl DynamicBuilder {
         Transform::register(self)
     }
 
-    /// Share an existing Rust-owned, flat numeric resource in place.
+    /// Share an existing Rust-owned POD resource in place.
     pub fn register_resource<R: Resource<Mutability = Mutable> + CSharpPod>(
         &mut self,
     ) -> Result<(), Error> {

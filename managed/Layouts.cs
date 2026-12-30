@@ -12,6 +12,7 @@ public static unsafe partial class Bridge
 {
     private sealed record RecordLayout(string Schema, int Size, int Alignment, string Offsets)
     {
+        public bool HasEntity;
         public readonly List<int> Booleans = new();
         public readonly List<int> Padding = new();
 
@@ -83,6 +84,7 @@ public static unsafe partial class Bridge
             {
                 value = new RecordLayout(((char)tag).ToString(), size, size, "");
                 if (tag == TagBool) value.Booleans.Add(0);
+                value.HasEntity = tag == TagEntity;
             }
             else
                 value = InspectRecord(field.FieldType, path,
@@ -100,9 +102,10 @@ public static unsafe partial class Bridge
         int expected = 0, alignment = 1;
         var padding = new List<int>();
         var booleans = new List<int>();
-        // Script structs can have natural alignment gaps around flag fields.
+        // Script structs can have natural alignment gaps around flags and entity fields.
         // Native PODs must always initialize every byte, including nested values.
-        bool allowGaps = !native && ordered.Exists(item => item.Value.Booleans.Count != 0);
+        bool hasEntity = ordered.Exists(item => item.Value.HasEntity);
+        bool allowGaps = !native && (hasEntity || ordered.Exists(item => item.Value.Booleans.Count != 0));
         void Align(int width)
         {
             if (allowGaps)
@@ -129,6 +132,7 @@ public static unsafe partial class Bridge
         if (native && !string.Equals(pod!.Schema, canonical, StringComparison.Ordinal))
             throw new ArgumentException($"{context} type '{type}' RustPodAttribute schema '{pod.Schema}' does not match layout schema '{canonical}'.");
         var result = new RecordLayout(canonical, stride, alignment, offsets.ToString());
+        result.HasEntity = hasEntity;
         result.Padding.AddRange(padding);
         result.Booleans.AddRange(booleans);
         return result;

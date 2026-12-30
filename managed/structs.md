@@ -1,10 +1,10 @@
-# By-value struct contract (bridge v4)
+# By-value struct contract (bridge v16)
 
 `#[derive(rust_cs::CSharpType)]` on a named, nonempty non-generic struct with public named fields. Convert ASCII snake_case fields to PascalCase; type names ASCII UpperCamelCase. Scalar field types as for arguments, also nested derived structs. No pointer casts or layout assumptions. `CSharp::register_type::<T>()?` registers a root and nested types, idempotent for the same declaration. Function registration discovers all struct parameters/results recursively. Generated names live in RustCS. Conflicts are errors, never silently override a type. Runtime bindings and IDE stubs expose the same public mutable fields. No state migration or object identity.
 
 ## Wire
 
-DispatchV4, same signature and ops as v3. Existing scalar bytes unchanged. Wherever a type tag appears (including expected result and actual response), a struct type is encoded as ASCII `S` followed by the existing i32-length-prefixed UTF-8 string containing a canonical schema. Example `Player{Position:Vec2{X:f,Y:f},Health:i,Label:s}`. Names in PascalCase, fields in declaration order, scalars use tag letters. No trailing commas. Compare the full schema before executing callbacks. Values after the type consist of the field **values only**, recursively in declaration order (no per-field tags, padding or raw struct memory). Same little-endian primitives, bool bytes strictly 0/1, non-null length-prefixed UTF-8 strings. Invalid data is an error.
+See [the bridge ABI](ABI.md) for the current dispatch signature. Existing scalar bytes unchanged. Wherever a type tag appears (including expected result and actual response), a struct type is encoded as ASCII `S` followed by the existing i32-length-prefixed UTF-8 string containing a canonical schema. Example `Player{Position:Vec2{X:f,Y:f},Health:i,Label:s}`. Names in PascalCase, fields in declaration order, scalars use [tag letters](interop.md), including `e` for `RustCS.Ecs.Entity`. No trailing commas. Compare the full schema before executing callbacks. Values after the type consist of the field **values only**, recursively in declaration order (no per-field tags, padding or raw struct memory). Same little-endian primitives, bool bytes strictly 0/1, non-null length-prefixed UTF-8 strings. Invalid data is an error.
 
 ## Managed runtime
 

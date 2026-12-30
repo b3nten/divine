@@ -45,7 +45,9 @@ The schema embeds each nested record inline, for example `Player{Local:Pose{Poin
 
 Script-owned records use default sequential layout and public instance fields. Nested generated PODs retain their checked explicit layout. The supported System.Numerics vector and quaternion types use their actual instance fields. The adapter never reinterprets a Bevy math type as its System.Numerics counterpart.
 
-Boolean leaves use tag `b`, size and alignment 1, and bytes 0 or 1. Script-owned records containing flags use natural field alignment and round their stride up to the largest field alignment. The host derives offsets recursively and checks the transmitted values. Managed writers explicitly clear gaps and validate flags. Incoming observer and reader records are checked before use. Native PODs remain padding-free.
+Boolean leaves use tag `b`, size and alignment 1, and bytes 0 or 1. Script-owned records containing flags or entity tokens use natural field alignment and round their stride up to the largest field alignment. The host derives offsets recursively and checks the transmitted values. Managed writers explicitly clear gaps and validate flags. Incoming observer and reader records are checked before use. Native PODs remain padding-free.
+
+Entity fields use tag `e`, size and alignment 8. Only the bridge's `RustCS.Ecs.Entity` is recognized as this scalar. Rust uses a transparent `EntityId` over u64 for shared memory, including zero for an empty reference. Resolve a nonempty token with Bevy's fallible bit conversion and check the entity generation in the originating world. A token never grants a borrow.
 
 ## Startup
 

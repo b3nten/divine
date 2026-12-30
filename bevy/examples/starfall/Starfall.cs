@@ -1,6 +1,7 @@
 using RustCS;
 using RustCS.Ecs;
 using static System.MathF;
+using System.Numerics;
 
 [Component] public struct Pilot { public float Speed; }
 [Component] public struct Wing { public float Dx; public float Dy; }
@@ -9,12 +10,13 @@ using static System.MathF;
 [Component] public struct Spark { public float Until; }
 [Component] public struct Life { public int Number; }
 
-[Event] public struct Impact { public float X; public float Y; public float Until; public uint Tint; }
-[Message] public struct Points { public int Amount; }
+[Event] public struct Impact { public Vector2 Position; public float Until; public uint Tint; }
+[Message] public struct Points { public Entity Recipient; public int Amount; }
 
 [Resource]
 public struct GameState
 {
+    public Entity Ship;
     public int Lives;
     public int Score;
     public float ShipX;
@@ -90,6 +92,7 @@ public static class Starfall
         if (game.Lives == 0) return;
         foreach (var batch in query.Batches())
         {
+            game.Ship = batch.Entity(0);
             ref var ship = ref batch.Write<Transform>()[0];
             if (game.Clearing) ship.X = 0;
             float dt = time.DeltaSeconds;
@@ -133,11 +136,11 @@ public static class Starfall
                 if (drop.Y < -280) { Commands.Despawn(batch.Entity(i)); continue; }
                 if (Abs(drop.Y - Ground) > 18 || Abs(drop.X - game.ShipX) > 30) continue;
                 bool hazard = !hazards.IsEmpty;
-                if (!hazard) points.Write(new Points { Amount = 10 });
+                if (!hazard) points.Write(new Points { Recipient = game.Ship, Amount = 10 });
                 else if (game.Clock >= game.Grace) { --game.Lives; game.Grace = game.Clock + hazards[i].Cooldown; }
                 Commands.Despawn(batch.Entity(i));
                 Commands.Trigger(new Impact {
-                    X = drop.X, Y = drop.Y, Until = game.Clock + 0.32f, Tint = hazard ? Coral : Gold
+                    Position = new Vector2(drop.X, drop.Y), Until = game.Clock + 0.32f, Tint = hazard ? Coral : Gold
                 });
             }
         }
@@ -150,7 +153,7 @@ public static class Starfall
         for (int j = 0; j < 8; ++j)
         {
             float angle = j * PI / 4;
-            Commands.Spawn(At(hit.X, hit.Y, 6), Rect(7, 3, hit.Tint, angle),
+            Commands.Spawn(At(hit.Position.X, hit.Position.Y, 6), Rect(7, 3, hit.Tint, angle),
                 new Velocity { X = 120 * Cos(angle), Y = 120 * Sin(angle) },
                 new Spark { Until = hit.Until });
         }
@@ -208,7 +211,8 @@ public static class Starfall
     [After(nameof(Fall))]
     public static void Score(MessageReader<Points> points, ResMut<GameState> state)
     {
-        foreach (var reward in points.Read()) state.Value.Score += reward.Amount;
+        foreach (var reward in points.Read())
+            if (reward.Recipient == state.Value.Ship) state.Value.Score += reward.Amount;
     }
 
     [System(Schedule.Update)]

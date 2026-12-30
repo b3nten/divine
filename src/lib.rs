@@ -7,7 +7,7 @@ extern crate self as rust_cs;
 mod batch;
 mod bindings;
 mod ecs;
-pub use ecs::DynamicBatch;
+pub use ecs::{DynamicBatch, EntityId};
 mod host;
 mod interop;
 mod reload;
@@ -83,7 +83,7 @@ impl CSharp {
         self.registry.register_type::<T>()
     }
 
-    /// Register a numeric column type for `Host.ExportBatch` and ordinary value calls.
+    /// Register a shared column type for `Host.ExportBatch` and ordinary value calls.
     pub fn register_pod<T: CSharpPod>(&mut self) -> Result<(), Error> {
         self.register_type::<T>()
     }

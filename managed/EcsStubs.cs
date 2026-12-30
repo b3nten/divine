@@ -58,14 +58,6 @@ namespace RustCS.Ecs
         public Schedule Schedule { get; }
         public SystemAttribute(Schedule schedule) => Schedule = schedule;
     }
-    public readonly struct Entity : global::System.IEquatable<Entity>
-    {
-        public bool Equals(Entity other) => throw new global::System.NotSupportedException();
-        public override bool Equals(object? obj) => throw new global::System.NotSupportedException();
-        public override int GetHashCode() => throw new global::System.NotSupportedException();
-        public static bool operator ==(Entity left, Entity right) => throw new global::System.NotSupportedException();
-        public static bool operator !=(Entity left, Entity right) => throw new global::System.NotSupportedException();
-    }
     public readonly struct Read<T> { }
     public readonly struct Write<T> { }
     public readonly struct Optional<T> { }

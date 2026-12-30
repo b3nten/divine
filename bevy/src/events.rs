@@ -40,8 +40,8 @@ impl ScriptEvent {
 pub struct ScriptEvents(pub(crate) Arc<BTreeMap<String, Schema>>);
 
 impl ScriptEvents {
-    /// Build an event for World::trigger or Commands::trigger. Supply packed
-    /// numeric fields in declaration order and native byte order.
+    /// Build an event for World::trigger or Commands::trigger. Supply the
+    /// complete record at its checked offsets in native byte order.
     pub fn event(&self, name: &str, bytes: impl Into<Vec<u8>>) -> Result<ScriptEvent, Error> {
         let schema = self
             .0

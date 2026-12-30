@@ -123,6 +123,7 @@ namespace RustCS.Ecs
         internal Entity(ulong id) => this.id = id;
 
         internal ulong Id => id;
+        public bool IsEmpty => id == 0;
 
         public bool Equals(Entity other) => id == other.id;
         public override bool Equals(object? obj) => obj is Entity other && id == other.id;

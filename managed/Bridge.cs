@@ -64,6 +64,9 @@ public static class ScriptHost
         writer.Write(bytes.Length);
         writer.Write(bytes);
     }
+    public static Ecs.Entity ReadEntity(BinaryReader reader) => new(reader.ReadUInt64());
+    public static void WriteEntity(BinaryWriter writer, Ecs.Entity entity) => writer.Write(entity.Id);
+
     public static void WriteStruct<T>(BinaryWriter writer, T value) where T : struct, IRustValue
     {
         ArgumentNullException.ThrowIfNull(writer);
@@ -132,7 +135,7 @@ public static unsafe partial class Bridge
 {
     private const byte TagVoid = (byte)'v', TagBool = (byte)'b', TagInt = (byte)'i', TagUInt = (byte)'u',
         TagLong = (byte)'l', TagULong = (byte)'L', TagFloat = (byte)'f', TagDouble = (byte)'d', TagString = (byte)'s',
-        TagStruct = (byte)'S';
+        TagEntity = (byte)'e', TagStruct = (byte)'S';
 
     // Script statics live in a collectible ALC, but must share this bridge assembly.
     private sealed class Plugin() : AssemblyLoadContext(isCollectible: true)
@@ -223,6 +226,7 @@ public static unsafe partial class Bridge
     }
     private static bool PodField(Type type, out byte tag, out int size)
     {
+        if (type == typeof(Ecs.Entity)) { tag = TagEntity; size = sizeof(Ecs.Entity); return true; }
         if (type == typeof(bool)) { tag = TagBool; size = 1; return true; }
         tag = type == typeof(int) ? TagInt : type == typeof(uint) ? TagUInt : type == typeof(long) ? TagLong
             : type == typeof(ulong) ? TagULong : type == typeof(float) ? TagFloat : type == typeof(double) ? TagDouble : (byte)0;
@@ -570,6 +574,7 @@ public static unsafe partial class Bridge
     }
     private static ValueSpec? SpecOf(Type t)
     {
+        if (t == typeof(Ecs.Entity)) return new ValueSpec(TagEntity, null, t);
         if (t == typeof(bool)) return new ValueSpec(TagBool, null, t);
         if (t == typeof(int)) return new ValueSpec(TagInt, null, t);
         if (t == typeof(uint)) return new ValueSpec(TagUInt, null, t);
@@ -587,7 +592,7 @@ public static unsafe partial class Bridge
         return null;
     }
     private static bool IsScalarTag(byte tag) =>
-        tag is TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
+        tag is TagEntity or TagBool or TagInt or TagUInt or TagLong or TagULong or TagFloat or TagDouble or TagString;
     private static WireType ReadWireType(BinaryReader reader, bool allowVoid, string context)
     {
         byte tag = reader.ReadByte();
@@ -616,7 +621,7 @@ public static unsafe partial class Bridge
     private static string Describe(WireType type) => Describe(type.Tag, type.Schema);
     private static string DescribeTag(byte tag) => tag switch
     {
-        TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
+        TagEntity => "Entity", TagVoid => "void", TagBool => "bool", TagInt => "int", TagUInt => "uint", TagLong => "long", TagULong => "ulong",
         TagFloat => "float", TagDouble => "double", TagString => "string", TagStruct => "struct", _ => $"tag 0x{tag:x2}",
     };
     private static object? ReadValue(BinaryReader reader, ValueSpec spec)
@@ -639,6 +644,7 @@ public static unsafe partial class Bridge
     }
     private static object ReadScalar(BinaryReader reader, byte tag) => tag switch
     {
+        TagEntity => ScriptHost.ReadEntity(reader),
         TagBool => ScriptHost.ReadBool(reader),
         TagInt => reader.ReadInt32(), TagUInt => reader.ReadUInt32(), TagLong => reader.ReadInt64(),
         TagULong => reader.ReadUInt64(), TagFloat => reader.ReadSingle(), TagDouble => reader.ReadDouble(),
@@ -667,7 +673,8 @@ public static unsafe partial class Bridge
     }
     private static void WriteScalar(BinaryWriter writer, byte tag, object? value)
     {
-        if (tag == TagBool && value is bool b) writer.Write(b);
+        if (tag == TagEntity && value is Ecs.Entity entity) ScriptHost.WriteEntity(writer, entity);
+        else if (tag == TagBool && value is bool b) writer.Write(b);
         else if (tag == TagInt && value is int i) writer.Write(i);
         else if (tag == TagUInt && value is uint u) writer.Write(u);
         else if (tag == TagLong && value is long l) writer.Write(l);

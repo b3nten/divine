@@ -51,6 +51,14 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
         b'b' | b'i' | b'u' | b'l' | b'L' | b'f' | b'd' => {
             writeln!(out, "            writer.Write(this.{});", field.name).unwrap();
         }
+        b'e' => {
+            writeln!(
+                out,
+                "            {SH}.WriteEntity(writer, this.{});",
+                field.name
+            )
+            .unwrap();
+        }
         b's' => {
             writeln!(
                 out,
@@ -73,6 +81,7 @@ fn write_field(out: &mut String, owner: &str, field: &Field) {
 
 fn read_field(out: &mut String, field: &Field) {
     let value = match field.ty.tag {
+        b'e' => format!("{SH}.ReadEntity(reader)"),
         b'b' => format!("{SH}.ReadBool(reader)"),
         b'i' => "reader.ReadInt32()".to_owned(),
         b'u' => "reader.ReadUInt32()".to_owned(),
@@ -235,6 +244,9 @@ fn render(registry: &Registry, runtime: bool) -> String {
         }
     }
     out.push_str("}\n");
+    if !runtime && (registry.ecs || out.contains("global::RustCS.Ecs.Entity")) {
+        out.push_str(include_str!("../managed/EntityStubs.cs"));
+    }
     if registry.ecs {
         out.push_str(if runtime {
             "internal static class RustCsEcsEntry { public static void Main() => global::RustCS.Ecs.Bootstrap.Register(global::System.Reflection.Assembly.GetExecutingAssembly()); }\n"

@@ -1,5 +1,5 @@
-//! Script-defined Bevy table columns. Only fully initialized, padding-free
-//! numeric records are admitted; the manifest parser enforces this on Rust's side.
+//! Script-defined Bevy table columns. The manifest parser checks shared field
+//! layouts and native mappings before lending any views to scripts.
 use crate::{
     CSharpUpdate, DynamicBuilder, ScriptDelta, ScriptReport,
     events::{EventDispatch, ScriptEvents},
@@ -47,6 +47,7 @@ fn field_offset<T: 'static>(
 ) -> Result<usize, Error> {
     let types = [
         (b'b', TypeId::of::<bool>()),
+        (b'e', TypeId::of::<rust_cs::EntityId>()),
         (b'i', TypeId::of::<i32>()),
         (b'u', TypeId::of::<u32>()),
         (b'l', TypeId::of::<i64>()),
@@ -234,6 +235,13 @@ impl ScriptComponents {
         }
         Ok(())
     }
+}
+
+/// Resolve a script token in its originating world. Empty, invalid and
+/// despawned generations return None. Tokens do not encode a world ID.
+pub fn resolve_entity(world: &World, token: rust_cs::EntityId) -> Option<Entity> {
+    let entity = Entity::try_from_bits(token.to_bits())?;
+    world.get_entity(entity).ok().map(|_| entity)
 }
 
 fn target(world: &mut World, bits: u64) -> Result<EntityWorldMut<'_>, Error> {

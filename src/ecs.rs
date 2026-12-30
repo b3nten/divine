@@ -5,6 +5,27 @@ use crate::{
     host::{self, Op},
 };
 
+/// Opaque, generation-bearing ECS token. Zero means no entity. Resolve the
+/// token in the originating world before use. A nonempty token may be stale.
+/// Raw storage admits every bit pattern, unlike an engine's native entity type.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EntityId(u64);
+
+impl EntityId {
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl crate::batch::PodField for EntityId {}
+
 /// A preflighted dynamic query and resource contract, without any data pointers.
 pub struct DynamicBatch {
     payload: Vec<u8>,
