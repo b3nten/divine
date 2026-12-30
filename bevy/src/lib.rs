@@ -3,6 +3,8 @@
 //! Each nonempty, matching table gets a single synchronous batch call. The
 //! normal Bevy query owns all access and change detection; the adapter never
 //! stores a world pointer or mirrors an entity or component.
+extern crate self as rust_cs_bevy;
+
 mod dynamic;
 mod events;
 mod input;
@@ -19,6 +21,47 @@ pub use events::{ScriptEvent, ScriptEvents};
 pub use messages::{ScriptMessage, ScriptMessages};
 pub use native::DynamicBuilder;
 use rust_cs::{CSharp, CSharpPod, Error};
+/// Map public fields or methods of a dependency's component to a local POD view.
+///
+/// ```
+/// use rust_cs_bevy::{bridge_component, DynamicPlugin};
+/// use bevy_transform::components::Transform;
+/// bridge_component! {
+///     Transform as Position {
+///         x: f32 = translation.x,
+///         y: f32 = translation.y,
+///     }, create: |p| Transform::from_xyz(p.x, p.y, 0.)
+/// }
+/// let mut builder = DynamicPlugin::builder(rust_cs::CSharp::new());
+/// Position::register(&mut builder).unwrap();
+/// ```
+///
+/// Rust type-checks every field path against the source component.
+///
+/// ```compile_fail
+/// use rust_cs_bevy::bridge_component;
+/// bridge_component! {
+///     bevy_transform::components::Transform as Position {
+///         x: f32 = translation.missing,
+///     }
+/// }
+/// ```
+pub use rust_cs_derive::bridge_component;
+
+/// Generate a view of a Bevy resource. Omit all setters for read-only access.
+///
+/// ```
+/// use rust_cs_bevy::{bridge_resource, DynamicPlugin};
+/// use bevy_time::{Time, Virtual};
+/// bridge_resource! {
+///     Time<Virtual> as Clock {
+///         elapsed: f32 { get: |t| t.elapsed_secs() }
+///     }
+/// }
+/// let mut builder = DynamicPlugin::builder(rust_cs::CSharp::new());
+/// Clock::register(&mut builder).unwrap();
+/// ```
+pub use rust_cs_derive::bridge_resource;
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};
 
 /// Non-fixed script step in seconds. Defaults to 60 Hz. FixedUpdate uses Bevy fixed time.

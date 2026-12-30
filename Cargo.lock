@@ -3359,6 +3359,7 @@ dependencies = [
  "bevy_transform",
  "bevy_window",
  "rust-cs",
+ "rust-cs-derive",
  "tempfile",
 ]
 

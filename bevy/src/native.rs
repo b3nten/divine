@@ -12,12 +12,12 @@ use bevy_transform::components::Transform as BevyTransform;
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{alloc::Layout, any::TypeId, collections::BTreeMap, path::Path, sync::Arc};
 
-#[repr(C)]
-#[derive(Clone, Copy, CSharpPod)]
-struct Transform {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
+crate::bridge_component! {
+    BevyTransform as Transform {
+        x: f32 = translation.x,
+        y: f32 = translation.y,
+        z: f32 = translation.z,
+    }, create: |view| BevyTransform::from_xyz(view.x, view.y, view.z)
 }
 
 // One reusable, typed buffer per projected query term. The vtable dispatch
@@ -179,14 +179,7 @@ impl DynamicBuilder {
 
     /// Expose local translation, preserving rotation and scale on updates.
     pub fn register_transform(&mut self) -> Result<(), Error> {
-        self.register_component_adapter_with_constructor::<BevyTransform, Transform>(
-            |value| {
-                let [x, y, z] = value.translation.to_array();
-                Transform { x, y, z }
-            },
-            |value, view| value.translation = [view.x, view.y, view.z].into(),
-            |view| BevyTransform::from_xyz(view.x, view.y, view.z),
-        )
+        Transform::register(self)
     }
 
     /// Share an existing Rust-owned, flat numeric resource in place.

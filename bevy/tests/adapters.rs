@@ -336,3 +336,85 @@ static class Game {
     assert_eq!((meter.value, meter.writes), (8., 1));
     assert!(app.world().resource::<ScriptReport>().errors[0].contains("stop"));
 }
+
+#[derive(Component)]
+struct External(bevy_math::Vec3, bool);
+
+rust_cs_bevy::bridge_component! {
+    External as PhysicsBody {
+        horizontal: f32 = 0.x,
+        sleeping: u32 {
+            get: |body| u32::from(body.1),
+            set: |body, flag| body.1 = flag != 0,
+        }
+    }
+}
+
+rust_cs_bevy::bridge_resource! {
+    Settings as ClockSettings {
+        step: f32,
+        doubled: f32 { get: |s| 2. * s.step }
+    }
+}
+
+rust_cs_bevy::bridge_resource! {
+    Settings as ReadonlyClock {
+        speed: f32 { get: |s| s.step }
+    }
+}
+
+rust_cs_bevy::bridge_component! {
+    pub Body as ReadonlyMotion {
+        velocity: f32 { get: |body| body.velocity }
+    }
+}
+
+#[test]
+fn generated_mappings_support_tuple_fields_methods_and_partial_write_back() {
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    PhysicsBody::register(&mut builder).unwrap();
+    ClockSettings::register(&mut builder).unwrap();
+    let source = r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    [System(Schedule.Update)]
+    static void Run(Query<Write<PhysicsBody>> q, ResMut<ClockSettings> settings) {
+        foreach (var batch in q.Batches()) {
+            var bodies = batch.Write<PhysicsBody>();
+            bodies[0].Horizontal += settings.Value.Doubled;
+            bodies[0].Sleeping = 1;
+            settings.Value.Step += 1;
+        }
+    }
+}"#;
+    let mut app = App::new();
+    app.insert_resource(Settings { step: 2. })
+        .add_plugins(load(builder, source).unwrap());
+    let id = app
+        .world_mut()
+        .spawn(External(bevy_math::Vec3::ONE, false))
+        .id();
+    app.update();
+    let report = app.world().resource::<ScriptReport>();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let body = app.world().get::<External>(id).unwrap();
+    assert_eq!(body.0.to_array(), [5., 1., 1.]);
+    assert!(body.1);
+    assert_eq!(app.world().resource::<Settings>().step, 3.);
+}
+
+#[test]
+fn getter_only_macros_reject_write_access() {
+    for (signature, expected) in [
+        ("ResMut<ReadonlyClock> s", "read-only resource"),
+        ("Query<Write<ReadonlyMotion>> q", "read-only component"),
+    ] {
+        let mut builder = DynamicPlugin::builder(CSharp::new());
+        ReadonlyMotion::register(&mut builder).unwrap();
+        ReadonlyClock::register(&mut builder).unwrap();
+        let source = format!(
+            "using RustCS; using RustCS.Ecs; static class Game {{ [System(Schedule.Update)] static void Run({signature}) {{}} }}"
+        );
+        let err = load(builder, &source).err().unwrap();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}

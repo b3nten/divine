@@ -1,5 +1,6 @@
 //! Derive macros for `rust_cs::CSharpType` and `rust_cs::CSharpPod`.
 
+mod bridge;
 mod objects;
 mod pod;
 
@@ -7,6 +8,26 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{Data, DeriveInput, Error, Fields, Result, spanned::Spanned};
+
+/// Define a numeric view of an external Bevy component. Call
+/// `View::register(&mut builder)?` before loading scripts.
+#[proc_macro]
+pub fn bridge_component(input: TokenStream) -> TokenStream {
+    syn::parse::<bridge::Bridge>(input)
+        .and_then(|bridge| bridge.expand(false))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Define a numeric view of an existing Bevy resource. Fields accept
+/// paths or getter/setter functions. A getter-only view is read-only.
+#[proc_macro]
+pub fn bridge_resource(input: TokenStream) -> TokenStream {
+    syn::parse::<bridge::Bridge>(input)
+        .and_then(|bridge| bridge.expand(true))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
 
 /// Name a Rust-owned type for use with `#[csharp]` and `ObjectStore`.
 #[proc_macro_derive(CSharpObject)]

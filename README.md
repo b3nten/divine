@@ -470,6 +470,64 @@ public static class Gameplay
 - `batch.Entity(i)` returns a generation-aware token, not a row index. It can be saved across frames within the same world. `Commands.Spawn(...)`, `Commands.Insert(entity, ...)`, `Commands.Remove<T>(entity)` and `Commands.Despawn(entity)` queue structural changes. Insert adds or replaces components. Only registered ECS types are accepted.
 - Commands flush in issue order **after all dynamic systems in that schedule invocation finish**, so no tables move while a script is borrowing them. A failing update discards the current invocation's queued commands but doesn't undo component writes. During flush stale handles are reported and skipped, not redirected to reused slots. Later valid commands still run. See the [mixed ECS contract](managed/mixed.md).
 
+### Bridging third-party Bevy types
+
+A dependency only needs to provide a Bevy component or resource with accessible fields or methods. Use `bridge_component!` and `bridge_resource!` to describe the parts C# should see. Neither macro requires reflection or changes to the dependency. Rust type-checks the paths and functions against the dependency when compiling the host.
+
+```sh
+cargo run -p rust-cs-bevy --example bridges
+cargo run -p rust-cs-bevy --example bridges -- --generate
+```
+
+The [Rust host](bevy/examples/bridges/main.rs) exposes part of Bevy's transform and virtual clock. The [C# script](bevy/examples/bridges/Game.cs) moves both a Rust-spawned entity and a C#-spawned entity and adjusts the real clock speed.
+
+```rust
+use bevy_time::{Time, Virtual};
+use bevy_transform::components::Transform;
+use rust_cs::CSharp;
+use rust_cs_bevy::{DynamicPlugin, bridge_component, bridge_resource};
+
+bridge_component! {
+    Transform as Position {
+        x: f32 = translation.x,
+        y: f32 = translation.y,
+    }, create: |p| Transform::from_xyz(p.x, p.y, 0.)
+}
+
+bridge_resource! {
+    Time<Virtual> as Clock {
+        elapsed: f32 { get: |t| t.elapsed_secs() }
+        speed: f32 {
+            get: |t| t.relative_speed(),
+            set: |t, speed| {
+                if speed.is_finite() && speed >= 0. {
+                    t.set_relative_speed(speed);
+                }
+            },
+        }
+    }
+}
+
+let mut builder = DynamicPlugin::builder(CSharp::new());
+Position::register(&mut builder)?;
+Clock::register(&mut builder)?;
+```
+
+Declare each bridge at module scope. Call its generated `register` function before `builder.load(...)` or `builder.generate_project(...)`. The host crate needs `rust-cs` and `rust-cs-bevy`. The generated structs live in the C# `RustCS` namespace and work with ordinary queries and resource parameters.
+
+| Declaration | Behavior |
+|---|---|
+| `speed: f32` | Read and write the same-named Rust field |
+| `x: f32 = translation.x` | Map a nested field |
+| `x: f32 = 0.x` | Map a field inside the first member of a tuple struct |
+| `speed: f32 { get: read, set: update }` | Call noncapturing getters and setters |
+| `elapsed: f32 { get: read }` | Include the value in the view and skip write-back for this field |
+| `, create: make_component` | Allow component spawn, insert and remove |
+
+If every field has only a getter, the builder rejects writable system access. In a mixed view, C# can assign a getter-only field in its temporary copy. That assignment does not persist in Bevy. The generated view follows `CSharpPod` rules, including the six numeric field types and no padding. An explicit mapping can convert richer data, for example a Rust boolean to a `u32` flag. Keep the original object's private state in Rust.
+
+The macros generate ordinary adapter registrations. Use the manual APIs below for more complex conversions.
+
 ### Native Bevy resources
 
 Use `builder.register_resource::<Settings>()?` to expose a mutable Rust `Resource + CSharpPod` directly. Rust supplies the resource through `app.insert_resource(...)` or a Bevy plugin. C# can use the generated type with `Res<Settings>` or `ResMut<Settings>`. A missing resource produces a `ScriptReport` error on use. `Commands.InsertResource` is reserved for script-defined resources.
