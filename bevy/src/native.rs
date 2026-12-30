@@ -117,6 +117,8 @@ pub(crate) type Install = Box<dyn FnOnce(&mut bevy_app::App, &rust_cs::SharedVal
 /// Configure the native types that a particular dynamic script may query.
 pub struct DynamicBuilder {
     pub(crate) host: CSharp,
+    #[cfg(feature = "assets")]
+    pub(crate) loaders: crate::assets::Loaders,
     pub(crate) installers: Vec<Install>,
     pub(crate) native: BTreeMap<String, Native>,
     pub(crate) resources: BTreeMap<String, Native>,
@@ -128,6 +130,8 @@ impl DynamicPlugin {
         host.enable_ecs();
         DynamicBuilder {
             host,
+            #[cfg(feature = "assets")]
+            loaders: Default::default(),
             installers: Vec::new(),
             native: BTreeMap::new(),
             resources: BTreeMap::new(),

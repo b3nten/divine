@@ -720,6 +720,22 @@ Commands.Spawn(new Avatar { Portrait = Host.Texture("pilot") });
 
 A missing name gives an empty handle (`.IsEmpty`). Read `rust_cs::AssetId` from the shared field and call `textures.resolve(id)` for an `Option<Handle<Image>>`. The registry keeps strong handles alive across script reloads. Use `builder.register_asset_loader::<A>(server, name)?` for named lookup, loading and readiness functions on another Bevy asset type with a registered loader. Rebinding a name updates existing references. Removing a name permanently invalidates its key. C# uses one opaque handle type for all assets. Rust checks the originating registry on resolution. Bevy manages loading and readiness.
 
+#### Loading, diagnostics and lifetime
+
+Every `register_asset_loader` exposes the same controls under `RustCS.Assets`. Graphics supplies the `Image` type and audio supplies `Sound`. Existing `Host.LoadImage` and `Host.LoadSound` calls share these registries.
+
+```cs
+var icons = Assets.Preload<Image>("pilot.png", "shield.png");
+var pilot = Assets.Load<Image>("pilot.png"); // Same key as icons[0]
+if (Assets.Status(pilot) == AssetStatus.Failed)
+    Host.Log(Assets.Error(pilot));
+```
+
+- Requests return immediately. Poll during updates. `Ready` includes dependencies, `Loading` covers pending requests, and `Failed` exposes Bevy's diagnostic through `Assets.Error(handle)`. The error string is empty otherwise. `External` means the registry has a handle without server load information. Empty and unregistered keys are `Invalid`.
+- `Assets.Reload(handle)` requests a reload by path, including retries after a failed load. A true result means the request was submitted. The previous status may remain visible while Bevy processes it.
+- `Assets.Release(handle)` removes a script-loaded binding and invalidates **all copies** of its key. Native sprites and audio players keep their own strong handles. Loading the name again returns a new key. Rust-inserted or rebound entries require removal from Rust.
+- Preload returns a managed array. Store individual handles in shared records. For custom loaders, pass the key from `Host.LoadX(path)` directly to the controls, or implement `IAsset` with a static `AssetHandle Load(string path)` for the generic helpers. Lookup-only registries created with `register_assets` do not participate.
+
 ### Enums
 
 C# components, resources, messages and events accept enums with any standard C# integer backing type, including `[System.Flags]` combinations.

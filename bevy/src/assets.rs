@@ -1,6 +1,9 @@
 //! Named access to Bevy handles from script records.
 use crate::DynamicBuilder;
-use bevy_asset::{Asset, Handle};
+use bevy_asset::{
+    Asset, AssetServer, DependencyLoadState, Handle, LoadState, RecursiveDependencyLoadState,
+    UntypedHandle,
+};
 use bevy_ecs::prelude::Resource;
 use rust_cs::{AssetId, Error};
 use std::{
@@ -11,12 +14,15 @@ use std::{
 struct Registry<A: Asset> {
     names: HashMap<String, AssetId>,
     handles: HashMap<AssetId, Handle<A>>,
+    // Only names first loaded by scripts can be released by scripts.
+    loaded: HashMap<AssetId, String>,
     keys: HashMap<bevy_asset::AssetId<A>, Vec<AssetId>>,
 }
 
 impl<A: Asset> Registry<A> {
     fn unbind(&mut self, id: AssetId) -> Option<Handle<A>> {
         let old = self.handles.remove(&id)?;
+        self.loaded.remove(&id);
         let keys = self.keys.get_mut(&old.id()).unwrap();
         keys.retain(|key| *key != id);
         if keys.is_empty() {
@@ -40,17 +46,24 @@ impl<A: Asset> Clone for ScriptAssets<A> {
 impl<A: Asset> ScriptAssets<A> {
     /// Bind a name to a Bevy handle. Rebinding preserves the script key.
     pub fn insert(&self, name: impl Into<String>, handle: Handle<A>) -> Result<AssetId, Error> {
-        let name = name.into();
+        self.bind(name.into(), handle, false)
+    }
+
+    fn bind(&self, name: String, handle: Handle<A>, script: bool) -> Result<AssetId, Error> {
         let mut store = self.0.write().unwrap();
         let id = match store.names.get(&name) {
+            Some(id) if script => return Ok(*id),
             Some(id) => *id,
             None => {
                 let id = AssetId::allocate()?;
-                store.names.insert(name, id);
+                store.names.insert(name.clone(), id);
                 id
             }
         };
         store.unbind(id);
+        if script {
+            store.loaded.insert(id, name);
+        }
         store.keys.entry(handle.id()).or_default().push(id);
         store.handles.insert(id, handle);
         Ok(id)
@@ -85,7 +98,136 @@ impl<A: Asset> ScriptAssets<A> {
     }
 }
 
+// A script key is globally unique across typed registries. Keep the server
+// paired with its registry even when a builder has multiple loaders.
+trait RegistryAccess: Send + Sync {
+    fn handle(&self, id: AssetId) -> Option<UntypedHandle>;
+    fn release(&self, id: AssetId) -> bool;
+}
+
+impl<A: Asset> RegistryAccess for ScriptAssets<A> {
+    fn handle(&self, id: AssetId) -> Option<UntypedHandle> {
+        self.resolve(id).map(Handle::untyped)
+    }
+
+    fn release(&self, id: AssetId) -> bool {
+        let mut store = self.0.write().unwrap();
+        let Some(name) = store.loaded.remove(&id) else {
+            return false;
+        };
+        store.names.remove(&name);
+        store.unbind(id);
+        true
+    }
+}
+
+struct Loader {
+    server: AssetServer,
+    assets: Box<dyn RegistryAccess>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Loaders(Arc<RwLock<Vec<Loader>>>);
+
+// Values match AssetStatus in Assets.cs.
+enum Status {
+    Invalid = 0,
+    Loading = 1,
+    Ready = 2,
+    Failed = 3,
+    External = 4,
+}
+
+impl Loaders {
+    fn with_handle<R>(
+        &self,
+        id: AssetId,
+        f: impl FnOnce(&AssetServer, UntypedHandle) -> R,
+    ) -> Option<R> {
+        let loaders = self.0.read().unwrap();
+        for loader in loaders.iter() {
+            if let Some(handle) = loader.assets.handle(id) {
+                return Some(f(&loader.server, handle));
+            }
+        }
+        None
+    }
+
+    fn status(&self, id: AssetId) -> (Status, Option<Arc<bevy_asset::AssetLoadError>>) {
+        self.with_handle(id, |server, handle| {
+            match server.get_load_states(handle.id()) {
+                None => (Status::External, None),
+                Some(
+                    (LoadState::Failed(e), _, _)
+                    | (_, DependencyLoadState::Failed(e), _)
+                    | (_, _, RecursiveDependencyLoadState::Failed(e)),
+                ) => (Status::Failed, Some(e)),
+                Some((
+                    LoadState::Loaded,
+                    DependencyLoadState::Loaded,
+                    RecursiveDependencyLoadState::Loaded,
+                )) => (Status::Ready, None),
+                Some(_) => (Status::Loading, None),
+            }
+        })
+        .unwrap_or((Status::Invalid, None))
+    }
+}
+
 impl DynamicBuilder {
+    fn register_loader_controls(
+        &mut self,
+        server: AssetServer,
+        assets: impl RegistryAccess + 'static,
+    ) -> Result<(), Error> {
+        let mut loaders = self.loaders.0.write().unwrap();
+        if loaders.is_empty() {
+            let lookup = self.loaders.clone();
+            self.host
+                .register_function("asset_status", move |id: AssetId| {
+                    lookup.status(id).0 as i32
+                })?;
+            let lookup = self.loaders.clone();
+            self.host
+                .register_function("asset_error", move |id: AssetId| {
+                    lookup
+                        .status(id)
+                        .1
+                        .map(|e| e.to_string())
+                        .unwrap_or_default()
+                })?;
+            let lookup = self.loaders.clone();
+            self.host
+                .register_function("reload_asset", move |id: AssetId| {
+                    lookup
+                        .with_handle(id, |server, handle| {
+                            let Some(path) = handle.path() else {
+                                return false;
+                            };
+                            server.reload(path.clone());
+                            true
+                        })
+                        .unwrap_or(false)
+                })?;
+            let lookup = self.loaders.clone();
+            self.host
+                .register_function("release_asset", move |id: AssetId| {
+                    lookup
+                        .0
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .any(|loader| loader.assets.release(id))
+                })?;
+            self.host.add_binding_source(include_str!("Assets.cs"));
+        }
+        loaders.push(Loader {
+            server,
+            assets: Box::new(assets),
+        });
+        Ok(())
+    }
+
     /// Add named lookup, asynchronous load and readiness functions for an asset type.
     /// For example, "sound" generates Host.Sound, Host.LoadSound and Host.SoundReady.
     pub fn register_asset_loader<A: Asset>(
@@ -108,8 +250,9 @@ impl DynamicBuilder {
                     return AssetId::default();
                 };
                 let handle = loader.load::<A>(path.into_owned());
-                cache.insert(name, handle).unwrap_or_default()
+                cache.bind(name, handle, true).unwrap_or_default()
             })?;
+        self.register_loader_controls(server.clone(), assets.clone())?;
         let server = server.clone();
         let cache = assets.clone();
         self.host
@@ -127,6 +270,7 @@ impl DynamicBuilder {
         let assets = ScriptAssets(Arc::new(RwLock::new(Registry {
             names: HashMap::new(),
             handles: HashMap::new(),
+            loaded: HashMap::new(),
             keys: HashMap::new(),
         })));
         let lookup = assets.clone();

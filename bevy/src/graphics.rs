@@ -145,6 +145,7 @@ impl DynamicBuilder {
         )?;
 
         let images = self.register_asset_loader::<Image>(server, "image")?;
+        self.host.add_binding_source(include_str!("Graphics.cs"));
         let read = images.clone();
         let write = images.clone();
         let create = images.clone();

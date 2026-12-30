@@ -125,3 +125,94 @@ static class Game {
         assert!(err.to_string().contains("read-only"), "{err}");
     }
 }
+
+#[test]
+fn script_loads_retry_failures_and_release_only_script_owned_names() {
+    use bevy::image::{CompressedImageFormats, ImageLoader};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = include_bytes!("../examples/sprites/assets/spark.png");
+    fs::write(dir.path().join("ok.png"), png).unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin {
+            file_path: dir.path().to_str().unwrap().to_owned(),
+            ..default()
+        },
+        ImagePlugin::default(),
+    ))
+    .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE));
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    let server = app.world().resource::<AssetServer>();
+    let images = builder.register_graphics(server).unwrap();
+    // Ensure a second loader shares control functions and retains typed keys.
+    builder
+        .register_asset_loader::<Image>(server, "icon")
+        .unwrap();
+    images.insert("external", Handle::default()).unwrap();
+    fs::write(dir.path().join("Game.cs"), r#"using RustCS; using RustCS.Ecs;
+static class Game {
+    static AssetHandle ok, missing, icon;
+    static int step;
+    static void Check(bool ok) { if (!ok) throw new System.Exception("asset check failed"); }
+    [System(Schedule.Startup)] static void Start() {
+        var files = Assets.Preload<Image>("ok.png", "missing.png", "ok.png");
+        ok = files[0]; missing = files[1]; icon = Host.LoadIcon("ok.png");
+        Check(files.Length == 3 && files[2] == ok && ok != icon && !ok.IsEmpty);
+        Check(Assets.Status(default) == AssetStatus.Invalid && !Assets.Reload(default));
+        var external = Assets.Load<Image>("external");
+        Check(Assets.Status(external) == AssetStatus.External && !Assets.Release(external));
+        Check(!Assets.Reload(external) && !Assets.Release(Host.LoadImage("")));
+    }
+    [System(Schedule.Update)] static void Update() {
+        if (step == 0) {
+            if (Assets.Status(ok) != AssetStatus.Ready || Assets.Status(missing) != AssetStatus.Failed) return;
+            Check(Assets.Error(missing).Contains("missing.png") && Assets.Error(ok) == "");
+            Check(Assets.Status(icon) == AssetStatus.Ready && Host.ImageReady(ok));
+            Host.Log("failed");
+            step++;
+        } else if (step == 1) {
+            Check(Assets.Reload(missing));
+            step++;
+        } else if (step == 2 && Assets.Status(missing) == AssetStatus.Ready) {
+            Check(Assets.Error(missing) == "" && missing == Host.LoadImage("missing.png"));
+            Check(Assets.Release(ok) && !Assets.Release(ok) && !Assets.Reload(ok));
+            Check(Assets.Status(ok) == AssetStatus.Invalid && Host.Image("ok.png").IsEmpty);
+            Check(Assets.Status(icon) == AssetStatus.Ready && Assets.Release(icon));
+            Check(Assets.Load<Image>("ok.png") != ok && !Assets.Release(missing));
+            Host.Log("recovered");
+            step++;
+        }
+    }
+}"#).unwrap();
+    // SAFETY: the systems retain only opaque asset keys.
+    let plugin = unsafe { builder.load(dir.path()) }.unwrap();
+    app.add_plugins(plugin);
+    let ok = images.lookup("ok.png").unwrap();
+    let missing = images.lookup("missing.png").unwrap();
+    let native = images.resolve(missing).unwrap();
+    let start = Instant::now();
+    loop {
+        app.update();
+        let report = app.world().resource::<ScriptReport>();
+        assert!(report.errors.is_empty(), "{report:?}");
+        if report.logs == ["failed"] {
+            fs::write(dir.path().join("missing.png"), png).unwrap();
+            // Rust rebinding an existing name takes ownership of the key.
+            assert_eq!(
+                images.insert("missing.png", native.clone()).unwrap(),
+                missing
+            );
+        }
+        if report.logs == ["recovered"] {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{report:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(images.resolve(missing), Some(native));
+    assert!(images.resolve(ok).is_none());
+    assert_ne!(images.lookup("ok.png").unwrap(), ok);
+}

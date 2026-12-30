@@ -2,6 +2,11 @@ namespace RustCS
 {
     using RustCS.Ecs;
 
+    public readonly struct Sound : IAsset
+    {
+        public static AssetHandle Load(string path) => Host.LoadSound(path);
+    }
+
     public static class Audio
     {
         /// Build a dedicated playback entity. One-shots despawn on completion.
