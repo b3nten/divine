@@ -23,7 +23,7 @@ fn main() -> Result<(), rust_cs::Error> {
 }
 ```
 
-A script is an ordinary synchronous C# program. `using RustCS;` exposes two host calls:
+A script is an ordinary synchronous C# program. `using RustCS;` exposes `Host.Log`, `Host.OnUpdate`, `Host.Export`, and functions registered by your Rust application:
 
 ```csharp
 using RustCS;
@@ -33,10 +33,45 @@ Host.Log("Loaded!");
 Host.OnUpdate(dt => Host.Log($"frame {++frames}: {dt} seconds"));
 ```
 
-- A file is compiled alone. A directory becomes one assembly with one entry point: put top-level statements in one file and helpers in any number of others. Discovery is recursive and sorted, skipping `bin`, `obj`, `.git` and symlinks inside the tree. No project evaluation, implicit usings or NuGet restore.
+- A file is compiled alone. A directory becomes one assembly with one entry point: put top-level statements in one file and helpers in any number of others. Discovery is recursive and sorted, skipping `bin`, `obj`, `.git`, `.rust-cs` and symlinks inside the tree. No project evaluation, implicit usings or NuGet restore.
 - Register synchronous update callbacks during startup. `Host.Log` sends UTF-8 text back to Rust during a host call; `logs()` holds just the latest successful call's output. `Console.WriteLine` goes straight to stdout.
 - Call `gameplay.reload()` at a frame boundary to recompile. If compilation or startup fails the original callbacks and state stay live. A successful reload starts fresh; external effects such as file writes are not rolled back. No automatic file watching or state migration yet.
 - All instances share one runtime. Calls are serialized, including compilation. Dropping a plugin requests unload of its collectible assembly context. Unload is cooperative: background work and external references can keep an old context alive.
+
+## Calling in both directions
+
+Run `cargo run --example interop` to try the [Rust host](examples/interop.rs) and [C# combat script](examples/combat/Game.cs). Each hit starts in Rust, calls game logic in C#, asks Rust for an armor bonus, then returns the new health to Rust.
+
+```rust
+let mut cs = rust_cs::CSharp::new();
+cs.register_function("armor_bonus", |level: i32| level * 2)?;
+cs.register_function("announce", |text: String| println!("{text}"))?;
+let mut game = cs.load("examples/combat")?;
+let health = game.call::<i32>("take_hit", (12,))?;
+assert_eq!(health, 92);
+```
+
+```csharp
+using RustCS;
+
+int health = 100;
+Host.Export("take_hit", (int damage) => {
+    health -= System.Math.Max(0, damage - Host.ArmorBonus(2));
+    Host.Announce($"Health: {health}");
+    return health;
+});
+```
+
+- Register Rust `Fn` closures (`Send + Sync + 'static`) before loading. ASCII `snake_case` names become typed `Host.PascalCase` methods. Duplicate, invalid and reserved names fail at registration. `cs.bindings()` shows the generated runtime source.
+- Register C# exports during startup. Names are case-sensitive and used exactly as given. Pass Rust arguments as tuples: `()`, `(value,)`, `(a, b)`, etc. Use `call::<()>` for `void`. Both sides check the full signature before executing a callback. Normal managed exceptions and unwinding Rust callback panics become call errors. This does not protect against process termination, panic-abort, or native failures.
+- Zero to four arguments: `bool`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, owned `String` correspond to `bool`, `int`, `uint`, `long`, `ulong`, `float`, `double`, non-null `string`. No implicit conversions, async handlers or `ref`/`out` parameters.
+- Loads snapshot the registration table. Reload uses the same snapshot and replaces script exports on success. Captured host state is shared across loads through the same closures. Calls are synchronous; do not wait on a second call into C# from a host callback.
+
+## Optional editor setup
+
+`cargo run -- --generate examples/gameplay` generates `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` for the built-in host. For custom functions, **generate from the application's registry** after registration: `cs.generate_project("scripts")?`. Try `cargo run --example interop -- --generate` for the combat project's full API.
+
+Open the generated project with a .NET 10 capable editor and regenerate when registrations change. Stubs are for completion and type checking only, not execution. Neither file is read by the runtime, and you can delete them at any time. No project generation is needed to compile and run scripts.
 
 ## Build and distribution
 
@@ -60,5 +95,7 @@ For an embedded app, ship the same `rust-cs-bundle/` next to **your** executable
 ## Design boundary
 
 `src/host.rs` loads the private `hostfxr` library directly. [The bridge ABI](managed/ABI.md) uses integers, borrowed bytes and a synchronous logging callback. `managed/Bridge.cs` compiles in memory with Roslyn, emits debug symbols for script stack traces, and binds each plugin to the shared `Host` API. There is no `dotnet` subprocess during gameplay.
+
+The current bridge discovers delegate signatures via reflection and boxes and serializes scalar arguments. This interface is intended for control calls; a future Bevy adapter should batch data rather than dispatch once per entity.
 
 A future AOT build would compile trusted game source ahead of time and generate entry points for startup and update instead of loading source and discovering entry points via reflection. The callback model can be shared; runtime compilation and collectible reload are desktop features. AOT, Bevy bindings and managed DLL input are not implemented here.
