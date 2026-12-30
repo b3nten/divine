@@ -3,11 +3,14 @@
 //! Each nonempty, matching table gets a single synchronous batch call. The
 //! normal Bevy query owns all access and change detection; the adapter never
 //! stores a world pointer or mirrors an entity or component.
+mod dynamic;
+mod manifest;
 use bevy_app::{App, First, Plugin, Update};
 use bevy_ecs::{
     component::{Mutable, StorageType},
     prelude::*,
 };
+pub use dynamic::{DynamicPlugin, ScriptComponents};
 use rust_cs::{CSharp, CSharpPod, Error};
 use std::{any::TypeId, marker::PhantomData, path::Path, sync::Mutex, time::Duration};
 
@@ -38,6 +41,15 @@ pub struct ScriptReport {
 
 #[derive(Resource)]
 struct Installed;
+
+fn install_resources(app: &mut App) {
+    if !app.world().contains_resource::<Installed>() {
+        app.insert_resource(Installed)
+            .init_resource::<ScriptDelta>()
+            .init_resource::<ScriptReport>()
+            .add_systems(First, begin_frame);
+    }
+}
 
 fn begin_frame(mut report: ResMut<ScriptReport>) {
     report.rows = 0;
@@ -134,12 +146,7 @@ where
             .unwrap()
             .take()
             .expect("script already installed");
-        if !app.world().contains_resource::<Installed>() {
-            app.insert_resource(Installed)
-                .init_resource::<ScriptDelta>()
-                .init_resource::<ScriptReport>()
-                .add_systems(First, begin_frame);
-        }
+        install_resources(app);
         let system = move |mut query: Query<(&mut W, &R)>,
                            delta: Res<ScriptDelta>,
                            mut report: ResMut<ScriptReport>| {
