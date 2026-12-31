@@ -1,0 +1,61 @@
+[package]
+name = "rust-cs-bevy"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Optional windowed demo and Bevy clock integration.
+graphics = ["dep:bevy", "assets"]
+graphics3d = [
+    "graphics", "bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/gltf_animation", "bevy/bevy_mikktspace", "bevy/jpeg",
+    "bevy/reflect_auto_register", "bevy/tonemapping_luts", "bevy/zstd_rust",
+]
+ui = ["graphics", "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_ui_widgets", "bevy/bevy_picking", "bevy/ui_picking", "bevy/default_font"]
+assets = ["dep:bevy_asset"]
+audio = ["assets", "dep:bevy_audio", "bevy?/bevy_audio", "dep:rodio"]
+
+[dependencies]
+bevy_audio = { version = "0.20", optional = true, default-features = false, features = ["wav", "symphonia-vorbis"] }
+rodio = { version = "0.22", optional = true, default-features = false }
+bevy_asset = { version = "0.20", default-features = false, optional = true }
+bevy = { version = "0.20", optional = true, default-features = false, features = [
+    "std", "async_executor", "bevy_asset", "bevy_color", "bevy_window", "bevy_winit",
+    "bevy_camera", "bevy_render", "bevy_core_pipeline", "bevy_sprite", "bevy_sprite_render",
+    "keyboard", "mouse", "bevy_gilrs", "x11", "png",
+] }
+rust-cs = { path = ".." }
+rust-cs-derive = { path = "../derive" }
+bevy_app = { version = "0.20", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
+bevy_input = { version = "0.20", default-features = false, features = ["std", "keyboard", "mouse", "gamepad"] }
+bevy_window = { version = "0.20", default-features = false, features = ["std"] }
+bevy_time = { version = "0.20", default-features = false, features = ["std"] }
+bevy_transform = { version = "0.20", default-features = false, features = ["std", "bevy-support"] }
+
+[dev-dependencies]
+bevy_math = { version = "0.20", default-features = false, features = ["std"] }
+tempfile = "3"
+
+[[bench]]
+name = "movement"
+harness = false
+
+[[example]]
+name = "sprites"
+path = "examples/sprites/main.rs"
+required-features = ["graphics"]
+
+[[example]]
+name = "menu"
+path = "examples/menu/main.rs"
+required-features = ["ui"]
+
+[[example]]
+name = "sound"
+path = "examples/sound/main.rs"
+required-features = ["audio"]
+
+[[example]]
+name = "fly"
+path = "examples/fly/main.rs"
+required-features = ["graphics3d"]

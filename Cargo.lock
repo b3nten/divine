@@ -689,6 +689,7 @@ dependencies = [
  "bedtime-notes",
  "bedtime-persistence",
  "bedtime-schedules",
+ "bedtime-scripting",
  "bedtime-search",
  "bedtime-sqlite",
  "bedtime-table",
@@ -1014,6 +1015,15 @@ dependencies = [
  "indexmap 2.14.2",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "bedtime-scripting"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "rust-cs",
+ "rust-cs-bevy",
 ]
 
 [[package]]
@@ -2992,6 +3002,7 @@ dependencies = [
  "async-trait",
  "celeste-core",
  "futures-util",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7856,6 +7867,38 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "rust-cs"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "rust-cs-derive",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "rust-cs-bevy"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_input",
+ "bevy_time",
+ "bevy_transform",
+ "bevy_window",
+ "rust-cs",
+ "rust-cs-derive",
+]
+
+[[package]]
+name = "rust-cs-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

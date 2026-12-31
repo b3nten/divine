@@ -15,7 +15,7 @@
 //! - Plugins, a feature each: [`file_explorer`], [`code`], [`terminal`],
 //!   [`audio`], [`cat`], [`datatree`], [`diagram`], [`font`], [`frame_rate`],
 //!   [`git`], [`hex`], [`http_client`], [`image`], [`markdown`], [`mascots`],
-//!   [`model`], [`notes`], [`schedules`], [`search`], [`sqlite`], [`table`],
+//!   [`model`], [`notes`], [`schedules`], [`scripting`], [`search`], [`sqlite`], [`table`],
 //!   [`video`], [`web`].
 //! - [`automation`]: scripts driving the app, with the `automation` feature.
 pub use bedtime_automation as automation;
@@ -63,6 +63,8 @@ pub use bedtime_notes as notes;
 pub use bedtime_persistence as persistence;
 #[cfg(feature = "schedules")]
 pub use bedtime_schedules as schedules;
+#[cfg(feature = "scripting")]
+pub use bedtime_scripting as scripting;
 #[cfg(feature = "search")]
 pub use bedtime_search as search;
 #[cfg(feature = "sqlite")]

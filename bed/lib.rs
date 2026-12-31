@@ -54,6 +54,7 @@ impl PluginGroup for BedPlugins {
             // their plugins add them.
             .add(workbench::BedWorkbenchPlugin)
             .add(workspace::BedWorkspacesPlugin)
+            .add(bedtime::scripting::ScriptingPlugin)
             .add(visuals::VisualsPlugin)
             // The file tree, the editor, and the viewers.
             .add(bedtime::file_explorer::FileExplorerPlugin)

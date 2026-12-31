@@ -1,0 +1,12 @@
+[package]
+name = "bedtime-scripting"
+version.workspace = true
+edition = "2024"
+publish = false
+license.workspace = true
+description = "Trusted C# modules for bedtime applications"
+
+[dependencies]
+bevy = { workspace = true, features = ["std"] }
+rust-cs = { path = "../../rust-cs" }
+rust-cs-bevy = { path = "../../rust-cs/bevy" }

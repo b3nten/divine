@@ -46,6 +46,9 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/bEd.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/bed"
+bundle=$("$binary" --print-csharp-bundle)
+test -f "$bundle/managed/RustCS.Bridge.dll" || { echo 'Missing C# bundle. Rebuild bed.' >&2; exit 1; }
+ditto "$bundle" "$app/Contents/Resources/rust-cs-bundle"
 
 # Notices: bEd's license, then every dependency's and embedded asset's.
 cp LICENSE "$app/Contents/Resources/"

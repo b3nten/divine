@@ -53,6 +53,8 @@ image = ["dep:bedtime-image", "workbench", "filesystem"]
 markdown = ["dep:bedtime-markdown", "code"]
 # Bed and Ducky.
 mascots = ["dep:bedtime-mascots", "workbench"]
+# Trusted C# modules and scenes.
+scripting = ["dep:bedtime-scripting"]
 # 3D model files.
 model = ["dep:bedtime-model", "workbench", "filesystem"]
 # Notes kept with the workspace.
@@ -101,6 +103,7 @@ bedtime-http-client = { workspace = true, optional = true }
 bedtime-image = { workspace = true, optional = true }
 bedtime-markdown = { workspace = true, optional = true }
 bedtime-mascots = { workspace = true, optional = true }
+bedtime-scripting = { workspace = true, optional = true }
 bedtime-model = { workspace = true, optional = true }
 bedtime-notes = { workspace = true, optional = true }
 bedtime-schedules = { workspace = true, optional = true }
