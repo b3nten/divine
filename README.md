@@ -24,6 +24,10 @@ bEd is a next-gen IDE built with [Bevy](https://bevy.org/). it brings code editi
 
 ![screenshot of bed](src/bed/assets/screenshot_03.png)
 
+## C# backdrops
+
+Choose **Settings → Window → Backdrop → Rover (C# · full access)** for a working 3D example. Copy the `Rover` folder under `~/.config/bed/backdrops/` to make your own scene. [Writing a backdrop](bedtime/crates/bedtime-scripting/README.md) covers installation, the scene API and reloading. Only install C# you trust. It runs with the editor's permissions.
+
 ## installation
 
 ### prerequisites
@@ -31,6 +35,8 @@ bEd is a next-gen IDE built with [Bevy](https://bevy.org/). it brings code editi
 - a Mac with Apple silicon
 - a current stable [Rust toolchain](https://www.rust-lang.org/tools/install)
 - Python 3 for packaging the macOS app
+
+The first editor build fetches a pinned .NET runtime and Roslyn compiler. No system .NET SDK is required. For offline builds, set `RUST_CS_ARCHIVES` to a directory containing the [verified archives](bedtime/rust-cs/README.md).
 
 language servers are separate tools installed on your os. install the ones you need and make their executables available on `PATH`, or set their paths in the **Language Servers** panel. git features use the installed `git` executable.
 

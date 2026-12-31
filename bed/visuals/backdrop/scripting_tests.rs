@@ -161,3 +161,94 @@ fn invalid_setup_and_partial_updates_cannot_mutate_the_host() {
     assert_eq!(world.get::<Transform>(camera), Some(&before));
     world.despawn(root);
 }
+
+#[test]
+fn selection_reloads_preserves_good_revisions_and_returns_to_shaders() {
+    use super::{Backdrops, RESCAN, read, scene::SceneImage, scripted, show};
+    use bedtime::ui::{SurfaceBackdrop, Theme, layouts::LayoutSurface};
+    use bedtime::workbench::Notifications;
+    let mut app = app();
+    let folder = Fixture::new();
+    scripted::seed(&folder.0).unwrap();
+    let main = folder.0.join("Rover/Main.cs");
+    let source = "using Bedtime; using System.Numerics; Scene.Box(Vector3.One, Vector3.One);";
+    fs::write(&main, source).unwrap();
+    scripted::seed(&folder.0).unwrap();
+    assert_eq!(fs::read_to_string(&main).unwrap(), source);
+    assert_eq!(
+        scripted::installed(&folder.0),
+        vec![("Rover".to_string(), main.clone())]
+    );
+    app.insert_resource(Backdrops {
+        folder: Some(folder.0.clone()),
+        ..default()
+    });
+    app.add_systems(Update, (read, scripted::update, show).chain());
+    let surface = app
+        .world_mut()
+        .spawn((LayoutSurface::default(), Theme::default()))
+        .id();
+    app.update();
+    assert!(!app.world().contains_resource::<SceneImage>());
+    app.world_mut().resource_mut::<Backdrops>().chosen = "script:Rover".into();
+    app.update();
+    let image = app.world().resource::<SceneImage>().0.clone();
+    assert_eq!(
+        app.world().get::<SurfaceBackdrop>(surface),
+        Some(&SurfaceBackdrop::Target(image.clone()))
+    );
+    let root = app
+        .world_mut()
+        .query_filtered::<Entity, With<ScriptScene>>()
+        .single(app.world())
+        .unwrap();
+
+    for broken in ["not valid C#", "Bedtime.Scene.Model(\"missing.glb\");"] {
+        fs::write(&main, broken).unwrap();
+        std::thread::sleep(RESCAN);
+        app.update();
+        assert!(app.world().get::<ScriptScene>(root).is_some());
+        assert_eq!(app.world().resource::<SceneImage>().0, image);
+    }
+    assert_eq!(app.world().resource::<Notifications>().iter().count(), 2);
+    fs::write(&main, format!("{source} // fixed")).unwrap();
+    std::thread::sleep(RESCAN);
+    app.update();
+    assert!(app.world().get_entity(root).is_err());
+    assert_eq!(app.world().resource::<SceneImage>().0, image);
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<Camera>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+
+    fs::write(folder.0.join("sample.wgsl"), "// sample").unwrap();
+    app.world_mut().resource_mut::<Backdrops>().chosen = "sample".into();
+    app.update();
+    assert!(!app.world().contains_resource::<SceneImage>());
+    assert!(
+        matches!(app.world().get::<SurfaceBackdrop>(surface), Some(SurfaceBackdrop::Shader { source, .. }) if source == "// sample")
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<ScriptScene>>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_ignores_links_and_folders_without_main() {
+    use std::os::unix::fs::symlink;
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("Empty")).unwrap();
+    fs::create_dir(dir.0.join("Link")).unwrap();
+    fs::write(dir.0.join("other.cs"), "").unwrap();
+    symlink("../other.cs", dir.0.join("Link/Main.cs")).unwrap();
+    symlink("Link", dir.0.join("Alias")).unwrap();
+    assert!(super::scripted::installed(&dir.0).is_empty());
+}

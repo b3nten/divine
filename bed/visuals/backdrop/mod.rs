@@ -1,10 +1,11 @@
 //! The window's backdrop: a fragment shader shown in place of the theme's
 //! background colour. Each `<name>.wgsl` in the config folder's `backdrops`
 //! is one, chosen in Settings; an edited file shows as it is saved. Or a 3D
-//! scene of bEd's own (`flyover`, `internals`; what they share is in `scene`).
+//! scene, including trusted C# installations under `backdrops/<name>/Main.cs`.
 mod flyover;
 mod internals;
 pub mod scene;
+mod scripted;
 #[cfg(test)]
 mod scripting_tests;
 
@@ -40,7 +41,8 @@ const NONE: &str = "None";
 settings! {
     "Window" {
         /// A backdrop's name: a file in the backdrops folder, without `.wgsl`,
-        /// or a scene's (`scene:flyover`). Empty is none.
+        /// or a scene (`scene:flyover` or `script:Rover`). Empty is none.
+        /// Only choose trusted C# scenes. They run with your full permissions.
         pub Backdrop: String {
             default: String::new(),
             key: "appearance.backdrop",
@@ -69,7 +71,9 @@ impl Backdrops {
 
     /// The chosen backdrop's shader file, unless it is none or a scene.
     fn file(&self) -> Option<&str> {
-        Some(self.chosen.as_str()).filter(|name| !name.is_empty() && !name.starts_with("scene:"))
+        Some(self.chosen.as_str()).filter(|name| {
+            !name.is_empty() && !name.starts_with("scene:") && !name.starts_with(scripted::PREFIX)
+        })
     }
 
     fn names(&self) -> Vec<String> {
@@ -96,6 +100,7 @@ impl Plugin for BackdropPlugin {
             .and_then(|directory| directory.join("backdrops"));
         if let Some(folder) = &folder {
             let result = std::fs::create_dir_all(folder).and_then(|()| {
+                scripted::seed(folder)?;
                 SHIPPED.iter().try_for_each(|(name, source)| {
                     let path = folder.join(format!("{name}.wgsl"));
                     if path.exists() {
@@ -116,7 +121,15 @@ impl Plugin for BackdropPlugin {
         .register_setting::<Backdrop>()
         .add_systems(
             Update,
-            (read, flyover::update, internals::update, show, report).chain(),
+            (
+                read,
+                flyover::update,
+                internals::update,
+                scripted::update,
+                show,
+                report,
+            )
+                .chain(),
         );
     }
 }
@@ -127,7 +140,8 @@ fn backdrop_row(
     context: &bedtime::ui::UiContext<'_>,
     layer: bedtime::workbench::persistence::StoreId,
 ) {
-    let names = world.resource::<Backdrops>().names();
+    let installed = world.resource::<Backdrops>();
+    let names = installed.names();
     row::<Backdrop>(ui, world, context, layer, None, |ui, chosen| {
         let mut backdrops = vec![(String::new(), NONE.to_owned())];
         backdrops.extend(
@@ -135,6 +149,14 @@ fn backdrop_row(
                 .iter()
                 .map(|(name, label)| ((*name).to_owned(), (*label).to_owned())),
         );
+        if let Some(folder) = installed.folder.as_deref() {
+            backdrops.extend(scripted::installed(folder).into_iter().map(|(name, _)| {
+                (
+                    format!("{}{name}", scripted::PREFIX),
+                    format!("{name} (C# · full access)"),
+                )
+            }));
+        }
         backdrops.extend(names.into_iter().map(|name| (name.clone(), name)));
         // One that's gone still shows as what was chosen.
         if !backdrops.iter().any(|(name, _)| name == chosen) {
