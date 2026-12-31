@@ -6,7 +6,10 @@ edition = "2024"
 [features]
 # Optional windowed demo and Bevy clock integration.
 graphics = ["dep:bevy", "assets"]
-graphics3d = ["graphics", "bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/bevy_mikktspace", "bevy/jpeg", "bevy/reflect_auto_register", "bevy/tonemapping_luts", "bevy/zstd_rust"]
+graphics3d = [
+    "graphics", "bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/bevy_mikktspace", "bevy/jpeg",
+    "bevy/reflect_auto_register", "bevy/tonemapping_luts", "bevy/zstd_rust",
+]
 ui = ["graphics", "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_ui_widgets", "bevy/bevy_picking", "bevy/ui_picking", "bevy/default_font"]
 assets = ["dep:bevy_asset"]
 audio = ["assets", "dep:bevy_audio", "bevy?/bevy_audio", "dep:rodio"]
@@ -51,3 +54,8 @@ required-features = ["ui"]
 name = "sound"
 path = "examples/sound/main.rs"
 required-features = ["audio"]
+
+[[example]]
+name = "fly"
+path = "examples/fly/main.rs"
+required-features = ["graphics3d"]

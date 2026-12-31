@@ -214,6 +214,17 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 ### 3D graphics and cameras
 
+The [fly example](bevy/examples/fly/Game.cs) loads a textured six-wheel rover, builds a landing pad, places the lights and controls a perspective camera in C#. The original [rover.glb](bevy/examples/fly/assets/rover.glb) includes its own texture and needs no external files.
+
+```sh
+cargo run -p rust-cs-bevy --features graphics3d --example fly
+cargo run -p rust-cs-bevy --features graphics3d --example fly -- --watch
+cargo run -p rust-cs-bevy --features graphics3d --example fly -- --headless
+cargo run -p rust-cs-bevy --features graphics3d --example fly -- --generate
+```
+
+Use **WASD** to fly, **Q/E** to descend or ascend, **left Shift** to boost and **R** to reset. Hold the **right mouse button** and drag to look around, or use the arrow keys. Watch mode reloads compatible code and keeps the current camera pose. Restart for startup scene edits. Headless mode checks the imported meshes, embedded texture and camera controls with simulated input.
+
 Enable `rust-cs-bevy/graphics3d` and install Bevy's `DefaultPlugins`. Call `let assets = builder.register_graphics3d(app.world().resource::<AssetServer>())?;` once. It includes the 2D bindings, so omit separate calls to `register_graphics` and `register_transform`. The smaller 2D and translation-only registrations keep their existing layout.
 
 ```cs
