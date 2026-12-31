@@ -1,9 +1,7 @@
 //! The window's backdrop: a fragment shader shown in place of the theme's
 //! background colour. Each `<name>.wgsl` in the config folder's `backdrops`
 //! is one, chosen in Settings; an edited file shows as it is saved. Or a 3D
-//! scene, including trusted C# installations under `backdrops/<name>/Main.cs`.
-mod flyover;
-mod internals;
+//! scene: a trusted C# installation under `backdrops/<name>/Main.cs`.
 pub mod scene;
 mod scripted;
 #[cfg(test)]
@@ -27,11 +25,9 @@ use std::{
 /// The backdrops bEd ships: each is written to the folder when missing from it.
 const SHIPPED: &[(&str, &str)] = &[
     ("aurora", include_str!("shaders/aurora.wgsl")),
-    ("dots", include_str!("shaders/dots.wgsl")),
     ("flow", include_str!("shaders/flow.wgsl")),
     ("gradient", include_str!("shaders/gradient.wgsl")),
     ("grid", include_str!("shaders/grid.wgsl")),
-    ("starfield", include_str!("shaders/starfield.wgsl")),
 ];
 /// How often a moving backdrop redraws, per second.
 pub const FRAME_RATE: f32 = 30.0;
@@ -41,7 +37,7 @@ const NONE: &str = "None";
 settings! {
     "Window" {
         /// A backdrop's name: a file in the backdrops folder, without `.wgsl`,
-        /// or a scene (`scene:flyover` or `script:Rover`). Empty is none.
+        /// or a trusted C# scene (`script:<name>`). Empty is none.
         /// Only choose trusted C# scenes. They run with your full permissions.
         pub Backdrop: String {
             default: String::new(),
@@ -121,15 +117,7 @@ impl Plugin for BackdropPlugin {
         .register_setting::<Backdrop>()
         .add_systems(
             Update,
-            (
-                read,
-                flyover::update,
-                internals::update,
-                scripted::update,
-                show,
-                report,
-            )
-                .chain(),
+            (read, scripted::update, show, report).chain(),
         );
     }
 }
@@ -144,11 +132,6 @@ fn backdrop_row(
     let names = installed.names();
     row::<Backdrop>(ui, world, context, layer, None, |ui, chosen| {
         let mut backdrops = vec![(String::new(), NONE.to_owned())];
-        backdrops.extend(
-            scene::SCENES
-                .iter()
-                .map(|(name, label)| ((*name).to_owned(), (*label).to_owned())),
-        );
         if let Some(folder) = installed.folder.as_deref() {
             backdrops.extend(scripted::installed(folder).into_iter().map(|(name, _)| {
                 (

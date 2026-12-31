@@ -1,6 +1,10 @@
 //! The editor chooses a trusted installation. A workspace never supplies a source path.
 use super::{Backdrops, RESCAN, scene};
-use bedtime::{scripting::ScriptScene, ui::viewport_image, workbench::BedtimeWorldExt};
+use bedtime::{
+    scripting::{ScenePalette, ScriptScene},
+    ui::{Theme, theme::Rgba, viewport_image},
+    workbench::BedtimeWorldExt,
+};
 use bevy::prelude::*;
 use std::{
     fs,
@@ -9,20 +13,22 @@ use std::{
 };
 
 pub const PREFIX: &str = "script:";
+/// The scene seeded into a new backdrops folder.
+pub const SEEDED: &str = "Flyover";
 
 /// Only seed an entirely new directory. Never add executable code to a user's scene.
 pub fn seed(folder: &Path) -> std::io::Result<()> {
-    let rover = folder.join("Rover");
-    match fs::create_dir(&rover) {
+    let flyover = folder.join(SEEDED);
+    match fs::create_dir(&flyover) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
         Err(e) => return Err(e),
     }
-    fs::write(
-        rover.join("rover.glb"),
-        include_bytes!("../../../rust-cs/bevy/examples/fly/assets/rover.glb"),
-    )?;
-    fs::write(rover.join("Main.cs"), include_str!("Rover.cs"))
+    if let Err(e) = fs::write(flyover.join("Main.cs"), include_str!("Flyover.cs")) {
+        let _ = fs::remove_dir(&flyover);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Resolve through the installation list even for restored or hand-edited settings.
@@ -48,6 +54,18 @@ pub fn installed(folder: &Path) -> Vec<(String, PathBuf)> {
     scripts
 }
 
+/// The theme's colours as a C# scene sees them.
+fn palette(theme: &Theme) -> ScenePalette {
+    let rgb = |color: Rgba| [color[0], color[1], color[2]];
+    ScenePalette {
+        background: rgb(theme.palette.background),
+        panel: rgb(theme.palette.panel_background),
+        text: rgb(theme.palette.text),
+        muted: rgb(theme.palette.muted),
+        accent: rgb(theme.palette.accent),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     name: String,
@@ -57,6 +75,7 @@ pub(super) struct Selection {
     active: Option<Entity>,
     image: Handle<Image>,
     stopped: bool,
+    palette: Option<ScenePalette>,
 }
 
 impl Selection {
@@ -68,7 +87,7 @@ impl Selection {
         *self = Self::default();
     }
 
-    fn scan(&mut self, world: &mut World) -> Result<(), String> {
+    fn scan(&mut self, world: &mut World, palette: ScenePalette) -> Result<(), String> {
         if self.last_read.is_some_and(|at| at.elapsed() < RESCAN) {
             return Ok(());
         }
@@ -101,19 +120,19 @@ impl Selection {
             .insert(revision)
             .as_ref()
             .map_err(Clone::clone)?;
-        self.pending = Some(ScriptScene::load(world, path)?);
+        self.pending = Some(ScriptScene::load(world, path, palette)?);
         Ok(())
     }
 
-    fn tick(&mut self, world: &mut World, delta: f32, clear: Color) -> Result<(), String> {
+    fn tick(&mut self, world: &mut World, delta: f32, palette: ScenePalette) -> Result<(), String> {
         if let Some(root) = self.pending {
             let layer = scene::free_layer(world);
-            let ready = ScriptScene::start(world, root, self.image.clone(), layer, clear);
+            let ready = ScriptScene::start(world, root, self.image.clone(), layer, palette);
             if !matches!(ready, Ok(false)) {
                 self.pending = None;
                 // Try the first frame before retiring the last good revision.
                 if let Err(error) =
-                    ready.and_then(|_| ScriptScene::update(world, root, delta, clear))
+                    ready.and_then(|_| ScriptScene::update(world, root, delta, palette))
                 {
                     world.despawn(root);
                     return Err(error);
@@ -127,7 +146,7 @@ impl Selection {
             }
         }
         if let Some(active) = self.active.filter(|_| !self.stopped)
-            && let Err(error) = ScriptScene::update(world, active, delta, clear)
+            && let Err(error) = ScriptScene::update(world, active, delta, palette)
         {
             self.stopped = true;
             return Err(error);
@@ -158,21 +177,30 @@ pub(super) fn update(world: &mut World, mut state: Local<Selection>) {
     let Some((theme, moving)) = scene::surface_style(world) else {
         return;
     };
+    let palette = palette(&theme);
     let delta = if moving {
         world.resource::<Time<Real>>().delta_secs().min(0.1)
     } else {
         0.
     };
-    let clear = Color::LinearRgba(scene::linear(theme.palette.background));
-    let result = state
-        .scan(world)
-        .and_then(|_| state.tick(world, delta, clear));
+    // A paused scene still restyles when the theme changes.
+    let restyle = state.palette != Some(palette);
+    let ticked = delta > 0. || restyle || state.pending.is_some();
+    let result = state.scan(world, palette).and_then(|_| {
+        if ticked {
+            state.tick(world, delta, palette)
+        } else {
+            Ok(())
+        }
+    });
+    let drew = ticked && result.is_ok();
+    state.palette = Some(palette);
     if let Err(error) = result {
         world
             .bedtime_mut()
             .notify_failure(&format!("C# backdrop {}", state.name), Err::<(), _>(error));
     }
-    if state.pending.is_some() || (moving && state.active.is_some() && !state.stopped) {
+    if drew || state.pending.is_some() || (moving && state.active.is_some() && !state.stopped) {
         scene::request_frame(world);
     }
 }

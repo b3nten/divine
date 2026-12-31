@@ -1,9 +1,9 @@
 use bevy::prelude::*;
-use rust_cs::{CSharp, CSharpType, Error};
+use rust_cs::{CSharp, CSharpPod, CSharpType, CollectionId, Error};
 use std::sync::{Arc, Mutex};
 
-#[derive(CSharpType)]
-struct SceneVector {
+#[derive(CSharpType, Clone, Copy, Default)]
+pub(super) struct SceneVector {
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -25,67 +25,90 @@ struct ScenePose {
     pub scale: f32,
 }
 
+/// The theme's colours, as `Scene.Palette()` reports them.
+#[derive(CSharpType, Clone, Copy, Default)]
+pub(super) struct SceneColors {
+    pub background: SceneVector,
+    pub panel: SceneVector,
+    pub text: SceneVector,
+    pub muted: SceneVector,
+    pub accent: SceneVector,
+}
+
+impl SceneColors {
+    pub(super) fn new(palette: super::ScenePalette) -> Self {
+        let vector = |[x, y, z]: [f32; 3]| SceneVector { x, y, z };
+        Self {
+            background: vector(palette.background),
+            panel: vector(palette.panel),
+            text: vector(palette.text),
+            muted: vector(palette.muted),
+            accent: vector(palette.accent),
+        }
+    }
+}
+
+/// One triangle vertex: position, normal and sRGB colour.
+#[repr(C)]
+#[derive(Clone, Copy, CSharpPod)]
+pub(super) struct SceneVertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
 pub(super) enum Object {
     Model(String),
     Box(Vec3, Vec3),
+    Sphere { radius: f32, color: Vec3, unlit: bool },
+    Mesh(CollectionId),
 }
 
 pub(super) enum Command {
     Move(u32, Transform),
     Camera(Vec3, Vec3),
     Sun(Vec3, f32),
+    Color(u32, Vec3),
+    Mesh(u32, CollectionId),
+    Fog(f32, f32),
+    Ambient(f32),
+    FieldOfView(f32),
 }
 
 #[derive(Default)]
 pub(super) struct Requests {
     pub objects: Vec<Object>,
     pub commands: Vec<Command>,
+    pub palette: SceneColors,
 }
 
-pub(super) type Queue = Arc<Mutex<Requests>>;
-
 impl Requests {
-    fn add(&mut self, object: Object) -> u32 {
+    pub fn add(&mut self, object: Object) -> u32 {
         self.objects.push(object);
         self.objects.len() as u32
     }
 
-    // Validate the entire frame before applying any part of it.
-    pub fn validate(&self, count: usize) -> Result<(), String> {
-        for cmd in &self.commands {
-            match cmd {
-                Command::Move(id, pose)
-                    if *id == 0
-                        || *id as usize > count
-                        || !pose.translation.is_finite()
-                        || !pose.rotation.is_normalized()
-                        || !pose.scale.is_finite()
-                        || pose.scale.x <= 0. =>
-                {
-                    return Err("Invalid scene object or transform".into());
-                }
-                Command::Camera(eye, target)
-                    if !eye.is_finite()
-                        || !target.is_finite()
-                        || (*eye - *target).try_normalize().is_none() =>
-                {
-                    return Err("Invalid camera position or target".into());
-                }
-                Command::Sun(from, lux)
-                    if from.try_normalize().is_none() || !lux.is_finite() || *lux < 0. =>
-                {
-                    return Err("Invalid sun direction or intensity".into());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+    /// Take this call's objects and commands, keeping the palette.
+    pub fn take(&mut self) -> (Vec<Object>, Vec<Command>) {
+        (
+            std::mem::take(&mut self.objects),
+            std::mem::take(&mut self.commands),
+        )
     }
 }
+
+pub(super) type Queue = Arc<Mutex<Requests>>;
 
 // The runtime never borrows the World. Only owned requests cross the callback.
 pub(super) fn bindings() -> Result<(CSharp, Queue), Error> {
     let mut host = CSharp::new();
+    host.register_pod::<SceneVertex>()?;
     let queue = Queue::default();
     let q = queue.clone();
     host.register_function("scene_model", move |path: String| {
@@ -96,6 +119,21 @@ pub(super) fn bindings() -> Result<(CSharp, Queue), Error> {
         q.lock()
             .unwrap()
             .add(Object::Box(size.vector(), color.vector()))
+    })?;
+    let q = queue.clone();
+    host.register_function(
+        "scene_sphere",
+        move |radius: f32, color: SceneVector, unlit: bool| {
+            q.lock().unwrap().add(Object::Sphere {
+                radius,
+                color: color.vector(),
+                unlit,
+            })
+        },
+    )?;
+    let q = queue.clone();
+    host.register_function("scene_mesh", move |vertices: CollectionId| {
+        q.lock().unwrap().add(Object::Mesh(vertices))
     })?;
     let q = queue.clone();
     host.register_function(
@@ -126,6 +164,37 @@ pub(super) fn bindings() -> Result<(CSharp, Queue), Error> {
             .commands
             .push(Command::Move(id, transform));
     })?;
+    let q = queue.clone();
+    host.register_function("scene_color", move |id: u32, color: SceneVector| {
+        q.lock()
+            .unwrap()
+            .commands
+            .push(Command::Color(id, color.vector()))
+    })?;
+    let q = queue.clone();
+    host.register_function("scene_set_mesh", move |id: u32, vertices: CollectionId| {
+        q.lock().unwrap().commands.push(Command::Mesh(id, vertices))
+    })?;
+    let q = queue.clone();
+    host.register_function("scene_fog", move |start: f32, end: f32| {
+        q.lock().unwrap().commands.push(Command::Fog(start, end))
+    })?;
+    let q = queue.clone();
+    host.register_function("scene_ambient", move |brightness: f32| {
+        q.lock()
+            .unwrap()
+            .commands
+            .push(Command::Ambient(brightness))
+    })?;
+    let q = queue.clone();
+    host.register_function("scene_field_of_view", move |degrees: f32| {
+        q.lock()
+            .unwrap()
+            .commands
+            .push(Command::FieldOfView(degrees))
+    })?;
+    let q = queue.clone();
+    host.register_function("scene_palette", move || q.lock().unwrap().palette)?;
     host.add_binding_source(include_str!("../Scene.cs"));
     Ok((host, queue))
 }

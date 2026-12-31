@@ -26,7 +26,7 @@ bEd is a next-gen IDE built with [Bevy](https://bevy.org/). it brings code editi
 
 ## C# backdrops
 
-Choose **Settings → Window → Backdrop → Rover (C# · full access)** for a working 3D example. Copy the `Rover` folder under `~/.config/bed/backdrops/` to make your own scene. [Writing a backdrop](../bedtime/crates/bedtime-scripting/README.md) covers installation, the scene API and reloading. Only install C# you trust. It runs with the editor's permissions.
+Choose **Settings → Window → Backdrop → Flyover (C# · full access)** for a working 3D example. Copy the `Flyover` folder under `~/.config/bed/backdrops/` to make your own scene. [Writing a backdrop](../bedtime/crates/bedtime-scripting/README.md) covers installation, the scene API and reloading. Only install C# you trust. It runs with the editor's permissions.
 
 ## installation
 
