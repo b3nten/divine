@@ -105,6 +105,11 @@ enum ReasoningLevel: Hashable, Sendable {
         }
     }
 
+    var preferenceValue: String? {
+        if case .budget(let tokens) = self { return String(tokens) }
+        return wireString
+    }
+
     var label: String {
         switch self {
         case .off: "Off"
@@ -333,12 +338,12 @@ extension WireSessionOptions {
         SessionOptions(
             provider: provider,
             model: model,
-            reasoning: reasoning?.wireString,
+            reasoning: reasoning?.preferenceValue,
             worker: worker.map {
                 ModelConfig(
                     provider: $0.provider,
                     model: $0.model,
-                    reasoning: $0.reasoning?.wireString)
+                    reasoning: $0.reasoning?.preferenceValue)
             })
     }
 
@@ -1704,7 +1709,7 @@ struct ChatEmptyBody: Encodable {}
 /// Reassembles the server's chunked records: a record larger than 256 KiB is
 /// sent as binary chunks followed by an empty binary frame. Small records
 /// arrive as one text frame. See `send_record` in transport.rs.
-struct ChatFrameAssembler: Equatable {
+struct ChatFrameAssembler: Equatable, Sendable {
     private(set) var chunks = Data()
     let maxRecord: Int
 

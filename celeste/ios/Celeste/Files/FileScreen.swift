@@ -30,7 +30,7 @@ struct FileScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
         .navigationTitle(model.name)
-        .modifier(FileDirectorySubtitle(directory: model.directory))
+        .navigationSubtitle(subtitle)
         .toolbarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(model.isDirty)
         .toolbar { toolbar }
@@ -54,38 +54,14 @@ struct FileScreen: View {
 
     // MARK: - Editor
 
+    private var subtitle: String {
+        if model.isSaving { return "Saving…" }
+        if model.isDirty { return "Edited" }
+        return model.directory
+    }
+
     private var editor: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let status = model.statusLine {
-                    Text(status)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer(minLength: 8)
-                if model.isSaving {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.small)
-                        Text("Saving…")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                } else if model.isDirty {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(.orange)
-                            .frame(width: 6, height: 6)
-                        Text("Edited")
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            Divider().opacity(0.5)
+        Group {
             #if canImport(UIKit)
             CodeEditor(text: $model.draft, isEditable: !model.isSaving, fileName: model.name)
             #else
@@ -264,20 +240,6 @@ struct FileScreen: View {
     }
 }
 
-/// Shows the containing folder under the file name; root files need no
-/// subtitle, and repeating the file name adds noise.
-private struct FileDirectorySubtitle: ViewModifier {
-    let directory: String
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if directory.isEmpty {
-            content
-        } else {
-            content.navigationSubtitle(directory)
-        }
-    }
-}
-
 /// Read-only view of a text file that is larger than the edit limit. The
 /// server sends only the first 64 KiB.
 struct ReadOnlyTextPreview: View {
@@ -308,11 +270,7 @@ struct ReadOnlyTextPreview: View {
     }
 
     private var note: String {
-        let bytes = Int64(clamping: preview.size).formatted(.byteCount(style: .file))
-        if preview.truncated {
-            return "Read-only · showing the first 64 KiB of \(bytes)"
-        }
-        return "Read-only · \(bytes)"
+        preview.truncated ? "Read-only · Partial preview" : "Read-only"
     }
 }
 

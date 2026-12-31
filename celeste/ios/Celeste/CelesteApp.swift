@@ -31,14 +31,67 @@ struct CelesteApp: App {
             }
             .overlay {
                 if phase == .background {
-                    Rectangle().fill(.background).ignoresSafeArea()
-                        .overlay { Image(systemName: "sparkle").font(.largeTitle).foregroundStyle(.tint) }
+                    PrivacyCover()
                 }
             }
             .alert("Pairing", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } })) {
                 Button("OK") { issue = nil }
             } message: { Text(issue ?? "") }
         }
+    }
+}
+
+/// Pixel-art privacy cover shown in the app-switcher snapshot while backgrounded.
+private struct PrivacyCover: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            AngelicSkyBackdrop(animated: false)
+            VStack(spacing: 16) {
+                crest
+                Text("CELESTE // LOCKED")
+                    .font(AngelFont.tag(12))
+                    .tracking(1.8)
+                    .foregroundStyle(AngelPalette.lavender(scheme))
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private var crest: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .circular)
+        let fill = scheme == .dark
+            ? Color(red: 0.17, green: 0.09, blue: 0.31)
+            : Color(red: 0.36, green: 0.20, blue: 0.56)
+        return ZStack {
+            shape
+                .fill(AngelPalette.pixelShadow(scheme))
+                .offset(x: 4, y: 4)
+            shape.fill(fill)
+            Image("Orbit")
+                .resizable()
+                .interpolation(.none)
+                .scaledToFit()
+                .frame(width: 88, height: 88)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .circular))
+        }
+        .frame(width: 116, height: 116)
+        .overlay {
+            shape.strokeBorder(AngelPalette.lavender(scheme).opacity(0.85), lineWidth: 2)
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(AngelPalette.bevelHighlight(scheme))
+                .frame(height: 1)
+                .padding(.horizontal, 8)
+                .padding(.top, 2)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            PixelIcon(glyph: .star4, size: 12, color: AngelPalette.gold(scheme))
+                .padding(9)
+        }
+        .accessibilityHidden(true)
     }
 }
 

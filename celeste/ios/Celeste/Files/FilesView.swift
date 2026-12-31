@@ -20,6 +20,7 @@ struct FilesView: View {
 /// screen owns its model so pushing and popping folders keeps their state.
 struct DirectoryScreen: View {
     @StateObject private var model: DirectoryModel
+    @Environment(\.colorScheme) private var scheme
 
     @State private var showNewFile = false
     @State private var newFileName = ""
@@ -40,7 +41,7 @@ struct DirectoryScreen: View {
             content
         }
         .animation(.snappy(duration: 0.25), value: createError)
-        .background(.background)
+        .background(AngelPalette.canvas(scheme))
         .navigationTitle(model.title)
         .navigationSubtitle(model.subtitle)
         .toolbarTitleDisplayMode(.inline)
@@ -78,33 +79,46 @@ struct DirectoryScreen: View {
     }
 
     private var loadingState: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.large)
+        VStack(spacing: 12) {
+            PixelSpinner(size: 18)
             HStack(spacing: 6) {
-                Image(systemName: "sparkles")
+                PixelIcon(glyph: .sparkle, size: 11, color: AngelPalette.lavender(scheme))
                 Text("Opening folder…")
+                    .font(AngelFont.mono(size: 12, weight: .medium))
+                    .foregroundStyle(AngelPalette.muted(scheme))
             }
-            .font(.system(.subheadline, design: .rounded))
-            .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func errorState(_ message: String) -> some View {
         ScrollView {
-            ContentUnavailableView {
-                Label("Couldn't Load Folder", systemImage: "exclamationmark.triangle")
-            } description: {
+            VStack(spacing: 12) {
+                PixelIcon(glyph: .warning, size: 32, color: AngelPalette.crimson(scheme))
+                Text("Couldn't Load Folder")
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text(message)
-            } actions: {
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button {
                     Task { await model.load() }
                 } label: {
-                    Label("Try Again", systemImage: "arrow.clockwise")
+                    HStack(spacing: 6) {
+                        PixelIcon(glyph: .refresh, size: 11)
+                        Text("Try Again")
+                            .font(AngelFont.mono(size: 13, weight: .semibold))
+                    }
                 }
                 .buttonStyle(.glassProminent)
+                .padding(.top, 4)
             }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
+            .padding(.horizontal, 18)
             .padding(.top, 56)
         }
         .refreshable { await model.load() }
@@ -112,23 +126,42 @@ struct DirectoryScreen: View {
 
     private var emptyState: some View {
         ScrollView {
-            ContentUnavailableView {
-                Label(emptyTitle, systemImage: emptySymbol)
-            } description: {
+            VStack(spacing: 12) {
+                PixelIcon(
+                    glyph: isFiltering ? .search : .folder,
+                    size: 32,
+                    color: AngelPalette.lavender(scheme)
+                )
+                Text(emptyTitle)
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text(emptyDescription)
-            } actions: {
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                 if isFiltering {
                     Button("Clear Filter") { model.query = "" }
                         .buttonStyle(.glass)
+                        .padding(.top, 4)
                 } else {
                     Button {
                         showNewFile = true
                     } label: {
-                        Label("New File", systemImage: "doc.badge.plus")
+                        HStack(spacing: 6) {
+                            PixelIcon(glyph: .plus, size: 11)
+                            Text("New File")
+                                .font(AngelFont.mono(size: 13, weight: .semibold))
+                        }
                     }
                     .buttonStyle(.glassProminent)
+                    .padding(.top, 4)
                 }
             }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
+            .padding(.horizontal, 18)
             .padding(.top, 56)
         }
         .refreshable { await model.load() }
@@ -137,32 +170,31 @@ struct DirectoryScreen: View {
     private var entryList: some View {
         List {
             if let error = model.errorMessage {
-                Section {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Couldn't refresh: \(error)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
-                        Button("Retry") { Task { await model.load() } }
-                            .font(.footnote.weight(.semibold))
-                            .buttonStyle(.plain)
-                    }
+                FilesRefreshErrorRow(message: error) {
+                    Task { await model.load() }
                 }
+                .pixelPlainRow()
             }
             Section {
                 ForEach(model.visibleEntries) { entry in
                     row(for: entry)
                 }
+            } header: {
+                PixelListSectionHeader(
+                    title: isFiltering ? "Matches" : "Contents",
+                    glyph: isFiltering ? .search : .folder,
+                    count: model.visibleEntries.count,
+                    tint: AngelPalette.lavender(scheme)
+                )
             } footer: {
                 if model.truncated {
-                    Text("Showing the first \(model.entries.count) items in this folder.")
+                    PixelListFooter(text: "Showing the first \(model.entries.count) items in this folder.")
                 } else if model.showHidden {
-                    Text("Hidden files are shown.")
+                    PixelListFooter(text: "Hidden files are shown.")
                 }
             }
         }
+        .pixelListCanvas()
         .refreshable { await model.load() }
     }
 
@@ -175,8 +207,10 @@ struct DirectoryScreen: View {
                     path: entry.path
                 )
             } label: {
-                FileRow(entry: entry)
+                FileRow(entry: entry, showsDisclosure: true)
             }
+            .navigationLinkIndicatorVisibility(.hidden)
+            .pixelListRow()
         } else if entry.isFile {
             NavigationLink {
                 FileScreen(
@@ -186,11 +220,14 @@ struct DirectoryScreen: View {
                     name: entry.name
                 )
             } label: {
-                FileRow(entry: entry)
+                FileRow(entry: entry, showsDisclosure: true)
             }
+            .navigationLinkIndicatorVisibility(.hidden)
+            .pixelListRow()
         } else {
             FileRow(entry: entry)
                 .accessibilityHint(entry.kind == "link" ? "Links are not opened" : "Not a regular file")
+                .pixelListRow()
         }
     }
 
@@ -229,8 +266,6 @@ struct DirectoryScreen: View {
 
     private var emptyTitle: String { isFiltering ? "No Matches" : "Empty Folder" }
 
-    private var emptySymbol: String { isFiltering ? "magnifyingglass" : "sparkles" }
-
     private var emptyDescription: String {
         if isFiltering {
             return "Nothing in this folder matches “\(model.query)”."
@@ -249,8 +284,40 @@ struct DirectoryScreen: View {
     }
 }
 
+/// Pixel-beveled inline refresh failure with a retry action.
+private struct FilesRefreshErrorRow: View {
+    let message: String
+    let retry: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            PixelIcon(glyph: .warning, size: 12, color: AngelPalette.gold(scheme))
+            Text("Couldn't refresh: \(message)")
+                .font(AngelFont.mono(size: 11.5))
+                .foregroundStyle(AngelPalette.muted(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("Retry", action: retry)
+                .font(AngelFont.tag(10))
+                .buttonStyle(.plain)
+                .foregroundStyle(AngelPalette.lavender(scheme))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.gold(scheme).opacity(0.55),
+            corner: 4,
+            shadowOffset: 2
+        )
+    }
+}
+
 struct FileRow: View {
     let entry: FileEntry
+    var showsDisclosure: Bool = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 12) {
@@ -258,68 +325,122 @@ struct FileRow: View {
                 .opacity(entry.isOpenable ? 1 : 0.45)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name)
-                    .font(.system(.body, design: .rounded))
+                    .font(AngelFont.mono(size: 14, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(entry.isOpenable ? Color.primary : Color.secondary)
-                Text(entry.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(
+                        entry.isOpenable ? AngelPalette.pearl(scheme) : AngelPalette.muted(scheme)
+                    )
+                Text(detailText)
+                    .font(AngelFont.mono(size: 11))
+                    .foregroundStyle(AngelPalette.muted(scheme))
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            if let sizeTag {
+                PixelTag(text: sizeTag, tint: AngelPalette.cerulean(scheme))
+            }
             if !entry.isOpenable {
-                Image(systemName: entry.kind == "link" ? "link" : "lock")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                PixelIcon(
+                    glyph: entry.kind == "link" ? .paperclip : .lock,
+                    size: 10,
+                    color: AngelPalette.muted(scheme)
+                )
+            } else if showsDisclosure {
+                PixelIcon(glyph: .chevronRight, size: 9, color: AngelPalette.muted(scheme))
             }
         }
-        .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
+    }
+
+    private var detailText: String {
+        if entry.isFile {
+            return entry.modifiedDate.formatted(.relative(presentation: .named))
+        }
+        return entry.detail
+    }
+
+    private var sizeTag: String? {
+        guard entry.isFile else { return nil }
+        return Int64(clamping: entry.size).formatted(.byteCount(style: .file))
     }
 }
 
 struct FileTypeIcon: View {
     let name: String
     let kind: String
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let style = FileFormat.style(name: name, kind: kind)
-        Image(systemName: style.symbol)
-            .font(.system(size: 17, weight: .semibold))
-            .symbolRenderingMode(.hierarchical)
-            .foregroundStyle(style.tint)
+        let tint = Self.pixelTint(for: style, scheme: scheme)
+        let glyph: PixelGlyph = kind == "dir" ? .folder : Self.pixelGlyph(for: style)
+        PixelIcon(glyph: glyph, size: 16, color: tint)
             .frame(width: 34, height: 34)
             .background(
-                style.tint.opacity(0.14),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .circular)
+                    .fill(tint.opacity(scheme == .dark ? 0.16 : 0.11))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .circular)
+                    .strokeBorder(tint.opacity(0.42), lineWidth: 1)
             )
             .accessibilityHidden(true)
+    }
+
+    private static func pixelGlyph(for style: FileKindStyle) -> PixelGlyph {
+        switch style {
+        case .folder: .folder
+        case .code: .terminal
+        case .sheet: .sliders
+        default: .file
+        }
+    }
+
+    private static func pixelTint(for style: FileKindStyle, scheme: ColorScheme) -> Color {
+        switch style {
+        case .folder: AngelPalette.lavender(scheme)
+        case .image: AngelPalette.cerulean(scheme)
+        case .pdf: AngelPalette.crimson(scheme)
+        case .code: AngelPalette.rose(scheme)
+        case .text: AngelPalette.cerulean(scheme)
+        case .archive: AngelPalette.gold(scheme)
+        case .media: AngelPalette.rose(scheme)
+        case .sheet: AngelPalette.mint(scheme)
+        case .other: AngelPalette.muted(scheme)
+        }
     }
 }
 
 struct CreateErrorBanner: View {
     let message: String
     let dismiss: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+            PixelIcon(glyph: .warning, size: 12, color: AngelPalette.crimson(scheme))
             Text(message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
+                .font(AngelFont.mono(size: 11.5))
+                .foregroundStyle(AngelPalette.pearl(scheme))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             Button("Dismiss", action: dismiss)
-                .font(.footnote.weight(.semibold))
+                .font(AngelFont.tag(10))
                 .buttonStyle(.plain)
+                .foregroundStyle(AngelPalette.crimson(scheme))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.orange.opacity(0.12))
-        .overlay(alignment: .bottom) { Divider().opacity(0.5) }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.crimson(scheme).opacity(0.55),
+            corner: 4,
+            shadowOffset: 2
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
     }
 }
 

@@ -46,41 +46,93 @@ enum ChatImageCache {
 }
 
 /// The little Celeste sparkle emblem used beside assistant output.
+/// Renders the pixel-art winged star + golden halo crest; pass
+/// `isAnimating: true` while a turn is active to flutter its wings.
 struct CelesteMark: View {
     var size: CGFloat = 18
+    var isAnimating: Bool = false
 
     var body: some View {
-        Image("Orbit")
-            .resizable().scaledToFit()
-            .frame(width: size, height: size)
-            .clipShape(.rect(cornerRadius: size * 0.28, style: .continuous))
-            .accessibilityHidden(true)
+        AnimatedCelesteMark(size: size, isAnimating: isAnimating)
     }
 }
 
-/// Three softly pulsing dots shown while a turn is working without output.
+/// Three stepped pixel diamonds (`◇ ◆ ◇`) pulsing in lavender, rose and gold
+/// on a crisp ~6fps clock while a turn is working without output.
 struct TypingDots: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var animating = false
 
     var body: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<3, id: \.self) { index in
-                Circle()
-                    .fill(Color.secondary)
-                    .frame(width: 4.5, height: 4.5)
-                    .opacity(animating ? 0.25 : 0.9)
-                    .scaleEffect(animating ? 0.72 : 1.0)
-                    .animation(
-                        reduceMotion
-                            ? nil
-                            : .easeInOut(duration: 0.55)
-                                .repeatForever(autoreverses: true)
-                                .delay(Double(index) * 0.16),
-                        value: animating)
+        TimelineView(.animation(minimumInterval: 1.0 / 6.0, paused: reduceMotion)) { context in
+            let tick = reduceMotion
+                ? 0
+                : Int(context.date.timeIntervalSinceReferenceDate * 6.0)
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { index in
+                    let filled = reduceMotion
+                        ? index == 1
+                        : (tick + index) % 3 == 0
+                    PixelDiamond(color: diamondColor(index), filled: filled)
+                        .frame(width: 7, height: 7)
+                }
             }
         }
-        .onAppear { animating = true }
         .accessibilityHidden(true)
+    }
+
+    private func diamondColor(_ index: Int) -> Color {
+        switch index {
+        case 0: AngelPalette.lavender(colorScheme)
+        case 1: AngelPalette.rose(colorScheme)
+        default: AngelPalette.gold(colorScheme)
+        }
+    }
+}
+
+/// A single crisp 7×7 pixel diamond, filled (`◆`) or hollow (`◇`).
+private struct PixelDiamond: View {
+    let color: Color
+    let filled: Bool
+
+    private static let filledRows = [
+        "...#...",
+        "..###..",
+        ".#####.",
+        "#######",
+        ".#####.",
+        "..###..",
+        "...#...",
+    ]
+
+    private static let outlineRows = [
+        "...#...",
+        "..#.#..",
+        ".#...#.",
+        "#.....#",
+        ".#...#.",
+        "..#.#..",
+        "...#...",
+    ]
+
+    var body: some View {
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            let rows = filled ? Self.filledRows : Self.outlineRows
+            let count = CGFloat(rows.count)
+            let stepX = size.width / count
+            let stepY = size.height / count
+            let shading = GraphicsContext.Shading.color(color.opacity(filled ? 1.0 : 0.62))
+            for (y, row) in rows.enumerated() {
+                for (x, ch) in row.enumerated() where ch == "#" {
+                    let rect = CGRect(
+                        x: floor(CGFloat(x) * stepX),
+                        y: floor(CGFloat(y) * stepY),
+                        width: ceil(stepX),
+                        height: ceil(stepY)
+                    )
+                    context.fill(Path(rect), with: shading)
+                }
+            }
+        }
     }
 }

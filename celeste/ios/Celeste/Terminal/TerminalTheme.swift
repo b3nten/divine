@@ -1,38 +1,43 @@
 #if canImport(UIKit)
 import UIKit
 
-/// Terminal colors follow the system appearance: a near-black canvas in dark
-/// mode and a soft paper canvas in light mode, with readable ANSI palettes.
+/// Angelcore CRT phosphor palette. Follows the system appearance: deep
+/// midnight-plum CRT glass with luminous phosphor inks in dark mode, and
+/// warm pearl parchment with saturated jewel inks in light mode.
 enum TerminalTheme {
+    // Midnight-plum CRT glass #0B0714 / warm pearl parchment #F7F3FC.
     static let background = dynamic(
-        dark: UIColor(red: 0.043, green: 0.055, blue: 0.078, alpha: 1),
-        light: UIColor(red: 0.965, green: 0.969, blue: 0.976, alpha: 1))
+        dark: UIColor(red: 0.043, green: 0.027, blue: 0.078, alpha: 1),
+        light: UIColor(red: 0.969, green: 0.953, blue: 0.988, alpha: 1))
+    // Pearl-white phosphor #EFE8FA / deep plum ink #231736.
     static let foreground = dynamic(
-        dark: UIColor(red: 0.902, green: 0.914, blue: 0.937, alpha: 1),
-        light: UIColor(red: 0.114, green: 0.129, blue: 0.161, alpha: 1))
+        dark: UIColor(red: 0.937, green: 0.910, blue: 0.980, alpha: 1),
+        light: UIColor(red: 0.137, green: 0.090, blue: 0.212, alpha: 1))
+    // Luminous champagne gold #F9CF6F / royal violet #6E39A8.
     static let cursor = dynamic(
-        dark: UIColor(red: 0.486, green: 0.541, blue: 1.0, alpha: 1),
-        light: UIColor(red: 0.310, green: 0.365, blue: 1.0, alpha: 1))
+        dark: UIColor(red: 0.976, green: 0.812, blue: 0.435, alpha: 1),
+        light: UIColor(red: 0.431, green: 0.224, blue: 0.659, alpha: 1))
+    // Translucent angelcore lavender #B87CF5.
     static let selection = dynamic(
-        dark: UIColor(red: 0.486, green: 0.541, blue: 1.0, alpha: 0.34),
-        light: UIColor(red: 0.310, green: 0.365, blue: 1.0, alpha: 0.24))
+        dark: rgb(0xB8, 0x7C, 0xF5).withAlphaComponent(0.34),
+        light: rgb(0xB8, 0x7C, 0xF5).withAlphaComponent(0.24))
     private static let ansi: [UIColor] = [
-        dynamic(dark: rgb(0x1E, 0x21, 0x27), light: rgb(0x24, 0x29, 0x2F)), // black
-        dynamic(dark: rgb(0xE0, 0x6C, 0x75), light: rgb(0xCF, 0x22, 0x2E)), // red
-        dynamic(dark: rgb(0x98, 0xC3, 0x79), light: rgb(0x11, 0x63, 0x29)), // green
-        dynamic(dark: rgb(0xE5, 0xC0, 0x7E), light: rgb(0x9A, 0x67, 0x00)), // yellow
-        dynamic(dark: rgb(0x61, 0xAF, 0xEF), light: rgb(0x09, 0x69, 0xDA)), // blue
-        dynamic(dark: rgb(0xC6, 0x78, 0xDD), light: rgb(0x82, 0x50, 0xDF)), // magenta
-        dynamic(dark: rgb(0x56, 0xB6, 0xC2), light: rgb(0x1B, 0x7C, 0x83)), // cyan
-        dynamic(dark: rgb(0xAB, 0xB2, 0xBF), light: rgb(0x6E, 0x77, 0x81)), // white
-        dynamic(dark: rgb(0x5C, 0x63, 0x70), light: rgb(0x8C, 0x95, 0x9F)), // bright black
-        dynamic(dark: rgb(0xFF, 0x7A, 0x85), light: rgb(0xA4, 0x0E, 0x26)), // bright red
-        dynamic(dark: rgb(0xB5, 0xE8, 0x90), light: rgb(0x1A, 0x7F, 0x37)), // bright green
-        dynamic(dark: rgb(0xFF, 0xD6, 0x8A), light: rgb(0x7D, 0x4E, 0x00)), // bright yellow
-        dynamic(dark: rgb(0x7C, 0xC4, 0xFF), light: rgb(0x05, 0x50, 0xAE)), // bright blue
-        dynamic(dark: rgb(0xDE, 0x9B, 0xFF), light: rgb(0x66, 0x39, 0xBA)), // bright magenta
-        dynamic(dark: rgb(0x7A, 0xD9, 0xE5), light: rgb(0x0F, 0x6F, 0x76)), // bright cyan
-        dynamic(dark: rgb(0xFF, 0xFF, 0xFF), light: rgb(0x24, 0x29, 0x2F)), // bright white
+        dynamic(dark: rgb(0x1C, 0x14, 0x2D), light: rgb(0x2A, 0x1F, 0x3D)), // black
+        dynamic(dark: rgb(0xF2, 0x6B, 0x8A), light: rgb(0xBD, 0x1E, 0x4E)), // red (rose-crimson)
+        dynamic(dark: rgb(0x7A, 0xE5, 0xB5), light: rgb(0x0E, 0x7A, 0x4A)), // green (phosphor mint)
+        dynamic(dark: rgb(0xF7, 0xCA, 0x6B), light: rgb(0x8A, 0x5D, 0x00)), // yellow (champagne gold)
+        dynamic(dark: rgb(0x78, 0xBD, 0xF8), light: rgb(0x1A, 0x5C, 0xB8)), // blue (celestial cerulean)
+        dynamic(dark: rgb(0xCE, 0x96, 0xFA), light: rgb(0x6E, 0x39, 0xA8)), // magenta (angelic lavender)
+        dynamic(dark: rgb(0x7C, 0xE6, 0xEE), light: rgb(0x0A, 0x6C, 0x78)), // cyan (starlight aqua)
+        dynamic(dark: rgb(0xDD, 0xD2, 0xF0), light: rgb(0x6B, 0x5A, 0x85)), // white
+        dynamic(dark: rgb(0x6F, 0x5D, 0x90), light: rgb(0x8A, 0x77, 0xA6)), // bright black
+        dynamic(dark: rgb(0xFF, 0x94, 0xAE), light: rgb(0xD6, 0x2A, 0x5C)), // bright red
+        dynamic(dark: rgb(0xA8, 0xF5, 0xD2), light: rgb(0x0F, 0x8A, 0x55)), // bright green
+        dynamic(dark: rgb(0xFF, 0xE3, 0x9C), light: rgb(0x9E, 0x6A, 0x00)), // bright yellow
+        dynamic(dark: rgb(0xA6, 0xD8, 0xFF), light: rgb(0x23, 0x73, 0xD0)), // bright blue
+        dynamic(dark: rgb(0xE5, 0xBE, 0xFF), light: rgb(0x81, 0x49, 0xC4)), // bright magenta
+        dynamic(dark: rgb(0xB4, 0xF5, 0xFA), light: rgb(0x0D, 0x7F, 0x8D)), // bright cyan
+        dynamic(dark: rgb(0xFF, 0xFF, 0xFF), light: rgb(0x23, 0x17, 0x36)), // bright white
     ]
 
     static func foregroundColor(for color: TerminalColor) -> UIColor {

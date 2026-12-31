@@ -1,35 +1,56 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // Shared vocabulary for the library: theme, wire models, and the small
 // presentation helpers used across the navigation and management screens.
 
 // MARK: - Theme
 
+/// Retro pixel angelcore accents for the library, pulled from `AngelPalette`
+/// and adapted for midnight-plum dark mode and pearl-parchment light mode.
 enum LibraryTheme {
-    // Rose pearl, plum, silver-blue and warm gold from the halo palettes.
-    static let sky = HaloMood.tool.palette.base
-    static let iris = HaloMood.thinking.palette.base
-    static let violet = HaloMood.tool.palette.pearl
-    static let gold = HaloMood.approval.palette.base
+    static let sky = adaptive(AngelPalette.cerulean(.dark), AngelPalette.cerulean(.light))
+    static let iris = adaptive(AngelPalette.lavender(.dark), AngelPalette.lavender(.light))
+    static let violet = adaptive(AngelPalette.rose(.dark), AngelPalette.rose(.light))
+    static let gold = adaptive(AngelPalette.gold(.dark), AngelPalette.gold(.light))
+    static let mint = adaptive(AngelPalette.mint(.dark), AngelPalette.mint(.light))
+    static let crimson = adaptive(AngelPalette.crimson(.dark), AngelPalette.crimson(.light))
+
     static let aurora = LinearGradient(
-        colors: [sky, violet, iris], startPoint: .topLeading, endPoint: .bottomTrailing)
+        colors: [sky, iris, violet], startPoint: .topLeading, endPoint: .bottomTrailing)
     static let softAurora = LinearGradient(
-        colors: [HaloMood.thinking.palette.pearl.opacity(0.34), violet.opacity(0.16)],
+        colors: [iris.opacity(0.22), sky.opacity(0.10)],
         startPoint: .topLeading, endPoint: .bottomTrailing)
     static let emblem = LinearGradient(
-        colors: [HaloMood.streaming.palette.base, iris, violet],
-        startPoint: .topLeading, endPoint: .bottomTrailing)
+        colors: [iris, violet, sky], startPoint: .topLeading, endPoint: .bottomTrailing)
+
+    static func canvas(_ scheme: ColorScheme) -> Color { AngelPalette.canvas(scheme) }
+    static func surface(_ scheme: ColorScheme) -> Color { AngelPalette.surface(scheme) }
+    static func recessed(_ scheme: ColorScheme) -> Color { AngelPalette.recessed(scheme) }
+    static func border(_ scheme: ColorScheme) -> Color { AngelPalette.border(scheme) }
+
+    private static func adaptive(_ dark: Color, _ light: Color) -> Color {
+        #if canImport(UIKit)
+        return Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? UIColor(dark) : UIColor(light)
+        })
+        #else
+        return dark
+        #endif
+    }
 }
 
 extension Font {
-    /// SF Rounded at the given text style — the app's heading and label voice.
+    /// Crisp retro monospaced display voice — the app's heading and label voice.
     static func library(_ style: Font.TextStyle, _ weight: Font.Weight = .regular) -> Font {
-        .system(style, design: .rounded, weight: weight)
+        AngelFont.display(style, weight: weight)
     }
 
     /// Monospaced face for identifiers, paths and model names.
     static func libraryMono(_ style: Font.TextStyle = .caption, _ weight: Font.Weight = .regular) -> Font {
-        .system(style, design: .monospaced, weight: weight)
+        AngelFont.mono(style, weight: weight)
     }
 }
 
@@ -106,185 +127,12 @@ struct LibrarySetTitleBody: Encodable {
     let title: String
 }
 
-/// `PATCH /v3/threads/{id}`. Nil fields are omitted, matching the server's
-/// `deny_unknown_fields` update body.
-struct LibraryUpdateThreadBody: Encodable {
-    var permission: String? = nil
-    var approval: String? = nil
-}
-
 /// Fork, promote and session delete take no body. The server ignores it.
 struct LibraryEmptyBody: Encodable {}
-
-/// `PATCH /v3/preferences` with `{setting, value}` — only the default model is
-/// written from the composer.
-struct LibraryPreferenceUpdate: Encodable {
-    let setting: String
-    let value: ModelConfig
-}
 
 /// Several endpoints reply with JSON `null` or a value we don't need.
 struct LibraryIgnoredResponse: Decodable {
     init(from decoder: Decoder) throws {}
-}
-
-// MARK: - Policy and reasoning vocabulary
-
-enum LibraryPermission: String, CaseIterable, Identifiable {
-    case chat
-    case readOnly = "read_only"
-    case write
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .chat: "Chat"
-        case .readOnly: "Read-only"
-        case .write: "Write"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .chat: "bubble.left.and.bubble.right.fill"
-        case .readOnly: "eye.fill"
-        case .write: "square.and.pencil"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .chat: .indigo
-        case .readOnly: .teal
-        case .write: .blue
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .chat: "Just conversation. No tools or file access."
-        case .readOnly: "Can read and explore files, but never change them."
-        case .write: "Can edit files and run commands, gated by approval."
-        }
-    }
-
-    static func title(for raw: String) -> String {
-        LibraryPermission(rawValue: raw)?.title ?? LibrarySupport.humanize(raw)
-    }
-
-    static func symbol(for raw: String) -> String {
-        LibraryPermission(rawValue: raw)?.symbol ?? "questionmark.circle.fill"
-    }
-
-    static func tint(for raw: String) -> Color {
-        LibraryPermission(rawValue: raw)?.tint ?? .gray
-    }
-
-    static func detail(for raw: String) -> String {
-        LibraryPermission(rawValue: raw)?.detail ?? "Custom permission set by the server."
-    }
-
-    /// All known choices, plus the current value if the server sent one this
-    /// build doesn't know about, so a menu picker never shows a blank value.
-    static func choices(including current: String) -> [LibraryPolicyChoice] {
-        var choices = allCases.map {
-            LibraryPolicyChoice(value: $0.rawValue, title: $0.title, symbol: $0.symbol)
-        }
-        if !allCases.contains(where: { $0.rawValue == current }) {
-            choices.append(
-                LibraryPolicyChoice(
-                    value: current,
-                    title: LibrarySupport.humanize(current),
-                    symbol: "questionmark.circle.fill"
-                )
-            )
-        }
-        return choices
-    }
-}
-
-enum LibraryApproval: String, CaseIterable, Identifiable {
-    case ask
-    case autoReview = "auto_review"
-    case yolo
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .ask: "Ask"
-        case .autoReview: "Auto-review"
-        case .yolo: "YOLO"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .ask: "hand.raised.fill"
-        case .autoReview: "checkmark.shield.fill"
-        case .yolo: "bolt.fill"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .ask: .orange
-        case .autoReview: .indigo
-        case .yolo: .red
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .ask: "Every tool call waits for your approval."
-        case .autoReview: "A reviewer model approves routine calls; risky ones still ask."
-        case .yolo: "Tools run without asking. Only use this where you trust the model completely."
-        }
-    }
-
-    static func title(for raw: String) -> String {
-        LibraryApproval(rawValue: raw)?.title ?? LibrarySupport.humanize(raw)
-    }
-
-    static func symbol(for raw: String) -> String {
-        LibraryApproval(rawValue: raw)?.symbol ?? "questionmark.circle.fill"
-    }
-
-    static func tint(for raw: String) -> Color {
-        LibraryApproval(rawValue: raw)?.tint ?? .gray
-    }
-
-    static func detail(for raw: String) -> String {
-        LibraryApproval(rawValue: raw)?.detail ?? "Custom approval mode set by the server."
-    }
-
-    static func isRisky(_ raw: String) -> Bool {
-        raw == LibraryApproval.yolo.rawValue
-    }
-
-    static func choices(including current: String) -> [LibraryPolicyChoice] {
-        var choices = allCases.map {
-            LibraryPolicyChoice(value: $0.rawValue, title: $0.title, symbol: $0.symbol)
-        }
-        if !allCases.contains(where: { $0.rawValue == current }) {
-            choices.append(
-                LibraryPolicyChoice(
-                    value: current,
-                    title: LibrarySupport.humanize(current),
-                    symbol: "questionmark.circle.fill"
-                )
-            )
-        }
-        return choices
-    }
-}
-
-struct LibraryPolicyChoice: Identifiable, Hashable {
-    let value: String
-    let title: String
-    let symbol: String
-    var id: String { value }
 }
 
 enum LibraryReasoning: String, CaseIterable, Identifiable {
@@ -303,6 +151,20 @@ enum LibraryReasoning: String, CaseIterable, Identifiable {
         case .medium: "Medium"
         case .high: "High"
         case .max: "Max"
+        }
+    }
+}
+
+extension WireModelDetails {
+    // Match ModelDetails::allows in celeste-protocol.
+    func allows(_ level: LibraryReasoning) -> Bool {
+        if reasoning == false { return level == .off }
+        if efforts.isEmpty && !toggle && !budget { return true }
+        switch level {
+        case .off: return toggle || efforts.contains("none")
+        case .high: return efforts.contains("high") || (toggle && efforts.isEmpty)
+        case .max: return efforts.contains("max") || efforts.contains("xhigh")
+        default: return efforts.contains(level.rawValue)
         }
     }
 }
@@ -354,12 +216,12 @@ enum LibrarySupport {
 
     /// Reasoning choices for the composer, including a budget/custom value
     /// carried over from preferences so the picker always has a matching tag.
-    static func reasoningChoices(including current: String?) -> [LibraryReasoningChoice] {
+    static func reasoningChoices(including current: String?, details: WireModelDetails?) -> [LibraryReasoningChoice] {
         var choices = [LibraryReasoningChoice(value: nil, title: "Provider default")]
-        choices.append(contentsOf: LibraryReasoning.allCases.map {
+        choices.append(contentsOf: LibraryReasoning.allCases.filter { details?.allows($0) ?? true }.map {
             LibraryReasoningChoice(value: $0.rawValue, title: $0.title)
         })
-        if let current, !current.isEmpty, LibraryReasoning(rawValue: current) == nil {
+        if let current, !current.isEmpty, !choices.contains(where: { $0.value == current }) {
             choices.append(LibraryReasoningChoice(value: current, title: reasoningTitle(current)))
         }
         return choices

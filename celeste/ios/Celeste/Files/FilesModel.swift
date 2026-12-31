@@ -180,15 +180,6 @@ final class FileModel: ObservableObject {
         (path as NSString).deletingLastPathComponent
     }
 
-    var statusLine: String? {
-        guard let document else { return nil }
-        let bytes = Int64(clamping: document.size).formatted(.byteCount(style: .file))
-        let lines = document.lines == 1 ? "1 line" : "\(document.lines) lines"
-        let eol = document.eol == "crlf" ? "CRLF" : "LF"
-        let encoding = document.bom ? "UTF-8 BOM" : "UTF-8"
-        return "\(encoding) · \(eol) · \(bytes) · \(lines)"
-    }
-
     func loadIfNeeded() async {
         guard !loaded else { return }
         await load()

@@ -1,28 +1,24 @@
 import SwiftUI
 
-// Sheets opened from chat: model details (catalog capabilities, thread
-// policy, identifiers) and a simple attachment viewer.
+// Read-only catalog and thread information, and an attachment viewer.
 
 struct ModelDetailsSheet: View {
     @ObservedObject var store: ChatStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     modelCard
-                    policyCard
-                    if let worker = store.transcript.options.worker {
-                        workerCard(worker)
-                    }
                     threadCard
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
             }
-            .background(.background)
-            .navigationTitle("Model Details")
+            .background(AngelPalette.canvas(scheme).ignoresSafeArea())
+            .navigationTitle("Thread Info")
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -33,6 +29,7 @@ struct ModelDetailsSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(AngelPalette.canvas(scheme))
     }
 
     // MARK: Cards
@@ -43,25 +40,32 @@ struct ModelDetailsSheet: View {
                 CelesteMark(size: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(store.transcript.modelLabel)
-                        .font(.system(.headline, design: .rounded).weight(.semibold))
+                        .font(AngelFont.display(.headline, weight: .semibold))
+                        .foregroundStyle(AngelPalette.pearl(scheme))
                         .lineLimit(2)
                     Text(providerLine)
-                        .font(.system(.footnote, design: .rounded))
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(.footnote))
+                        .foregroundStyle(AngelPalette.muted(scheme))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
 
             if let reasoning = store.transcript.options.reasoning {
-                chipRow(title: "Reasoning", chips: [reasoning.label], tint: .accentColor)
+                HStack(spacing: 6) {
+                    Text("REASONING")
+                        .font(AngelFont.tag(9.5))
+                        .tracking(0.8)
+                        .foregroundStyle(AngelPalette.muted(scheme))
+                    PixelTag(text: reasoning.label, glyph: .bolt, tint: AngelPalette.lavender(scheme))
+                }
             }
 
             if let details = store.modelDetail {
                 capabilityChips(details)
                 VStack(spacing: 0) {
                     if let context = ChatFormat.tokenCount(details.context ?? store.transcript.options.context_window) {
-                        infoRow("Context window", context)
+                        badgeRow("Context window", context, glyph: .compress, tint: AngelPalette.mint(scheme))
                     }
                     if let output = ChatFormat.tokenCount(details.max_output) {
                         infoRow("Max output", output)
@@ -72,122 +76,54 @@ struct ModelDetailsSheet: View {
                 }
             } else if store.providersLoading {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    PixelSpinner(size: 12)
                     Text("Reading the model catalog…")
-                        .font(.system(.footnote, design: .rounded))
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(.footnote))
+                        .foregroundStyle(AngelPalette.muted(scheme))
                 }
             } else if let error = store.providersError {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Couldn't load the model catalog: \(error)")
-                        .font(.system(.footnote, design: .rounded))
-                        .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 7) {
+                        PixelIcon(glyph: .warning, size: 12, color: AngelPalette.crimson(scheme))
+                        Text("Couldn't load the model catalog: \(error)")
+                            .font(AngelFont.body(.footnote))
+                            .foregroundStyle(AngelPalette.muted(scheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button("Try Again") {
                         Task { await store.loadProvidersIfNeeded() }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(LibraryPixelButtonStyle(prominent: false, compact: true))
                 }
             } else if store.providers != nil {
                 if let context = ChatFormat.tokenCount(store.transcript.options.context_window) {
-                    infoRow("Context window", context)
+                    badgeRow("Context window", context, glyph: .compress, tint: AngelPalette.mint(scheme))
                 }
                 Text("No catalog details are published for this model.")
-                    .font(.system(.footnote, design: .rounded))
-                    .foregroundStyle(.secondary)
+                    .font(AngelFont.mono(.footnote))
+                    .foregroundStyle(AngelPalette.muted(scheme))
             }
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
-    }
-
-    private var policyCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Thread Policy")
-                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-
-            policyRow(
-                symbol: ChatPermissionOption.symbol(store.transcript.permission),
-                title: "Permission",
-                value: ChatPermissionOption.label(store.transcript.permission),
-                detail: ChatPermissionOption.all.first { $0.value == store.transcript.permission }?.detail
-            ) {
-                Menu {
-                    ForEach(ChatPermissionOption.all, id: \.value) { option in
-                        Button {
-                            store.setPermission(option.value)
-                        } label: {
-                            Label(option.label, systemImage: option.symbol)
-                        }
-                    }
-                } label: {
-                    pickerLabel
-                }
-                .tint(.accentColor)
-                .disabled(!store.canUseThreadTools)
-            }
-
-            Divider()
-
-            policyRow(
-                symbol: ChatApprovalOption.symbol(store.transcript.approvalMode),
-                title: "Approval",
-                value: ChatApprovalOption.label(store.transcript.approvalMode),
-                detail: ChatApprovalOption.all.first { $0.value == store.transcript.approvalMode }?.detail
-            ) {
-                Menu {
-                    ForEach(ChatApprovalOption.all, id: \.value) { option in
-                        Button {
-                            store.setApproval(option.value)
-                        } label: {
-                            Label(option.label, systemImage: option.symbol)
-                        }
-                    }
-                } label: {
-                    pickerLabel
-                }
-                .tint(.accentColor)
-                .disabled(!store.canUseThreadTools)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
-    }
-
-    private func workerCard(_ worker: WireModelConfig) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Worker")
-                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-            HStack(spacing: 8) {
-                Image(systemName: "person.2")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text("\(worker.provider) · \(worker.model)")
-                    .font(.system(.footnote, design: .rounded).weight(.medium))
-                if let reasoning = worker.reasoning {
-                    Text(reasoning.label)
-                        .font(.system(.caption2, design: .rounded).weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                }
-            }
-            Text("Delegated workers use this model for subagent threads.")
-                .font(.system(.caption, design: .rounded))
-                .foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.lavender(scheme).opacity(scheme == .dark ? 0.42 : 0.5),
+            corner: 4,
+            shadowOffset: 3
+        )
     }
 
     private var threadCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Thread")
-                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                .padding(.bottom, 8)
+            HStack(spacing: 6) {
+                PixelIcon(glyph: .chat, size: 10, color: AngelPalette.lavender(scheme))
+                Text("THREAD")
+                    .font(AngelFont.tag(11))
+                    .tracking(1.0)
+                    .foregroundStyle(AngelPalette.lavender(scheme))
+            }
+            .padding(.bottom, 8)
             infoRow("Title", store.title)
             if let id = store.threadID {
                 infoRow("Thread", "#\(id)")
@@ -201,9 +137,14 @@ struct ModelDetailsSheet: View {
             }
             infoRow("Connection", connectionLabel)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.border(scheme),
+            corner: 4,
+            shadowOffset: 3
+        )
     }
 
     // MARK: Pieces
@@ -223,99 +164,35 @@ struct ModelDetailsSheet: View {
         }
     }
 
-    private var pickerLabel: some View {
-        HStack(spacing: 4) {
-            Text("Change")
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 10, weight: .semibold))
-        }
-        .font(.system(.footnote, design: .rounded).weight(.semibold))
-    }
-
-    private func policyRow<Accessory: View>(
-        symbol: String,
-        title: String,
-        value: String,
-        detail: String?,
-        @ViewBuilder accessory: () -> Accessory
-    ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.12))
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
-            .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(title) · \(value)")
-                    .font(.system(.footnote, design: .rounded).weight(.semibold))
-                if let detail {
-                    Text(detail)
-                        .font(.system(.caption, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 6)
-            accessory()
-        }
-    }
-
     private func capabilityChips(_ details: WireModelDetails) -> some View {
-        var chips: [(String, String, Color)] = []
-        if details.tools == true { chips.append(("Tools", "wrench.and.screwdriver", .accentColor)) }
-        if details.reasoning == true { chips.append(("Reasoning", "sparkles", .purple)) }
-        if details.image { chips.append(("Vision", "photo", .blue)) }
-        if details.pdf { chips.append(("PDF", "doc.richtext", .teal)) }
-        if details.text == true { chips.append(("Text", "text.alignleft", .secondary)) }
-        if details.deprecated { chips.append(("Deprecated", "exclamationmark.triangle", .orange)) }
+        var chips: [(String, PixelGlyph, Color)] = []
+        if details.tools == true { chips.append(("Tools", .sliders, AngelPalette.cerulean(scheme))) }
+        if details.reasoning == true { chips.append(("Reasoning", .bolt, AngelPalette.lavender(scheme))) }
+        if details.image { chips.append(("Vision", .eye, AngelPalette.rose(scheme))) }
+        if details.pdf { chips.append(("PDF", .file, AngelPalette.mint(scheme))) }
+        if details.text == true { chips.append(("Text", .file, AngelPalette.muted(scheme))) }
+        if details.deprecated { chips.append(("Deprecated", .warning, AngelPalette.gold(scheme))) }
         return Group {
             if !chips.isEmpty {
                 ChatFlowLayout(spacing: 6, lineSpacing: 6) {
                     ForEach(Array(chips.enumerated()), id: \.offset) { _, chip in
-                        HStack(spacing: 5) {
-                            Image(systemName: chip.1)
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(chip.0)
-                                .font(.system(.caption, design: .rounded).weight(.semibold))
-                        }
-                        .foregroundStyle(chip.2)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(chip.2.opacity(0.11)))
+                        PixelTag(text: chip.0, glyph: chip.1, tint: chip.2)
                     }
                 }
             }
         }
     }
 
-    private func chipRow(title: String, chips: [String], tint: Color) -> some View {
-        HStack(spacing: 6) {
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .tracking(0.7)
-                .foregroundStyle(.secondary)
-            ForEach(chips, id: \.self) { chip in
-                Text(chip)
-                    .font(.system(.caption, design: .rounded).weight(.semibold))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(tint.opacity(0.12)))
-            }
-        }
-    }
-
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title)
-                .font(.system(.footnote, design: .rounded))
-                .foregroundStyle(.secondary)
+            Text(title.uppercased())
+                .font(AngelFont.tag(9.5))
+                .tracking(0.6)
+                .foregroundStyle(AngelPalette.muted(scheme))
             Spacer(minLength: 8)
             Text(value)
-                .font(.system(.footnote, design: .rounded).weight(.medium))
+                .font(AngelFont.mono(.footnote, weight: .medium))
+                .foregroundStyle(AngelPalette.pearl(scheme))
                 .multilineTextAlignment(.trailing)
                 .lineLimit(2)
                 .truncationMode(.middle)
@@ -324,13 +201,16 @@ struct ModelDetailsSheet: View {
         .padding(.vertical, 6)
     }
 
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .fill(Color.primary.opacity(0.045))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-            )
+    private func badgeRow(_ title: String, _ value: String, glyph: PixelGlyph, tint: Color) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title.uppercased())
+                .font(AngelFont.tag(9.5))
+                .tracking(0.6)
+                .foregroundStyle(AngelPalette.muted(scheme))
+            Spacer(minLength: 8)
+            PixelTag(text: value, glyph: glyph, tint: tint)
+        }
+        .padding(.vertical, 6)
     }
 }
 
@@ -384,6 +264,7 @@ struct ChatFlowLayout: Layout {
 struct AttachmentViewer: View {
     let attachment: ChatAttachment
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         NavigationStack {
@@ -398,20 +279,32 @@ struct AttachmentViewer: View {
                     }
                 } else {
                     VStack(spacing: 14) {
-                        Image(systemName: attachment.isPDF ? "doc.richtext" : "doc")
-                            .font(.system(size: 54, weight: .regular))
-                            .foregroundStyle(Color.accentColor)
+                        PixelIcon(
+                            glyph: .file,
+                            size: 48,
+                            color: AngelPalette.lavender(scheme)
+                        )
                         Text(attachment.displayName)
-                            .font(.system(.headline, design: .rounded))
+                            .font(AngelFont.display(.headline, weight: .semibold))
+                            .foregroundStyle(AngelPalette.pearl(scheme))
+                            .multilineTextAlignment(.center)
                         Text("\(attachment.mediaType) · \(attachment.byteCountText)")
-                            .font(.system(.footnote, design: .rounded))
-                            .foregroundStyle(.secondary)
+                            .font(AngelFont.mono(.footnote))
+                            .foregroundStyle(AngelPalette.muted(scheme))
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
+                    .pixelPanel(
+                        fill: AngelPalette.surface(scheme),
+                        border: AngelPalette.border(scheme),
+                        corner: 4,
+                        shadowOffset: 2
+                    )
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background(.background)
+            .background(AngelPalette.canvas(scheme).ignoresSafeArea())
             .navigationTitle(attachment.displayName)
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
@@ -420,5 +313,6 @@ struct AttachmentViewer: View {
                 }
             }
         }
+        .presentationBackground(AngelPalette.canvas(scheme))
     }
 }

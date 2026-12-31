@@ -1,5 +1,20 @@
 import Combine
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+struct ChatDraft {
+    let text: String
+    let attachments: [StagedAttachment]
+}
+
+/// Isolated observable holder for the composer text so typing never invalidates
+/// `ChatView`, the transcript, or floating Liquid Glass chrome on each keystroke.
+@MainActor
+final class ChatDraftState: ObservableObject {
+    @Published var text: String = ""
+}
 
 /// Drives one live thread: owns the web socket, reconnect loop, outgoing
 /// commands, composer draft and staged attachments. All UI state lives on the
@@ -8,14 +23,23 @@ import Foundation
 final class ChatStore: ObservableObject {
     let remote: Remote
     let workspace: Workspace
-    let session: SessionInfo
+    @Published private(set) var session: SessionInfo
     private let target: ThreadTarget
 
     @Published private(set) var transcript = ChatTranscript()
+    @Published private(set) var timelineSegments: [TranscriptSegment] = []
+    @Published private(set) var timelineMarkers: [MinimapMarker] = []
+    /// Increments each time a fresh snapshot finishes loading so `ChatView`
+    /// resets its tail window and settles cleanly to the bottom.
+    @Published private(set) var snapshotGeneration: Int = 0
     @Published private(set) var phase: ChatConnectionPhase = .idle
     @Published private(set) var threadID: UInt64?
     @Published private(set) var title: String
-    @Published var draft: String = ""
+    let draftState = ChatDraftState()
+    var draft: String {
+        get { draftState.text }
+        set { draftState.text = newValue }
+    }
     @Published private(set) var staged: [StagedAttachment] = []
     @Published private(set) var isPreparingAttachments = false
     @Published private(set) var banner: ChatBanner?
@@ -48,11 +72,21 @@ final class ChatStore: ObservableObject {
             transcript.approvalMode = thread.approval
         case .create(let options, let permission, let approval):
             threadID = nil
-            title = "New thread"
+            title = session.main_thread_id == nil ? session.title : "New thread"
             transcript.options = WireSessionOptions(options)
             transcript.permission = permission
             transcript.approvalMode = approval
         }
+    }
+
+    var unsentDraft: ChatDraft? {
+        guard !draft.isEmpty || !staged.isEmpty else { return nil }
+        return ChatDraft(text: draft, attachments: staged)
+    }
+
+    func restoreDraft(_ saved: ChatDraft) {
+        draft = saved.text
+        staged = saved.attachments
     }
 
     // MARK: Derived UI state
@@ -209,7 +243,18 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func nextRecord(
+    private enum SnapshotLoadResult: Sendable {
+        case loaded(
+            threadID: UInt64,
+            transcript: ChatTranscript,
+            segments: [TranscriptSegment],
+            markers: [MinimapMarker],
+            assembler: ChatFrameAssembler
+        )
+        case refused(String)
+    }
+
+    private nonisolated static func nextRecord(
         _ task: URLSessionWebSocketTask,
         _ assembler: inout ChatFrameAssembler
     ) async throws -> Data {
@@ -219,62 +264,140 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func runSession(task: URLSessionWebSocketTask, generation gen: Int) async {
+    /// Receives and decodes the entire initial snapshot, folds `ChatTranscript`,
+    /// and projects `ChatTimeline` + tail Markdown completely off `@MainActor`
+    /// so large threads never hitch navigation transitions or scrolling.
+    private nonisolated static func fetchInitialSnapshot(
+        task: URLSessionWebSocketTask,
+        openText: String,
+        isDark: Bool
+    ) async throws -> SnapshotLoadResult {
+        try await task.send(.string(openText))
+
         var assembler = ChatFrameAssembler()
+        let decoder = JSONDecoder()
+
+        let startRecord = try await nextRecord(task, &assembler)
+        let start: WireSnapshotStart
+        switch try decoder.decode(WireSnapshot.self, from: startRecord) {
+        case .start(let value):
+            start = value
+        case .error(let message):
+            return .refused(message)
+        case .end:
+            throw ChatError.protocolError("Snapshot ended before it started.")
+        }
+
+        var items: [WireServerItem] = []
+        items.reserveCapacity(min(max(0, start.count), 10_000))
+        if start.count > 0 {
+            for _ in 0..<start.count {
+                try Task.checkCancellation()
+                let data = try await nextRecord(task, &assembler)
+                items.append(try decoder.decode(WireServerItem.self, from: data))
+            }
+        }
+        let endRecord = try await nextRecord(task, &assembler)
+        guard case .end = try decoder.decode(WireSnapshot.self, from: endRecord) else {
+            throw ChatError.protocolError("Snapshot did not end cleanly.")
+        }
+        try Task.checkCancellation()
+
+        var built = ChatTranscript()
+        built.loadSnapshot(start: start, items: items)
+        let segments = ChatTimeline.build(from: built.entries)
+        let markers = ChatTimeline.minimapMarkers(for: segments)
+        ChatInlineMarkdown.prewarm(segments: Array(segments.suffix(25)), isDark: isDark)
+        return .loaded(
+            threadID: start.id,
+            transcript: built,
+            segments: segments,
+            markers: markers,
+            assembler: assembler
+        )
+    }
+
+    /// Receives and decodes the next live server event off `@MainActor`.
+    private nonisolated static func receiveNextEvent(
+        task: URLSessionWebSocketTask,
+        assembler: ChatFrameAssembler
+    ) async throws -> (WireServerEvent?, ChatFrameAssembler) {
+        var nextAssembler = assembler
+        let data = try await nextRecord(task, &nextAssembler)
+        let decoder = JSONDecoder()
+        let event = try? decoder.decode(WireServerEvent.self, from: data)
+        return (event, nextAssembler)
+    }
+
+    private func runSession(task: URLSessionWebSocketTask, generation gen: Int) async {
         do {
             let openText = try ChatWire.encode(openPayload)
-            try await task.send(.string(openText))
+            #if canImport(UIKit)
+            let isDark = UITraitCollection.current.userInterfaceStyle != .light
+            #else
+            let isDark = true
+            #endif
+            let snapshotTask = Task.detached(priority: .userInitiated) {
+                try await Self.fetchInitialSnapshot(task: task, openText: openText, isDark: isDark)
+            }
+            let result = try await withTaskCancellationHandler {
+                try await snapshotTask.value
+            } onCancel: {
+                snapshotTask.cancel()
+            }
 
-            let startRecord = try await nextRecord(task, &assembler)
-            let start: WireSnapshotStart
-            switch try ChatWire.decodeSnapshot(startRecord) {
-            case .start(let value):
-                start = value
-            case .error(let message):
-                guard gen == generation else { return }
+            guard gen == generation, !Task.isCancelled else { return }
+
+            var assembler: ChatFrameAssembler
+            switch result {
+            case .refused(let message):
                 failSession(message)
                 return
-            case .end:
-                throw ChatError.protocolError("Snapshot ended before it started.")
-            }
-
-            guard gen == generation, !Task.isCancelled else { return }
-            threadID = start.id
-            var items: [WireServerItem] = []
-            items.reserveCapacity(min(max(0, start.count), 10_000))
-            if start.count > 0 {
-                for _ in 0..<start.count {
-                    let data = try await nextRecord(task, &assembler)
-                    items.append(try ChatWire.decodeServerItem(data))
+            case .loaded(let id, let builtTranscript, let segments, let markers, let nextAssembler):
+                threadID = id
+                transcript = builtTranscript
+                timelineSegments = segments
+                timelineMarkers = markers
+                snapshotGeneration &+= 1
+                phase = .live
+                reconnectAttempt = 0
+                if let banner, banner.kind == .connection || banner.kind == .error {
+                    self.banner = nil
                 }
+                assembler = nextAssembler
             }
-            let endRecord = try await nextRecord(task, &assembler)
-            guard case .end = try ChatWire.decodeSnapshot(endRecord) else {
-                throw ChatError.protocolError("Snapshot did not end cleanly.")
-            }
-            guard gen == generation, !Task.isCancelled else { return }
 
-            transcript.loadSnapshot(start: start, items: items)
-            phase = .live
-            reconnectAttempt = 0
-            if let banner, banner.kind == .connection || banner.kind == .error {
-                self.banner = nil
-            }
             startHeartbeat(task: task, generation: gen)
 
             while !Task.isCancelled {
-                let data = try await nextRecord(task, &assembler)
-                let event: WireServerEvent
-                do {
-                    event = try ChatWire.decodeServerEvent(data)
-                } catch {
+                let currentAssembler = assembler
+                let receiveEventTask = Task.detached(priority: .userInitiated) {
+                    try await Self.receiveNextEvent(task: task, assembler: currentAssembler)
+                }
+                let (decodedEvent, nextAssembler) = try await withTaskCancellationHandler {
+                    try await receiveEventTask.value
+                } onCancel: {
+                    receiveEventTask.cancel()
+                }
+                assembler = nextAssembler
+                guard let event = decodedEvent else {
                     // A single event this build doesn't understand should not
                     // tear down the stream; the snapshot on reconnect is
                     // authoritative anyway.
                     continue
                 }
                 guard gen == generation, !Task.isCancelled else { return }
+                if case .sessionUpdated(let updated) = event, updated.id == session.id {
+                    session = SessionInfo(id: updated.id, workspace_id: updated.workspace_id,
+                                          main_thread_id: updated.main_thread_id, title: updated.title)
+                }
+                let previousEntriesRev = transcript.entriesRevision
                 let effects = transcript.apply(event)
+                if transcript.entriesRevision != previousEntriesRev {
+                    let segments = ChatTimeline.build(from: transcript.entries)
+                    timelineSegments = segments
+                    timelineMarkers = ChatTimeline.minimapMarkers(for: segments)
+                }
                 if let newTitle = effects.title, !newTitle.isEmpty {
                     title = newTitle
                 }
@@ -429,6 +552,34 @@ final class ChatStore: ObservableObject {
     }
 
     // MARK: Thread policy and extras
+
+    func updateTitle(from thread: ThreadInfo) {
+        if thread.id == threadID { title = thread.title }
+    }
+
+    func changeModel(_ config: ModelConfig) async throws {
+        guard canUseThreadTools else { throw ChatError.offline }
+        let _: LibraryIgnoredResponse = try await remote.post(
+            "/v3/models/validate", ["provider": config.provider, "model": config.model])
+        let settings = ChatSettingsChange(
+            model: "\(config.provider):\(config.model)",
+            reasoning: config.reasoning.flatMap(ReasoningLevel.init(wireString:)))
+        // The configured event is authoritative. During a turn it can arrive later.
+        try await sendCommand(.configure(settings))
+        if isActiveTurn { showInfo("Model change queued for the next turn.") }
+    }
+
+    func changeWorker(_ config: ModelConfig?) async throws {
+        guard let id = threadID, canUseThreadTools else { throw ChatError.offline }
+        let updated: WireThreadInfo = try await remote.request(
+            "PUT", "/v3/threads/\(id)/worker", ["worker": config])
+        transcript.applyThreadUpdate(updated)
+    }
+
+    func stopWorker(_ name: String) async throws {
+        guard let id = threadID, canUseThreadTools else { throw ChatError.offline }
+        let _: LibraryIgnoredResponse = try await remote.post("/v3/threads/\(id)/workers/stop", name)
+    }
 
     func setPermission(_ value: String) {
         guard let id = threadID, value != transcript.permission else { return }

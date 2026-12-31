@@ -4,6 +4,7 @@ import SwiftUI
 /// the library; replaces itself with the workspace dashboard on success.
 struct LibraryRegisterView: View {
     @EnvironmentObject private var router: LibraryRouter
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var library: LibraryModel
     @StateObject private var model: LibraryRegisterModel
 
@@ -32,7 +33,7 @@ struct LibraryRegisterView: View {
             .frame(maxWidth: 620, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .background(.background)
+        .background(AngelPalette.canvas(scheme).ignoresSafeArea())
         .navigationTitle("Register Workspace")
         .toolbarTitleDisplayMode(.inline)
         .task { await focusSoon() }
@@ -48,10 +49,11 @@ struct LibraryRegisterView: View {
             LibraryEmblem(symbol: "folder.badge.plus", size: 52, sparkle: true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Point Celeste at a folder")
-                    .font(.system(.title3, design: .rounded, weight: .bold))
+                    .font(AngelFont.display(.title3, weight: .bold))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text("Use an absolute path that already exists on your host.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(AngelFont.body(.subheadline))
+                    .foregroundStyle(AngelPalette.muted(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -60,16 +62,18 @@ struct LibraryRegisterView: View {
 
     private var pathCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Folder path on host")
-                .font(.library(.footnote, .semibold))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                PixelIcon(glyph: .star4, size: 9, color: AngelPalette.gold(scheme))
+                Text("FOLDER PATH ON HOST")
+                    .font(AngelFont.tag(10))
+                    .tracking(1.1)
+                    .foregroundStyle(AngelPalette.lavender(scheme))
+            }
             HStack(spacing: 9) {
-                Image(systemName: "folder")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LibraryTheme.iris)
-                    .accessibilityHidden(true)
+                PixelIcon(glyph: .folder, size: 14, color: AngelPalette.lavender(scheme))
                 TextField("/Users/you/projects/celeste", text: $model.path)
                     .font(.libraryMono(.callout))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                     .focused($pathFocused)
                     .onSubmit { Task { await submit() } }
                     .libraryPathEntry()
@@ -79,33 +83,36 @@ struct LibraryRegisterView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
             .background(
-                Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .circular)
+                    .fill(AngelPalette.recessed(scheme))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .circular)
                     .strokeBorder(fieldBorder, lineWidth: pathFocused ? 1.5 : 1)
             )
             if let validation = model.validationMessage {
-                Label(validation, systemImage: "exclamationmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 6) {
+                    PixelIcon(glyph: .warning, size: 11, color: AngelPalette.gold(scheme))
+                    Text(validation)
+                        .font(AngelFont.mono(.caption))
+                        .foregroundStyle(AngelPalette.gold(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text("The folder name becomes the workspace name.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(AngelFont.mono(.caption2))
+                    .foregroundStyle(AngelPalette.muted(scheme))
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme).opacity(0.94),
+            border: pathFocused
+                ? AngelPalette.lavender(scheme).opacity(0.75)
+                : AngelPalette.lavender(scheme).opacity(scheme == .dark ? 0.42 : 0.5),
+            corner: 6,
+            shadowOffset: 4
         )
     }
 
@@ -115,19 +122,16 @@ struct LibraryRegisterView: View {
         } label: {
             HStack(spacing: 8) {
                 if model.isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
+                    PixelSpinner(size: 14, color: scheme == .dark ? AngelPalette.canvas(scheme) : .white)
                 } else {
-                    Image(systemName: "folder.badge.plus")
+                    PixelIcon(glyph: .folder, size: 12)
                 }
-                Text(model.isSubmitting ? "Registering…" : "Register Workspace")
+                Text(model.isSubmitting ? "REGISTERING…" : "REGISTER WORKSPACE")
+                    .tracking(0.8)
             }
-            .font(.system(.body, design: .rounded, weight: .semibold))
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 3)
         }
-        .buttonStyle(.glassProminent)
-        .controlSize(.large)
+        .buttonStyle(LibraryPixelButtonStyle(prominent: true))
         .disabled(!model.canSubmit)
     }
 
@@ -150,15 +154,12 @@ struct LibraryRegisterView: View {
     }
 
     private func tip(symbol: String, text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(LibraryTheme.iris)
-                .frame(width: 18)
-                .accessibilityHidden(true)
+        HStack(alignment: .top, spacing: 9) {
+            LibrarySymbolIcon(symbol: symbol, size: 12, color: AngelPalette.lavender(scheme))
+                .frame(width: 18, height: 16)
             Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(AngelFont.body(.caption))
+                .foregroundStyle(AngelPalette.muted(scheme))
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignmentLeading()
         }
@@ -167,8 +168,8 @@ struct LibraryRegisterView: View {
     // MARK: Actions
 
     private var fieldBorder: Color {
-        if model.validationMessage != nil { return Color.orange.opacity(0.7) }
-        return pathFocused ? LibraryTheme.iris.opacity(0.75) : Color.primary.opacity(0.08)
+        if model.validationMessage != nil { return AngelPalette.gold(scheme).opacity(0.75) }
+        return pathFocused ? AngelPalette.lavender(scheme).opacity(0.8) : AngelPalette.border(scheme)
     }
 
     private func focusSoon() async {

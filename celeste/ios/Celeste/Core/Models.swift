@@ -41,6 +41,11 @@ struct ModelConfig: Codable, Hashable, Sendable {
     let provider: String
     let model: String
     @ReasoningValue var reasoning: String? = nil
+
+    // The server stores one favorite per provider/model pair, including its reasoning.
+    func sameModel(as other: ModelConfig?) -> Bool {
+        provider == other?.provider && model == other?.model
+    }
 }
 
 struct SessionOptions: Codable, Hashable, Sendable {
@@ -60,14 +65,10 @@ struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
     let approval: String
 }
 
-struct ProviderInfo: Decodable, Identifiable, Sendable {
-    let id: String
-    let models: [String]
-}
-
 struct Preferences: Decodable, Sendable {
     let model: ModelConfig?
     let worker: ModelConfig?
+    var favourites: [ModelConfig]? = nil
 }
 
 enum ThreadTarget: Hashable, Sendable {

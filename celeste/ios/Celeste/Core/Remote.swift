@@ -37,7 +37,7 @@ struct Pairing: Sendable {
     }
 }
 
-// A fresh certificate is made on every remote up. Trust only its exact DER
+// Each pairing keeps its certificate across restarts. Trust only its exact DER
 // fingerprint, delivered out of band with the secret, even on a trusted VPN.
 private final class PinnedDelegate: NSObject, URLSessionTaskDelegate {
     let pin: String

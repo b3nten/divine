@@ -1,45 +1,48 @@
 import SwiftUI
 
-/// Live thread chat for one Celeste thread. Pushed into the app's existing
-/// NavigationStack; the library chooses the model/session and hands us either
-/// an existing thread to attach to or creation options for a new one.
 struct ChatView: View {
-    @StateObject private var store: ChatStore
+    @ObservedObject var store: ChatStore
+    @EnvironmentObject private var sessionModel: LibrarySessionModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @State private var renaming = false
+    @State private var newTitle = ""
+    @State private var deleting = false
     @FocusState private var composerFocused: Bool
 
     @State private var showModelDetails = false
     @State private var viewedAttachment: ViewedAttachment?
+    @State private var burstOverrides: [String: Bool] = [:]
+    @State private var route: ChatRoute?
     @State private var followTail = true
     @State private var isAtBottom = true
     @State private var hasNewBelow = false
-    @State private var distanceFromBottom: CGFloat = 0
+    @State private var tailZone: ScrollTailZone = .nearBottom
+    @State private var visibleSegmentCount: Int = 25
     @State private var lastRevision = 0
     @State private var scrollRequest = 0
 
     private let bottomID = "celeste-chat-bottom"
+    private let pageSize = 25
 
-    init(remote: Remote, workspace: Workspace, session: SessionInfo, target: ThreadTarget) {
-        _store = StateObject(
-            wrappedValue: ChatStore(
-                remote: remote, workspace: workspace, session: session, target: target))
+    private enum ScrollTailZone: Equatable {
+        case nearBottom // < 40pt
+        case atBottom   // 40..<70pt
+        case away       // >= 70pt
     }
 
     var body: some View {
         ZStack {
             CelesteChatBackdrop(mood: store.transcript.haloMood(connection: store.phase))
-            if store.transcript.isEmpty && !store.transcript.active {
-                ScrollView {
-                    ChatEmptyState(
-                        workspaceName: store.workspace.name,
-                        modelLine: store.catalogModelLabel,
-                        onSuggestion: { suggestion in
-                            store.draft = suggestion
-                            composerFocused = true
-                        })
-                        .padding(.horizontal, 16)
+            if store.transcript.isEmpty && !store.transcript.active && !store.isConnected {
+                VStack(spacing: 10) {
+                    PixelSpinner(size: 18, color: AngelPalette.lavender(scheme))
+                    Text("LOADING…")
+                        .font(AngelFont.tag(10.5))
+                        .tracking(1.0)
+                        .foregroundStyle(AngelPalette.muted(scheme))
                 }
-                .defaultScrollAnchor(.center, for: .alignment)
-                .scrollDismissesKeyboard(.interactively)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 // Mount the transcript with the initial snapshot. A full-height
                 // placeholder in this lazy stack can leave the offset past the
@@ -56,8 +59,7 @@ struct ChatView: View {
                     followTail = true
                     hasNewBelow = false
                     scrollRequest += 1
-                },
-                onShowModelDetails: { showModelDetails = true })
+                })
         }
         .navigationTitle(store.title)
         .navigationSubtitle(store.subtitle)
@@ -65,94 +67,346 @@ struct ChatView: View {
         .toolbar { toolbar }
         .onAppear { store.activate() }
         .onDisappear { store.deactivate() }
+        .alert("Rename Thread", isPresented: $renaming) {
+            TextField("Thread title", text: $newTitle)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                if let id = store.threadID { Task { await sessionModel.rename(id, to: newTitle) } }
+            }
+            .disabled(LibrarySupport.trimmed(newTitle).isEmpty)
+        }
+        .confirmationDialog("Delete this thread?", isPresented: $deleting, titleVisibility: .visible) {
+            Button("Delete Thread", role: .destructive) {
+                guard let id = store.threadID else { return }
+                Task { if await sessionModel.delete(id) { dismiss() } }
+            }
+        } message: {
+            Text("This permanently removes “\(store.title)” and its history.")
+        }
+        .onChange(of: store.session) { _, updated in sessionModel.updateSession(updated) }
+        .onChange(of: sessionModel.errorMessage) { _, error in
+            if let error, !sessionModel.showingThreads { store.showError(error) }
+        }
         .sheet(isPresented: $showModelDetails) {
             ModelDetailsSheet(store: store)
         }
         .sheet(item: $viewedAttachment) { item in
             AttachmentViewer(attachment: item.attachment)
         }
+        .sheet(item: $route) { route in
+            routeSheet(route)
+        }
     }
 
     // MARK: Transcript
 
     private var chatScroll: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(store.transcript.entries) { entry in
-                        ChatEntryRow(
-                            entry: entry,
-                            approvals: store.transcript.approvals,
-                            onOpenAttachment: { attachment in
-                                viewedAttachment = ViewedAttachment(attachment: attachment)
-                            })
-                        .id(entry.id)
-                    }
+        let segments = store.timelineSegments
+        let markers = store.timelineMarkers
+        let total = segments.count
+        let startIndex = max(0, total - visibleSegmentCount)
+        let visibleSegments = startIndex > 0 ? Array(segments[startIndex...]) : segments
+        let showsMinimap = total >= 6
+        return ScrollViewReader { proxy in
+            ZStack(alignment: .trailing) {
+                ScrollView {
+                    // Use an eager `VStack` over the tail window rather than
+                    // `LazyVStack`: SwiftUI's `LazyVStack` + bottom anchoring
+                    // mis-estimates variable-height Markdown/burst rows on
+                    // initial load (landing below the content until dragged)
+                    // and glitches when expanding rows in flight.
+                    VStack(alignment: .leading, spacing: 0) {
+                        if startIndex > 0 {
+                            loadEarlierHeader(
+                                hiddenCount: startIndex,
+                                anchorID: visibleSegments.first?.id,
+                                proxy: proxy
+                            )
+                            .padding(.bottom, 12)
+                        }
 
-                    ChatLiveSection(transcript: store.transcript)
+                        ForEach(Array(visibleSegments.enumerated()), id: \.element.id) { localIndex, segment in
+                            let globalIndex = startIndex + localIndex
+                            let previous = globalIndex > 0 ? segments[globalIndex - 1] : nil
+                            SettledSegmentRow(
+                                segment: segment,
+                                previous: previous,
+                                approvals: approvals(for: segment),
+                                burstExpanded: segment.burst.map(isBurstExpanded) ?? false,
+                                onToggleBurst: { if let burst = segment.burst { toggleBurst(burst) } },
+                                onOpenAttachment: { attachment in
+                                    viewedAttachment = ViewedAttachment(attachment: attachment)
+                                },
+                                onOpenFile: openFile,
+                                onSelectTool: { tool in route = .tool(tool) }
+                            )
+                            .equatable()
+                            .padding(.top, localIndex == 0 ? 0 : gap(previous: previous!, current: segment))
+                            .id(segment.id)
+                        }
+
+                        ChatLiveSection(
+                            transcript: store.transcript,
+                            showsAssistantHeader: showsLiveAssistantHeader(after: segments.last)
+                        )
+                        .padding(.top, visibleSegments.isEmpty ? 0 : 12)
                         .id("chat-live")
 
-                    Color.clear
-                        .frame(height: 1)
-                        .id(bottomID)
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomID)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.trailing, showsMinimap ? 12 : 0)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 8)
-                .animation(.snappy(duration: 0.26), value: store.transcript.entries.count)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .defaultScrollAnchor(.bottom)
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                let visibleBottom = geometry.contentOffset.y
-                    + geometry.containerSize.height
-                    - geometry.contentInsets.bottom
-                return max(0, geometry.contentSize.height - visibleBottom)
-            } action: { _, distance in
-                distanceFromBottom = distance
-                let atBottom = distance < 70
-                if atBottom != isAtBottom { isAtBottom = atBottom }
-                if distance < 40 {
+                .scrollDismissesKeyboard(.interactively)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .task(id: store.snapshotGeneration) {
+                    visibleSegmentCount = pageSize
                     followTail = true
+                    isAtBottom = true
                     hasNewBelow = false
+                    lastRevision = store.transcript.revision
+                    proxy.scrollTo(bottomID, anchor: .bottom)
                 }
-            }
-            .onScrollPhaseChange { _, newPhase in
-                switch newPhase {
-                case .tracking, .interacting:
-                    if distanceFromBottom > 70 { followTail = false }
-                case .idle:
-                    if distanceFromBottom < 70 {
+                .onScrollGeometryChange(for: ScrollTailZone.self) { geometry in
+                    let distance = max(0, geometry.contentSize.height - geometry.visibleRect.maxY)
+                    if distance < 40 { return .nearBottom }
+                    if distance < 70 { return .atBottom }
+                    return .away
+                } action: { _, zone in
+                    tailZone = zone
+                    let atBottom = zone != .away
+                    if atBottom != isAtBottom { isAtBottom = atBottom }
+                    if zone == .nearBottom {
                         followTail = true
                         hasNewBelow = false
                     }
-                default:
-                    break
                 }
-            }
-            .onChange(of: store.transcript.revision) { _, revision in
-                guard revision != lastRevision else { return }
-                lastRevision = revision
-                if followTail {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
-                } else {
-                    hasNewBelow = true
+                .onScrollPhaseChange { _, newPhase in
+                    switch newPhase {
+                    case .tracking, .interacting:
+                        if tailZone == .away { followTail = false }
+                    case .idle:
+                        if tailZone != .away {
+                            followTail = true
+                            hasNewBelow = false
+                        }
+                    default:
+                        break
+                    }
                 }
-            }
-            .onChange(of: scrollRequest) { _, _ in
-                withAnimation(.easeOut(duration: 0.25)) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                .onChange(of: store.transcript.revision) { _, revision in
+                    guard revision != lastRevision else { return }
+                    lastRevision = revision
+                    if followTail {
+                        proxy.scrollTo(bottomID, anchor: .bottom)
+                    } else {
+                        hasNewBelow = true
+                    }
                 }
-            }
-            .onChange(of: composerFocused) { _, focused in
-                guard focused, followTail else { return }
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 280_000_000)
-                    guard followTail else { return }
-                    withAnimation(.easeOut(duration: 0.22)) {
+                .onChange(of: scrollRequest) { _, _ in
+                    withAnimation(.easeOut(duration: 0.25)) {
                         proxy.scrollTo(bottomID, anchor: .bottom)
                     }
                 }
+                .onChange(of: composerFocused) { _, focused in
+                    guard focused, followTail else { return }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 280_000_000)
+                        guard followTail else { return }
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(bottomID, anchor: .bottom)
+                        }
+                    }
+                }
+
+                if showsMinimap {
+                    minimap(markers: markers, segments: segments, startIndex: startIndex, proxy: proxy)
+                        .padding(.trailing, 2)
+                }
+            }
+        }
+        .id(store.snapshotGeneration)
+    }
+
+    private func loadEarlierHeader(
+        hiddenCount: Int,
+        anchorID: String?,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        Button {
+            AngelHaptics.tap()
+            expandWindow(anchorID: anchorID, proxy: proxy)
+        } label: {
+            HStack(spacing: 7) {
+                PixelIcon(glyph: .arrowUp, size: 11, color: AngelPalette.lavender(scheme))
+                Text("LOAD EARLIER · \(hiddenCount) MORE")
+                    .font(AngelFont.tag(10))
+                    .tracking(0.8)
+                    .foregroundStyle(AngelPalette.lavender(scheme))
+            }
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .pixelPanel(fill: AngelPalette.surface(scheme), corner: 12, shadowOffset: 0)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func expandWindow(anchorID: String?, proxy: ScrollViewProxy) {
+        followTail = false
+        visibleSegmentCount += pageSize
+        guard let anchorID else { return }
+        Task { @MainActor in
+            await Task.yield()
+            proxy.scrollTo(anchorID, anchor: .top)
+        }
+    }
+
+    private func approvals(for segment: TranscriptSegment) -> [ChatApproval] {
+        guard !store.transcript.approvals.isEmpty else { return [] }
+        switch segment {
+        case .single(.tool(let tool)):
+            return store.transcript.approvals.filter { $0.call.id == tool.id }
+        case .burst(let burst):
+            let ids = Set(burst.items.compactMap { item -> String? in
+                if case .tool(let tool) = item { return tool.id }
+                return nil
+            })
+            return store.transcript.approvals.filter { ids.contains($0.call.id) }
+        default:
+            return []
+        }
+    }
+
+    private func gap(previous: TranscriptSegment, current: TranscriptSegment) -> CGFloat {
+        ChatTimeline.segmentGap(previous: previous, current: current)
+    }
+
+    private func isBurstExpanded(_ burst: WorkBurst) -> Bool {
+        if let override = burstOverrides[burst.id] { return override }
+        return burst.active || burst.needsApproval
+    }
+
+    private func toggleBurst(_ burst: WorkBurst) {
+        burstOverrides[burst.id] = !isBurstExpanded(burst)
+    }
+
+    private func showsLiveAssistantHeader(after previous: TranscriptSegment?) -> Bool {
+        guard let previous else { return true }
+        switch previous {
+        case .burst: return false
+        case .single(.assistantText), .single(.reasoning): return false
+        default: return true
+        }
+    }
+
+    // MARK: Minimap
+
+    private func minimap(
+        markers: [MinimapMarker],
+        segments: [TranscriptSegment],
+        startIndex: Int,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .topLeading) {
+                Rectangle()
+                    .fill(AngelPalette.border(scheme).opacity(0.32))
+                    .frame(width: 2, height: max(0, geometry.size.height - 8))
+                    .offset(x: 4, y: 4)
+                ForEach(markers) { marker in
+                    Button {
+                        AngelHaptics.tick()
+                        followTail = false
+                        if let idx = segments.firstIndex(where: { $0.id == marker.segmentID }),
+                           idx < startIndex {
+                            visibleSegmentCount = max(visibleSegmentCount, segments.count - idx + 10)
+                            Task { @MainActor in
+                                await Task.yield()
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    proxy.scrollTo(marker.segmentID, anchor: .top)
+                                }
+                            }
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo(marker.segmentID, anchor: .top)
+                            }
+                        }
+                    } label: {
+                        Rectangle()
+                            .fill(minimapTint(marker.kind))
+                            .frame(width: minimapWidth(marker.kind), height: 3)
+                            .frame(width: 10, height: 12)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(
+                        x: 0,
+                        y: max(
+                            0,
+                            min(
+                                geometry.size.height - 12,
+                                geometry.size.height * marker.offset - 6)))
+                    .accessibilityLabel("Jump to \(marker.preview)")
+                }
+            }
+        }
+        .frame(width: 10)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Transcript minimap")
+    }
+
+    private func minimapTint(_ kind: MinimapMarkerKind) -> Color {
+        switch kind {
+        case .user: return AngelPalette.rose(scheme)
+        case .burst: return AngelPalette.lavender(scheme)
+        case .approval: return AngelPalette.gold(scheme)
+        case .error: return AngelPalette.crimson(scheme)
+        }
+    }
+
+    private func minimapWidth(_ kind: MinimapMarkerKind) -> CGFloat {
+        switch kind {
+        case .user: return 6
+        case .burst: return 5
+        case .approval, .error: return 8
+        }
+    }
+
+    // MARK: Routes & sheets
+
+    private var openFile: ((String) -> Void)? {
+        guard store.workspace.directory != nil else { return nil }
+        return { rawPath in
+            let path = ChatTimeline.workspacePath(rawPath)
+            guard !path.isEmpty else { return }
+            route = .file(path: path, name: ChatTimeline.basename(path))
+        }
+    }
+
+    @ViewBuilder
+    private func routeSheet(_ route: ChatRoute) -> some View {
+        switch route {
+        case .tool(let tool):
+            ToolDetailSheet(
+                tool: tool,
+                approval: store.transcript.approvals.first { $0.id == tool.approvalID },
+                onOpenFile: openFile)
+        case .file(let path, let name):
+            NavigationStack {
+                FileScreen(
+                    remote: store.remote,
+                    workspace: store.workspace,
+                    path: path,
+                    name: name)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { self.route = nil }
+                        }
+                    }
             }
         }
     }
@@ -161,8 +415,34 @@ struct ChatView: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button("Threads", systemImage: "list.bullet") {
+                composerFocused = false
+                sessionModel.showingThreads = true
+            }
+            .disabled((store.threadID == nil && store.phase.isBusy) || sessionModel.isLoading)
             Menu {
+                if let id = store.threadID {
+                    Section {
+                        Button("Rename Thread", systemImage: "pencil") {
+                            newTitle = store.title
+                            renaming = true
+                        }
+                        Button("Fork Thread", systemImage: "arrow.triangle.branch") {
+                            Task { await sessionModel.fork(id) }
+                        }
+                        if let main = sessionModel.session.main_thread_id, main != id {
+                            Button("Promote to Main", systemImage: "star") {
+                                Task { await sessionModel.promote(id) }
+                            }
+                        }
+                        Button("Delete Thread", systemImage: "trash", role: .destructive) {
+                            deleting = true
+                        }
+                        .disabled(store.isActiveTurn)
+                    }
+                    .disabled(sessionModel.isLoading)
+                }
                 if store.workspace.directory != nil {
                     NavigationLink {
                         FilesView(remote: store.remote, workspace: store.workspace)
@@ -184,7 +464,7 @@ struct ChatView: View {
                     Button {
                         showModelDetails = true
                     } label: {
-                        Label("Model Details", systemImage: "slider.horizontal.3")
+                        Label("Thread Info", systemImage: "info.circle")
                     }
                     Button {
                         store.requestStatus()
@@ -201,6 +481,7 @@ struct ChatView: View {
                     }
                     .disabled(store.transcript.isEmpty && !store.transcript.active)
                 }
+                VibePickerSection()
                 Section {
                     Button {
                         store.manualReconnect()
@@ -216,114 +497,46 @@ struct ChatView: View {
     }
 }
 
+private enum ChatRoute: Identifiable {
+    case tool(ToolEntry)
+    case file(path: String, name: String)
+
+    var id: String {
+        switch self {
+        case .tool(let tool): "tool:\(tool.id)"
+        case .file(let path, _): "file:\(path)"
+        }
+    }
+}
+
 private struct ViewedAttachment: Identifiable {
     let id = UUID()
     let attachment: ChatAttachment
-}
-
-// MARK: - Empty state
-
-struct ChatEmptyState: View {
-    let workspaceName: String
-    let modelLine: String
-    let onSuggestion: (String) -> Void
-
-    private let suggestions: [(symbol: String, text: String)] = [
-        ("map", "Give me a tour of this workspace"),
-        ("checklist", "What should we work on next?"),
-        ("clock.arrow.circlepath", "Summarize what changed recently"),
-    ]
-
-    var body: some View {
-        VStack(spacing: 18) {
-            Spacer(minLength: 20)
-
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color.accentColor.opacity(0.26), .clear],
-                            center: .center,
-                            startRadius: 2,
-                            endRadius: 58)
-                    )
-                    .frame(width: 112, height: 112)
-                CelesteMark(size: 56)
-                    .shadow(color: Color.accentColor.opacity(0.35), radius: 14, x: 0, y: 6)
-            }
-
-            VStack(spacing: 6) {
-                Text("Ask Celeste anything")
-                    .font(.system(.title2, design: .rounded).weight(.bold))
-                Text("Working in \(workspaceName)")
-                    .font(.system(.subheadline, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text(modelLine)
-                    .font(.system(.caption, design: .rounded).weight(.medium))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
-            .multilineTextAlignment(.center)
-
-            VStack(spacing: 8) {
-                ForEach(suggestions, id: \.text) { suggestion in
-                    Button {
-                        onSuggestion(suggestion.text)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: suggestion.symbol)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 20)
-                            Text(suggestion.text)
-                                .font(.system(.subheadline, design: .rounded).weight(.medium))
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: 0)
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: 340)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.primary.opacity(0.05))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Puts this prompt in the message field")
-                }
-            }
-            .padding(.horizontal, 6)
-
-            Spacer(minLength: 20)
-        }
-        .frame(maxWidth: .infinity)
-    }
 }
 
 // MARK: - Celestial backdrop
 
 struct CelesteChatBackdrop: View {
     var mood: HaloMood = .idle
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var scheme
+    @State private var haloMounted = false
 
     var body: some View {
-        // Bed draws on the top half of the chat panel. Do not layer another
-        // gradient or artificial stars on top of the shader's glints.
+        // Bed draws the halo on the top half of the chat panel. Only mount the
+        // Metal `MTKView` once a turn actually becomes active so idle threads
+        // push onto the navigation stack with zero Metal view setup.
         GeometryReader { proxy in
-            CelesteHalo(mood: mood)
-                .frame(width: proxy.size.width, height: proxy.size.height * 0.5)
+            if haloMounted || mood != .idle {
+                CelesteHalo(mood: mood)
+                    .frame(width: proxy.size.width, height: proxy.size.height * 0.58)
+            }
         }
-        .background(colorScheme == .dark ? Color.black : Color.white)
+        .onChange(of: mood, initial: true) { _, next in
+            if next != .idle && !haloMounted {
+                haloMounted = true
+            }
+        }
+        .background(AngelPalette.canvasGradient(scheme).ignoresSafeArea())
         // Start at the panel's first visible row, below the navigation bar.
         .ignoresSafeArea(.container, edges: .bottom)
         .allowsHitTesting(false)
@@ -364,5 +577,52 @@ struct SparkleField: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// Equatable wrapper around a settled transcript segment so live streaming
+/// token ticks skip diffing every unchanged settled message in the `VStack`.
+private struct SettledSegmentRow: View, Equatable {
+    let segment: TranscriptSegment
+    let previous: TranscriptSegment?
+    let approvals: [ChatApproval]
+    let burstExpanded: Bool
+    let onToggleBurst: () -> Void
+    let onOpenAttachment: (ChatAttachment) -> Void
+    let onOpenFile: ((String) -> Void)?
+    let onSelectTool: (ToolEntry) -> Void
+
+    static func == (lhs: SettledSegmentRow, rhs: SettledSegmentRow) -> Bool {
+        lhs.segment == rhs.segment
+            && lhs.previous == rhs.previous
+            && lhs.approvals == rhs.approvals
+            && lhs.burstExpanded == rhs.burstExpanded
+    }
+
+    var body: some View {
+        switch segment {
+        case .single(let item):
+            TimelineItemRow(
+                item: item,
+                approvals: approvals,
+                showsAssistantHeader: ChatTimeline.showsAssistantHeader(
+                    previous: previous,
+                    current: segment
+                ),
+                onOpenAttachment: onOpenAttachment,
+                onOpenFile: onOpenFile,
+                onSelectTool: onSelectTool
+            )
+        case .burst(let burst):
+            WorkBurstRow(
+                burst: burst,
+                approvals: approvals,
+                isExpanded: burstExpanded,
+                onToggle: onToggleBurst,
+                onOpenFile: onOpenFile,
+                onOpenAttachment: onOpenAttachment,
+                onSelectTool: onSelectTool
+            )
+        }
     }
 }

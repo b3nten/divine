@@ -394,7 +394,9 @@ struct ChatApplyEffects: Equatable, Sendable {
 
 struct ChatTranscript: Equatable, Sendable {
     var threadID: UInt64? = nil
-    var entries: [ChatEntry] = []
+    var entries: [ChatEntry] = [] {
+        didSet { entriesRevision &+= 1 }
+    }
     var live = ChatLiveState()
     var queue: [WirePendingMessage] = []
     var approvals: [ChatApproval] = []
@@ -406,6 +408,9 @@ struct ChatTranscript: Equatable, Sendable {
     var subagents: SubagentSnapshot? = nil
     var cancelling: Bool = false
     var revision: Int = 0
+    /// Increments only when `entries` mutates (not on live streaming token
+    /// deltas), so timeline projection can skip rebuilding during streaming.
+    private(set) var entriesRevision: Int = 0
 
     private var nextID: Int = 1
 

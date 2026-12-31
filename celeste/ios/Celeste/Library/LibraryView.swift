@@ -12,6 +12,7 @@ struct LibraryView: View {
 
     @StateObject private var model: LibraryModel
     @StateObject private var router: LibraryRouter
+    @Environment(\.colorScheme) private var scheme
 
     init(remote: Remote, host: String, disconnect: @escaping () -> Void) {
         self.remote = remote
@@ -28,6 +29,7 @@ struct LibraryView: View {
                     destination(for: route)
                 }
         }
+        .tint(AngelPalette.lavender(scheme))
         .environmentObject(router)
         .onChange(of: router.path.count) { oldCount, newCount in
             if newCount < oldCount {
@@ -51,12 +53,6 @@ struct LibraryView: View {
             TerminalView(remote: remote, workspace: workspace)
         case .session(let workspace, let session):
             LibrarySessionView(remote: remote, workspace: workspace, session: session)
-        case .newThread(let workspace, let session):
-            LibraryComposerView(remote: remote, workspace: workspace, session: session)
-        case .thread(let workspace, let session, let thread):
-            LibraryThreadView(remote: remote, workspace: workspace, session: session, thread: thread)
-        case .chat(let workspace, let session, let target):
-            ChatView(remote: remote, workspace: workspace, session: session, target: target)
         }
     }
 }
@@ -66,6 +62,7 @@ struct LibraryView: View {
 private struct LibraryHomeContent: View {
     @ObservedObject var model: LibraryModel
     @EnvironmentObject private var router: LibraryRouter
+    @Environment(\.colorScheme) private var scheme
     let disconnect: () -> Void
 
     @State private var confirmDisconnect = false
@@ -82,6 +79,7 @@ private struct LibraryHomeContent: View {
                 workspaceList
             }
         }
+        .background(AngelPalette.canvas(scheme).ignoresSafeArea())
         .navigationTitle("Library")
         .searchable(text: $model.query, prompt: "Filter workspaces")
         .toolbar { toolbar }
@@ -97,7 +95,7 @@ private struct LibraryHomeContent: View {
             Button("Disconnect", role: .destructive) { disconnect() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("You'll need a fresh pairing code from celeste remote up to reconnect.")
+            Text("This device will forget the pairing. Run celeste remote up on your computer to see the code again.")
         }
     }
 
@@ -109,8 +107,9 @@ private struct LibraryHomeContent: View {
                 LibraryHostCard(host: model.host, status: model.status) {
                     confirmDisconnect = true
                 }
+                .pixelPlainRow()
             } footer: {
-                Text("Paired over Tailscale. Traffic is pinned to this host's certificate.")
+                PixelListFooter(text: "Paired over Tailscale. Traffic is pinned to this host's certificate.")
             }
 
             if let error = model.errorMessage {
@@ -120,8 +119,7 @@ private struct LibraryHomeContent: View {
                         retry: { Task { await model.refresh() } },
                         dismiss: { model.dismissError() }
                     )
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                    .pixelPlainRow()
                 }
             }
 
@@ -138,7 +136,7 @@ private struct LibraryHomeContent: View {
                         secondarySymbol: "arrow.clockwise",
                         secondaryAction: { Task { await model.refresh() } }
                     )
-                    .libraryFloatingRow()
+                    .pixelPlainRow()
                 } else if model.visibleWorkspaces.isEmpty {
                     LibraryEmptyCard(
                         symbol: "sparkle.magnifyingglass",
@@ -148,12 +146,21 @@ private struct LibraryHomeContent: View {
                         actionSymbol: "xmark.circle",
                         action: { model.query = "" }
                     )
-                    .libraryFloatingRow()
+                    .pixelPlainRow()
                 } else {
                     ForEach(model.visibleWorkspaces) { workspace in
                         NavigationLink(value: LibraryRoute.workspace(workspace)) {
-                            LibraryWorkspaceRow(workspace: workspace)
+                            HStack(spacing: 8) {
+                                LibraryWorkspaceRow(workspace: workspace)
+                                PixelIcon(
+                                    glyph: .chevronRight,
+                                    size: 9,
+                                    color: AngelPalette.muted(scheme)
+                                )
+                            }
                         }
+                        .navigationLinkIndicatorVisibility(.hidden)
+                        .pixelListRow()
                     }
                 }
             } header: {
@@ -166,10 +173,11 @@ private struct LibraryHomeContent: View {
                 }
             } footer: {
                 if !model.workspaces.isEmpty {
-                    Text("Each workspace maps to a folder on your host. Open one for sessions, files, Git and terminal.")
+                    PixelListFooter(text: "Each workspace maps to a folder on your host. Open one for sessions, files, Git and terminal.")
                 }
             }
         }
+        .pixelListCanvas()
         .refreshable { await model.refresh() }
     }
 
@@ -177,15 +185,20 @@ private struct LibraryHomeContent: View {
 
     private var loadingState: some View {
         VStack(spacing: 16) {
-            LibraryEmblem(symbol: "sparkles", size: 64, sparkle: true)
-            ProgressView()
-            VStack(spacing: 4) {
-                Text("Reaching your host")
-                    .font(.system(.headline, design: .rounded, weight: .semibold))
-                Text(model.host)
-                    .font(.libraryMono(.footnote))
-                    .foregroundStyle(.secondary)
+            AnimatedCelesteMark(size: 52, isAnimating: true)
+            HStack(spacing: 8) {
+                PixelSpinner(size: 16)
+                Text("REACHING HOST")
+                    .font(AngelFont.display(.subheadline, weight: .bold))
+                    .tracking(1.0)
+                    .foregroundStyle(AngelPalette.lavender(scheme))
             }
+            Text(model.host)
+                .font(.libraryMono(.footnote))
+                .foregroundStyle(AngelPalette.muted(scheme))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
@@ -233,6 +246,8 @@ private struct LibraryHomeContent: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                Divider()
+                VibePickerSection()
                 Divider()
                 Button(role: .destructive) {
                     confirmDisconnect = true

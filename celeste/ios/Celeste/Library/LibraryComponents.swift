@@ -2,116 +2,277 @@ import SwiftUI
 
 // Reusable pieces of the library UI: emblems, rows, cards and banners.
 
+// MARK: - Pixel glyph mapping
+
+/// Maps the SF Symbol names used across the library to crisp pixel glyphs.
+/// Unmapped names fall back to the system symbol so new call sites still work.
+enum LibraryGlyphMap {
+    static func glyph(for symbol: String) -> PixelGlyph? {
+        switch symbol {
+        case "folder", "folder.fill", "folder.badge.plus", "folder.badge.questionmark", "internaldrive.fill":
+            return .folder
+        case "sparkles", "sparkle", "sparkle.magnifyingglass":
+            return .sparkle
+        case "moon.stars.fill", "moon.stars":
+            return .celeste
+        case "terminal":
+            return .terminal
+        case "antenna.radiowaves.left.and.right", "wifi.slash", "point.3.connected.trianglepath.dotted",
+             "rectangle.portrait.and.arrow.right":
+            return .antenna
+        case "bubble.left.and.bubble.right", "bubble.left.and.bubble.right.fill":
+            return .chat
+        case "exclamationmark.bubble":
+            return .warning
+        case "square.stack.3d.up.fill", "square.stack.3d.up":
+            return .folder
+        case "arrow.triangle.branch":
+            return .gitBranch
+        case "square.and.pencil":
+            return .write
+        case "pencil":
+            return .edit
+        case "trash":
+            return .cross
+        case "arrow.clockwise":
+            return .refresh
+        case "xmark", "xmark.circle", "xmark.circle.fill":
+            return .cross
+        case "checkmark", "checkmark.circle.fill":
+            return .check
+        case "exclamationmark.triangle", "exclamationmark.triangle.fill", "exclamationmark.circle.fill":
+            return .warning
+        case "lock", "lock.fill":
+            return .lock
+        case "plus", "plus.circle", "plus.circle.fill":
+            return .plus
+        case "star", "star.fill":
+            return .star4
+        case "chevron.right", "arrow.right":
+            return .chevronRight
+        case "chevron.down":
+            return .chevronDown
+        case "doc.on.doc":
+            return .copy
+        case "paperclip":
+            return .paperclip
+        case "sliders.horizontal.3", "cpu":
+            return .sliders
+        case "person.2", "person.2.fill":
+            return .workers
+        case "keyboard", "tv":
+            return .keyboard
+        case "bolt", "bolt.fill":
+            return .bolt
+        case "shield", "shield.fill":
+            return .shield
+        case "eye":
+            return .eye
+        case "arrow.up", "arrow.up.circle.fill":
+            return .arrowUp
+        case "arrow.down":
+            return .arrowDown
+        case "stop.fill":
+            return .stop
+        case "qrcode.viewfinder":
+            return .search
+        case "gyroscope":
+            return .refresh
+        default:
+            return nil
+        }
+    }
+}
+
+/// Renders a pixel glyph when the SF Symbol name is mapped, otherwise falls
+/// back to the system symbol. Passing `color: nil` inherits the foreground.
+struct LibrarySymbolIcon: View {
+    let symbol: String
+    var size: CGFloat = 12
+    var color: Color? = nil
+
+    var body: some View {
+        if let glyph = LibraryGlyphMap.glyph(for: symbol) {
+            PixelIcon(glyph: glyph, size: size, color: color)
+        } else if let color {
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.9, weight: .semibold))
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.9, weight: .semibold))
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 // MARK: - Emblems and small labels
 
-/// Rounded-square emblem with the blue-iris aurora gradient. Optionally carries
-/// a small gold sparkle — the library's restrained celestial mark.
+/// Luminous crystal-glass emblem housing a crisp nearest-neighbor pixel glyph.
+/// Optionally carries a tiny gold pixel star corner accent — the library's
+/// celestial mark.
 struct LibraryEmblem: View {
     let symbol: String
     var tint: Color? = nil
     var size: CGFloat = 44
     var sparkle: Bool = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let radius = max(9, (size * 0.26).rounded())
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                .fill(fill)
+            shape.fill(fill.opacity(scheme == .dark ? 0.85 : 0.92))
+            shape.fill(
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(scheme == .dark ? 0.18 : 0.34), location: 0.0),
+                        .init(color: .clear, location: 0.55),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            glyph
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(scheme == .dark ? 0.35 : 0.72),
+                        border.opacity(0.65),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1
+            )
+        }
+        .overlay(alignment: .topTrailing) {
+            if sparkle {
+                let badgeShape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+                ZStack {
+                    badgeShape.fill(AngelPalette.gold(scheme))
+                    PixelIcon(glyph: .star4, size: sparkleSize * 0.62, color: sparkleInk)
+                }
+                .frame(width: sparkleSize, height: sparkleSize)
+                .overlay(
+                    badgeShape.strokeBorder(Color.white.opacity(0.55), lineWidth: 0.75)
+                )
+                .offset(x: size * 0.10, y: -size * 0.10)
+                .accessibilityHidden(true)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var glyph: some View {
+        if let pixel = LibraryGlyphMap.glyph(for: symbol) {
+            PixelIcon(glyph: pixel, size: glyphSize, color: .white)
+        } else {
             Image(systemName: symbol)
                 .font(.system(size: size * 0.42, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(.white)
         }
-        .frame(width: size, height: size)
-        .overlay(alignment: .topTrailing) {
-            if sparkle {
-                Image(systemName: "sparkle")
-                    .font(.system(size: max(7, size * 0.22), weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: max(15, size * 0.34), height: max(15, size * 0.34))
-                    .background(LibraryTheme.gold, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.7), lineWidth: 0.8))
-                    .offset(x: size * 0.12, y: -size * 0.12)
-                    .accessibilityHidden(true)
-            }
-        }
-        .shadow(color: shadowTint.opacity(0.26), radius: size * 0.16, x: 0, y: size * 0.08)
-        .accessibilityHidden(true)
     }
 
-    private var fill: AnyShapeStyle {
-        if let tint {
-            return AnyShapeStyle(
-                LinearGradient(
-                    colors: [tint, tint.opacity(0.72)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-        }
-        return AnyShapeStyle(LibraryTheme.emblem)
+    /// Snap pixel icons to a 12px grid so every bitmap cell stays crisp.
+    private var glyphSize: CGFloat {
+        let snapped = (size * 0.48 / 12).rounded() * 12
+        return min(size * 0.72, max(12, snapped))
     }
 
-    private var shadowTint: Color { tint ?? LibraryTheme.iris }
+    private var sparkleSize: CGFloat { max(14, size * 0.34) }
+
+    private var sparkleInk: Color {
+        scheme == .dark ? AngelPalette.canvas(scheme) : .white
+    }
+
+    private var fill: Color {
+        if let tint { return tint }
+        return scheme == .dark
+            ? Color(red: 0.25, green: 0.14, blue: 0.43)
+            : Color(red: 0.38, green: 0.21, blue: 0.60)
+    }
+
+    private var border: Color {
+        if let tint { return tint.opacity(0.9) }
+        return scheme == .dark
+            ? AngelPalette.lavender(scheme).opacity(0.85)
+            : Color(red: 0.78, green: 0.63, blue: 0.96)
+    }
 }
 
 /// Small tracked uppercase label used above titles.
 struct LibraryOverline: View {
     let text: String
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Text(text.uppercased())
-            .font(.system(.caption2, design: .rounded, weight: .bold))
-            .tracking(1.1)
-            .foregroundStyle(.secondary)
+            .font(AngelFont.tag(10))
+            .tracking(1.2)
+            .foregroundStyle(AngelPalette.muted(scheme))
     }
 }
 
-/// List section header with a tiny celestial glyph and optional count badge.
+/// List section header with a pixel star, uppercase monospaced title and
+/// optional compact `PixelTag` count badge on the trailing side.
 struct LibrarySectionHeader: View {
     let title: String
     let symbol: String
     var count: Int? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(LibraryTheme.iris)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(.subheadline, design: .rounded, weight: .semibold))
-                .foregroundStyle(.secondary)
+            PixelIcon(glyph: .star4, size: 10, color: AngelPalette.gold(scheme))
+            Text(title.uppercased())
+                .font(AngelFont.tag(11))
+                .tracking(1.1)
+                .foregroundStyle(AngelPalette.lavender(scheme))
+                .lineLimit(1)
+            Spacer(minLength: 6)
             if let count {
-                Text("\(count)")
-                    .font(.system(.caption, design: .rounded, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+                PixelTag(text: "\(count)", tint: AngelPalette.lavender(scheme))
             }
         }
         .textCase(nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(count.map { "\(title), \($0)" } ?? title))
     }
 }
 
-/// Compact capsule for policy, main-thread and count labels.
+/// Compact crisp pixel-bordered chip for policy, main-thread and count labels.
 struct LibraryChip: View {
     let text: String
     let symbol: String
     let tint: Color
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: .bold))
+            LibrarySymbolIcon(symbol: symbol, size: 9, color: tint)
+            Text(text.uppercased())
+                .font(AngelFont.tag(9.5))
+                .tracking(0.6)
                 .foregroundStyle(tint)
-            Text(text)
-                .font(.system(.caption2, design: .rounded, weight: .semibold))
-                .foregroundStyle(.primary)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(tint.opacity(0.14), in: Capsule())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 2, style: .circular)
+                .fill(tint.opacity(scheme == .dark ? 0.16 : 0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 2, style: .circular)
+                .strokeBorder(tint.opacity(0.42), lineWidth: 1)
+        )
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
     }
@@ -119,19 +280,30 @@ struct LibraryChip: View {
 
 struct LibraryHostStatusPill: View {
     let status: LibraryHostStatus
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let statusTint = tint
         HStack(spacing: 5) {
-            Circle()
-                .fill(tint)
+            Rectangle()
+                .fill(statusTint)
                 .frame(width: 6, height: 6)
-            Text(title)
-                .font(.system(.caption2, design: .rounded, weight: .semibold))
-                .foregroundStyle(.primary)
+            Text(title.uppercased())
+                .font(AngelFont.tag(9.5))
+                .tracking(0.6)
+                .foregroundStyle(statusTint)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.15), in: Capsule())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 2, style: .circular)
+                .fill(statusTint.opacity(scheme == .dark ? 0.16 : 0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 2, style: .circular)
+                .strokeBorder(statusTint.opacity(0.42), lineWidth: 1)
+        )
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("Host \(title)"))
@@ -147,9 +319,9 @@ struct LibraryHostStatusPill: View {
 
     private var tint: Color {
         switch status {
-        case .connecting: .blue
-        case .connected: .green
-        case .unreachable: .orange
+        case .connecting: AngelPalette.gold(scheme)
+        case .connected: AngelPalette.mint(scheme)
+        case .unreachable: AngelPalette.crimson(scheme)
         }
     }
 }
@@ -160,13 +332,14 @@ struct LibraryHostCard: View {
     let host: String
     let status: LibraryHostStatus
     let onDisconnect: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .center, spacing: 13) {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center, spacing: 12) {
                 LibraryEmblem(
                     symbol: "antenna.radiowaves.left.and.right",
-                    size: 46,
+                    size: 44,
                     sparkle: true
                 )
                 VStack(alignment: .leading, spacing: 3) {
@@ -180,23 +353,53 @@ struct LibraryHostCard: View {
                 Spacer(minLength: 6)
                 LibraryHostStatusPill(status: status)
             }
-            Divider().opacity(0.5)
+            Rectangle()
+                .fill(AngelPalette.border(scheme).opacity(0.55))
+                .frame(height: 1)
             HStack(spacing: 8) {
-                Label("Pinned TLS · Private network", systemImage: "lock.fill")
-                    .font(.system(.caption, design: .rounded, weight: .medium))
-                    .foregroundStyle(.secondary)
+                PixelTag(text: "Pinned TLS", glyph: .lock, tint: AngelPalette.mint(scheme))
+                Text("PRIVATE NETWORK")
+                    .font(AngelFont.tag(9.5))
+                    .tracking(0.6)
+                    .foregroundStyle(AngelPalette.muted(scheme))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 6)
                 Button(role: .destructive, action: onDisconnect) {
-                    Label("Disconnect", systemImage: "wifi.slash")
-                        .font(.system(.footnote, design: .rounded, weight: .semibold))
+                    HStack(spacing: 5) {
+                        PixelIcon(glyph: .antenna, size: 10, color: AngelPalette.crimson(scheme))
+                        Text("DISCONNECT")
+                            .font(AngelFont.tag(9.5))
+                            .tracking(0.5)
+                            .foregroundStyle(AngelPalette.crimson(scheme))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(AngelPalette.crimson(scheme).opacity(scheme == .dark ? 0.16 : 0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(AngelPalette.crimson(scheme).opacity(0.45), lineWidth: 0.75)
+                    )
                 }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Disconnect"))
             }
         }
-        .padding(.vertical, 4)
+        .padding(14)
+        .background {
+            let heroShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            PixelHolofoilOverlay(
+                cornerRadius: 16,
+                capsule: false,
+                intensityScale: 0.45,
+                animated: true
+            )
+            .clipShape(heroShape)
+        }
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -204,34 +407,39 @@ struct LibraryHostCard: View {
 
 struct LibraryWorkspaceRow: View {
     let workspace: Workspace
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let bound = LibrarySupport.isBound(workspace)
-        HStack(spacing: 12) {
+        HStack(spacing: 11) {
             LibraryEmblem(
                 symbol: bound ? "folder.fill" : "folder.badge.questionmark",
-                tint: bound ? nil : .gray,
-                size: 40
+                tint: bound ? nil : AngelPalette.muted(scheme),
+                size: 38
             )
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(workspace.name)
                         .font(.library(.body, .semibold))
                         .lineLimit(1)
                     if !bound {
-                        LibraryChip(text: "Unbound", symbol: "folder.badge.questionmark", tint: .orange)
+                        LibraryChip(
+                            text: "Unbound",
+                            symbol: "folder.badge.questionmark",
+                            tint: AngelPalette.gold(scheme)
+                        )
                     }
                 }
                 if let directory = workspace.directory, bound {
                     Text(directory)
                         .font(.libraryMono(.caption))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AngelPalette.muted(scheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else {
                     Text("No folder on the host")
-                        .font(.system(.caption, design: .rounded))
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(.caption))
+                        .foregroundStyle(AngelPalette.muted(scheme))
                 }
             }
             Spacer(minLength: 0)
@@ -241,33 +449,29 @@ struct LibraryWorkspaceRow: View {
     }
 }
 
+/// Session row for the workspace screen: pixel chat badge, monospaced
+/// session identifier and a `MAIN` tag when the session has a main thread.
 struct LibrarySessionRow: View {
     let session: SessionInfo
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: 12) {
-            LibraryEmblem(symbol: "moon.stars.fill", size: 40)
+        HStack(spacing: 10) {
+            LibraryEmblem(symbol: "bubble.left.and.bubble.right", size: 32)
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.title)
-                    .font(.library(.body, .semibold))
-                    .lineLimit(3)
+                    .font(.library(.body, .medium))
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 HStack(spacing: 5) {
+                    Text("SESSION #\(session.id)")
+                        .font(AngelFont.tag(9))
+                        .tracking(0.5)
+                        .foregroundStyle(AngelPalette.muted(scheme))
                     if session.main_thread_id != nil {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(LibraryTheme.gold)
-                        Text("Main thread")
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(LibraryTheme.iris)
-                        Text("No threads yet")
+                        PixelTag(text: "Main", glyph: .star4, tint: AngelPalette.gold(scheme))
                     }
                 }
-                .font(.system(.caption, design: .rounded))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
@@ -276,219 +480,15 @@ struct LibrarySessionRow: View {
     }
 }
 
-struct LibraryThreadRow: View {
-    let thread: ThreadInfo
-    let isMain: Bool
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            LibraryEmblem(
-                symbol: emblemSymbol,
-                tint: isMain ? LibraryTheme.gold : nil,
-                size: 38
-            )
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(thread.title)
-                        .font(.library(.body, .semibold))
-                        .lineLimit(3)
-                        .multilineTextAlignmentLeading()
-                    if isMain {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(LibraryTheme.gold)
-                            .accessibilityLabel(Text("Main thread"))
-                    }
-                }
-                Text("\(LibraryProvider.displayName(thread.options.provider)) · \(thread.options.model)")
-                    .font(.libraryMono(.caption))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                HStack(spacing: 5) {
-                    LibraryChip(
-                        text: LibraryPermission.title(for: thread.permission),
-                        symbol: LibraryPermission.symbol(for: thread.permission),
-                        tint: LibraryPermission.tint(for: thread.permission)
-                    )
-                    LibraryChip(
-                        text: LibraryApproval.title(for: thread.approval),
-                        symbol: LibraryApproval.symbol(for: thread.approval),
-                        tint: LibraryApproval.tint(for: thread.approval)
-                    )
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 3)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var emblemSymbol: String {
-        if isMain { return "star.fill" }
-        if thread.parent_thread_id != nil { return "arrow.triangle.branch" }
-        return "bubble.left.fill"
-    }
-}
-
-struct LibraryExploreTile: View {
+struct LibraryConversationTitle: View {
     let title: String
-    let symbol: String
-    let tint: Color
-    var enabled: Bool = true
 
     var body: some View {
-        VStack(spacing: 8) {
-            LibraryEmblem(symbol: symbol, tint: enabled ? tint : .gray, size: 38)
-            Text(title)
-                .font(.system(.subheadline, design: .rounded, weight: .semibold))
-                .foregroundStyle(enabled ? Color.primary : Color.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 13)
-        .padding(.horizontal, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(enabled ? tint.opacity(0.09) : Color.primary.opacity(0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    enabled ? tint.opacity(0.2) : Color.primary.opacity(0.06),
-                    lineWidth: 1
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(enabled ? Text("Opens \(title)") : Text("Needs a folder bound to this workspace"))
-    }
-}
-
-// MARK: - Header cards
-
-struct LibraryWorkspaceHeader: View {
-    let workspace: Workspace
-
-    var body: some View {
-        if let directory = workspace.directory, LibrarySupport.isBound(workspace) {
-            HStack(alignment: .top, spacing: 12) {
-                LibraryEmblem(symbol: "folder.fill", size: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Folder on host")
-                        .font(.system(.caption, design: .rounded, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Text(directory)
-                        .font(.libraryMono(.footnote))
-                        .foregroundStyle(.primary)
-                        .lineLimit(3)
-                        .truncationMode(.middle)
-                        .multilineTextAlignmentLeading()
-                        .textSelection(.enabled)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 2)
-        } else {
-            HStack(alignment: .top, spacing: 12) {
-                LibraryEmblem(symbol: "folder.badge.questionmark", tint: .gray, size: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("No folder bound")
-                        .font(.library(.subheadline, .semibold))
-                    Text("Sessions and chat still work. Files, Git and Terminal need a folder bound on the host.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignmentLeading()
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                Color.orange.opacity(0.10),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-        }
-    }
-}
-
-struct LibrarySessionHeader: View {
-    let session: SessionInfo
-    var onContinue: (() -> Void)? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .top, spacing: 14) {
-                LibraryEmblem(symbol: "moon.stars.fill", size: 48, sparkle: true)
-                Text(session.title)
-                    .font(.system(.title2, design: .rounded, weight: .bold))
-                    .lineLimit(4)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignmentLeading()
-                Spacer(minLength: 0)
-            }
-            if let onContinue {
-                Button(action: onContinue) {
-                    Label("Continue in Chat", systemImage: "bubble.left.and.bubble.right.fill")
-                        .font(.system(.body, design: .rounded, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                }
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-}
-
-struct LibraryThreadHeader: View {
-    let thread: ThreadInfo
-    let isMain: Bool
-    let onOpenChat: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .top, spacing: 14) {
-                LibraryEmblem(
-                    symbol: emblemSymbol,
-                    tint: isMain ? LibraryTheme.gold : nil,
-                    size: 48,
-                    sparkle: isMain
-                )
-                VStack(alignment: .leading, spacing: 3) {
-                    LibraryOverline(text: overline)
-                    Text(thread.title)
-                        .font(.system(.title2, design: .rounded, weight: .bold))
-                        .lineLimit(4)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignmentLeading()
-                }
-                Spacer(minLength: 0)
-            }
-            Button(action: onOpenChat) {
-                Label("Continue in Chat", systemImage: "bubble.left.and.bubble.right.fill")
-                    .font(.system(.body, design: .rounded, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 2)
-            }
-            .buttonStyle(.glassProminent)
-            .controlSize(.large)
-        }
-        .padding(.vertical, 4)
-    }
-
-    private var emblemSymbol: String {
-        if isMain { return "star.fill" }
-        if thread.parent_thread_id != nil { return "arrow.triangle.branch" }
-        return "bubble.left.fill"
-    }
-
-    private var overline: String {
-        if isMain { return "Main thread" }
-        return thread.parent_thread_id != nil ? "Forked thread" : "Thread"
+        Text(title)
+            .font(.library(.body, .medium))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .padding(.vertical, 5)
     }
 }
 
@@ -504,33 +504,19 @@ struct LibraryEmptyCard: View {
     var secondaryTitle: String? = nil
     var secondarySymbol: String? = nil
     var secondaryAction: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(LibraryTheme.softAurora)
-                    .frame(width: 80, height: 80)
-                Circle()
-                    .strokeBorder(LibraryTheme.iris.opacity(0.22), lineWidth: 1)
-                    .frame(width: 80, height: 80)
-                Image(systemName: symbol)
-                    .font(.system(size: 31, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(LibraryTheme.aurora)
-                Image(systemName: "sparkle")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(LibraryTheme.gold)
-                    .offset(x: 31, y: -30)
-            }
-            .accessibilityHidden(true)
+            LibraryEmblem(symbol: symbol, size: 58, sparkle: true)
             VStack(spacing: 6) {
                 Text(title)
-                    .font(.system(.title3, design: .rounded, weight: .semibold))
+                    .font(AngelFont.display(.title3, weight: .bold))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                     .multilineTextAlignment(.center)
                 Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(AngelFont.body(.subheadline))
+                    .foregroundStyle(AngelPalette.muted(scheme))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -538,33 +524,45 @@ struct LibraryEmptyCard: View {
                 VStack(spacing: 10) {
                     if let action {
                         Button(action: action) {
-                            if let actionSymbol {
-                                Label(actionTitle ?? "Continue", systemImage: actionSymbol)
-                            } else {
+                            HStack(spacing: 7) {
+                                if let actionSymbol {
+                                    LibrarySymbolIcon(symbol: actionSymbol, size: 11)
+                                }
                                 Text(actionTitle ?? "Continue")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
+                            .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.large)
+                        .buttonStyle(LibraryPixelButtonStyle(prominent: true))
                     }
                     if let secondaryAction {
                         Button(action: secondaryAction) {
-                            if let secondarySymbol {
-                                Label(secondaryTitle ?? "Cancel", systemImage: secondarySymbol)
-                            } else {
+                            HStack(spacing: 7) {
+                                if let secondarySymbol {
+                                    LibrarySymbolIcon(symbol: secondarySymbol, size: 11)
+                                }
                                 Text(secondaryTitle ?? "Cancel")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
+                            .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
+                        .buttonStyle(LibraryPixelButtonStyle(prominent: false))
                     }
                 }
                 .padding(.top, 4)
             }
         }
-        .padding(.vertical, 26)
-        .padding(.horizontal, 22)
+        .padding(.vertical, 24)
+        .padding(.horizontal, 20)
         .frame(maxWidth: .infinity)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.lavender(scheme).opacity(scheme == .dark ? 0.42 : 0.5),
+            corner: 6,
+            shadowOffset: 4
+        )
     }
 }
 
@@ -572,29 +570,26 @@ struct LibraryErrorRow: View {
     let message: String
     var retry: (() -> Void)? = nil
     var dismiss: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.footnote)
-                .foregroundStyle(.orange)
+        HStack(alignment: .top, spacing: 9) {
+            PixelIcon(glyph: .warning, size: 14, color: AngelPalette.crimson(scheme))
             Text(message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
+                .font(AngelFont.body(.footnote))
+                .foregroundStyle(AngelPalette.pearl(scheme))
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignmentLeading()
             Spacer(minLength: 8)
             if let retry {
                 Button("Retry", action: retry)
-                    .font(.footnote.weight(.semibold))
+                    .font(AngelFont.tag(10))
                     .buttonStyle(.plain)
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(AngelPalette.cerulean(scheme))
             }
             if let dismiss {
                 Button(action: dismiss) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    PixelIcon(glyph: .cross, size: 10, color: AngelPalette.muted(scheme))
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
@@ -604,201 +599,111 @@ struct LibraryErrorRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.crimson(scheme).opacity(0.55),
+            corner: 4,
+            shadowOffset: 2
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(AngelPalette.crimson(scheme))
+                .frame(width: 2)
+                .padding(.vertical, 2)
+        }
     }
 }
 
 struct LibraryNoticeRow: View {
     let notice: LibraryNotice
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.footnote)
-                .foregroundStyle(.green)
+        HStack(alignment: .top, spacing: 9) {
+            PixelIcon(glyph: .check, size: 14, color: AngelPalette.mint(scheme))
             Text(notice.message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
+                .font(AngelFont.body(.footnote))
+                .foregroundStyle(AngelPalette.pearl(scheme))
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignmentLeading()
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-}
-
-struct LibraryActionRow: View {
-    let symbol: String
-    let title: String
-    let detail: String
-    var tint: Color = LibraryTheme.iris
-    var destructive: Bool = false
-    var enabled: Bool = true
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(enabled ? (destructive ? Color.red : tint) : Color.secondary)
-                .frame(width: 34, height: 34)
-                .background(
-                    (enabled ? (destructive ? Color.red : tint) : Color.secondary).opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.library(.subheadline, .semibold))
-                    .foregroundStyle(destructive && enabled ? Color.red : (enabled ? Color.primary : Color.secondary))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignmentLeading()
-            }
-            Spacer(minLength: 0)
+        .pixelPanel(
+            fill: AngelPalette.surface(scheme),
+            border: AngelPalette.mint(scheme).opacity(0.55),
+            corner: 4,
+            shadowOffset: 2
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(AngelPalette.mint(scheme))
+                .frame(width: 2)
+                .padding(.vertical, 2)
         }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .opacity(enabled ? 1 : 0.6)
-        .accessibilityElement(children: .combine)
     }
 }
 
-struct LibraryInfoRow: View {
-    let title: String
-    let symbol: String
-    let value: String
-    var monospacedValue: Bool = false
+// MARK: - Retro pixel buttons
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(LibraryTheme.iris)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(.subheadline, design: .rounded))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 12)
-            Text(value)
-                .font(monospacedValue ? .libraryMono(.footnote, .medium) : .library(.subheadline, .semibold))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(3)
-                .truncationMode(.middle)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
+/// Crisp pixel-beveled button style: 3pt corners, 1px border, top bevel
+/// highlight, hard 2px pixel shadow when prominent and a 1px press shift.
+struct LibraryPixelButtonStyle: ButtonStyle {
+    var prominent: Bool = true
+    var tint: Color? = nil
+    var compact: Bool = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
 
-struct LibraryLoadingRow: View {
-    let message: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-            Text(message)
-                .font(.library(.subheadline))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 6)
-    }
-}
-
-// MARK: - Policy editor
-
-/// Permission and approval pickers with plain-language descriptions. Shared by
-/// the new-thread composer and the thread detail screen.
-struct LibraryPolicyPicker: View {
-    @Binding var permission: String
-    @Binding var approval: String
-    var permissionNote: String? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            row(
-                title: "Permission",
-                symbol: LibraryPermission.symbol(for: permission),
-                tint: LibraryPermission.tint(for: permission),
-                detail: LibraryPermission.detail(for: permission),
-                detailIsWarning: false
-            ) {
-                Picker("Permission", selection: $permission) {
-                    ForEach(LibraryPermission.choices(including: permission)) { choice in
-                        Label(choice.title, systemImage: choice.symbol).tag(choice.value)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            Divider().opacity(0.5)
-            row(
-                title: "Approval",
-                symbol: LibraryApproval.symbol(for: approval),
-                tint: LibraryApproval.tint(for: approval),
-                detail: LibraryApproval.detail(for: approval),
-                detailIsWarning: LibraryApproval.isRisky(approval)
-            ) {
-                Picker("Approval", selection: $approval) {
-                    ForEach(LibraryApproval.choices(including: approval)) { choice in
-                        Label(choice.title, systemImage: choice.symbol).tag(choice.value)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            if let permissionNote {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(LibraryTheme.iris)
-                    Text(permissionNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignmentLeading()
+    func makeBody(configuration: Configuration) -> some View {
+        let base = tint ?? AngelPalette.lavender(scheme)
+        let shape = RoundedRectangle(cornerRadius: compact ? 10 : 12, style: .continuous)
+        let foreground: Color = prominent
+            ? (scheme == .dark ? AngelPalette.canvas(scheme) : .white)
+            : AngelPalette.pearl(scheme)
+        let fill: Color = prominent
+            ? base.opacity(scheme == .dark ? 0.92 : 0.95)
+            : AngelPalette.surface(scheme).opacity(scheme == .dark ? 0.46 : 0.58)
+        let rim = LinearGradient(
+            colors: prominent
+                ? [Color.white.opacity(scheme == .dark ? 0.55 : 0.65), base.opacity(0.65)]
+                : [AngelPalette.glassRimTop(scheme), base.opacity(scheme == .dark ? 0.42 : 0.34)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        return configuration.label
+            .font(AngelFont.display(compact ? .caption : .subheadline, weight: .bold))
+            .tracking(0.6)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, compact ? 10 : 14)
+            .padding(.vertical, compact ? 8 : 10)
+            .background {
+                ZStack {
+                    shape.fill(fill)
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(
+                                    color: Color.white.opacity(
+                                        prominent
+                                            ? (scheme == .dark ? 0.22 : 0.28)
+                                            : (scheme == .dark ? 0.10 : 0.55)
+                                    ),
+                                    location: 0.0
+                                ),
+                                .init(color: .clear, location: 0.55),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                 }
             }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func row<Control: View>(
-        title: String,
-        symbol: String,
-        tint: Color,
-        detail: String,
-        detailIsWarning: Bool,
-        @ViewBuilder control: () -> Control
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(tint)
-                .frame(width: 34, height: 34)
-                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.library(.subheadline, .semibold))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(detailIsWarning ? Color.red : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignmentLeading()
-            }
-            Spacer(minLength: 8)
-            control()
-        }
+            .overlay(shape.strokeBorder(rim, lineWidth: 1))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .animation(.snappy(duration: 0.14), value: configuration.isPressed)
     }
 }
 

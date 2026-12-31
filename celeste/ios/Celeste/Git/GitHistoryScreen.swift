@@ -3,6 +3,7 @@ import SwiftUI
 /// Recent commits for the workspace, newest first, with paging.
 struct GitHistoryScreen: View {
     @StateObject private var model: GitHistoryModel
+    @Environment(\.colorScheme) private var scheme
 
     init(remote: Remote, workspace: Workspace) {
         _model = StateObject(wrappedValue: GitHistoryModel(remote: remote, workspace: workspace))
@@ -21,7 +22,7 @@ struct GitHistoryScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
+        .background(AngelPalette.canvas(scheme))
         .navigationTitle("History")
         .navigationSubtitle(Text(model.workspace.name))
         .toolbarTitleDisplayMode(.inline)
@@ -32,11 +33,10 @@ struct GitHistoryScreen: View {
     private var historyList: some View {
         List {
             if let error = model.errorMessage {
-                Section {
-                    GitErrorBanner(message: error) {
-                        Task { await model.load() }
-                    }
+                GitPixelErrorBanner(message: error) {
+                    Task { await model.load() }
                 }
+                .pixelPlainRow()
             }
             Section {
                 ForEach(model.commits) { commit in
@@ -51,29 +51,50 @@ struct GitHistoryScreen: View {
                     } label: {
                         CommitRow(commit: commit)
                     }
+                    .navigationLinkIndicatorVisibility(.hidden)
+                    .pixelListRow()
                     .task { await model.loadMoreIfNeeded(after: commit) }
                 }
                 if model.hasMore {
                     HStack {
                         Spacer()
                         if model.isLoadingMore {
-                            ProgressView()
-                                .controlSize(.small)
+                            HStack(spacing: 6) {
+                                PixelSpinner(size: 14)
+                                Text("Loading more…")
+                                    .font(AngelFont.mono(size: 11))
+                                    .foregroundStyle(AngelPalette.muted(scheme))
+                            }
                         } else {
-                            Button("Load More") {
+                            Button {
                                 Task { await model.loadMore() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    PixelIcon(glyph: .refresh, size: 10)
+                                    Text("Load More")
+                                        .font(AngelFont.mono(size: 12, weight: .semibold))
+                                }
                             }
                             .buttonStyle(.glass)
                             .controlSize(.small)
                         }
                         Spacer()
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
+                    .pixelListRow(verticalPadding: 8)
                 }
+            } header: {
+                PixelListSectionHeader(
+                    title: "Recent Commits",
+                    glyph: .star4,
+                    count: model.commits.count,
+                    tint: AngelPalette.lavender(scheme)
+                )
             } footer: {
-                Text(footerText)
+                PixelListFooter(text: footerText)
             }
         }
+        .pixelListCanvas()
         .refreshable { await model.load() }
     }
 
@@ -84,26 +105,35 @@ struct GitHistoryScreen: View {
     }
 
     private var loadingState: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.large)
+        VStack(spacing: 12) {
+            PixelSpinner(size: 18)
             HStack(spacing: 6) {
-                Image(systemName: "sparkles")
+                PixelIcon(glyph: .refresh, size: 11, color: AngelPalette.lavender(scheme))
                 Text("Reading history…")
+                    .font(AngelFont.mono(size: 12, weight: .medium))
+                    .foregroundStyle(AngelPalette.muted(scheme))
             }
-            .font(.system(.subheadline, design: .rounded))
-            .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyState: some View {
         ScrollView {
-            ContentUnavailableView {
-                Label("No Commits Yet", systemImage: "clock.arrow.circlepath")
-            } description: {
+            VStack(spacing: 12) {
+                PixelIcon(glyph: .gitBranch, size: 32, color: AngelPalette.lavender(scheme))
+                Text("No Commits Yet")
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text("Stage some files and make the first commit to start the history.")
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
+            .padding(.horizontal, 18)
             .padding(.top, 56)
         }
         .refreshable { await model.load() }
@@ -111,18 +141,32 @@ struct GitHistoryScreen: View {
 
     private func errorState(_ message: String) -> some View {
         ScrollView {
-            ContentUnavailableView {
-                Label("Couldn't Load History", systemImage: "exclamationmark.triangle")
-            } description: {
+            VStack(spacing: 12) {
+                PixelIcon(glyph: .warning, size: 32, color: AngelPalette.crimson(scheme))
+                Text("Couldn't Load History")
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text(message)
-            } actions: {
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button {
                     Task { await model.load() }
                 } label: {
-                    Label("Try Again", systemImage: "arrow.clockwise")
+                    HStack(spacing: 6) {
+                        PixelIcon(glyph: .refresh, size: 11)
+                        Text("Try Again")
+                            .font(AngelFont.mono(size: 13, weight: .semibold))
+                    }
                 }
                 .buttonStyle(.glassProminent)
+                .padding(.top, 4)
             }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
+            .padding(.horizontal, 18)
             .padding(.top, 56)
         }
         .refreshable { await model.load() }
@@ -142,56 +186,88 @@ struct GitHistoryScreen: View {
 
 // MARK: - Rows
 
-struct CommitRow: View {
-    let commit: GitCommit
+/// Crisp pixel-tag branch/tag/remote decoration from `git log`.
+private struct CommitRefChip: View {
+    let text: String
+    var highlighted = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 7) {
-                if commit.hasHead {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.tint)
-                        .padding(.top, 2)
-                        .accessibilityHidden(true)
+        let tint = highlighted
+            ? AngelPalette.lavender(scheme)
+            : AngelPalette.cerulean(scheme)
+        Text(label)
+            .font(AngelFont.tag(9.5))
+            .tracking(0.4)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 2, style: .circular)
+                    .fill(tint.opacity(scheme == .dark ? 0.16 : 0.11))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 2, style: .circular)
+                    .strokeBorder(tint.opacity(0.42), lineWidth: 1)
+            )
+            .lineLimit(1)
+    }
+
+    private var label: String {
+        text.replacingOccurrences(of: " -> ", with: " → ")
+    }
+}
+
+struct CommitRow: View {
+    let commit: GitCommit
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 7) {
+                    if commit.hasHead {
+                        PixelIcon(glyph: .gitBranch, size: 11, color: AngelPalette.lavender(scheme))
+                            .padding(.top, 2)
+                    }
+                    Text(commit.subject.isEmpty ? "Untitled commit" : commit.subject)
+                        .font(AngelFont.mono(size: 13.5, weight: .medium))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(AngelPalette.pearl(scheme))
                 }
-                Text(commit.subject.isEmpty ? "Untitled commit" : commit.subject)
-                    .font(.system(.body, design: .rounded).weight(.medium))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .foregroundStyle(.primary)
-            }
-            if !commit.refs.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(commit.refs, id: \.self) { ref in
-                            GitRefChip(text: ref, highlighted: ref.hasPrefix("HEAD"))
+                if !commit.refs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(commit.refs, id: \.self) { ref in
+                                CommitRefChip(text: ref, highlighted: ref.hasPrefix("HEAD"))
+                            }
                         }
                     }
                 }
-            }
-            HStack(spacing: 6) {
-                Text(commit.short)
-                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                Text(commit.author)
-                    .lineLimit(1)
-                Text("·")
-                Text(commit.dateValue.formatted(.relative(presentation: .named)))
-                    .lineLimit(1)
-                if commit.isMerge {
-                    Label("Merge", systemImage: "arrow.triangle.merge")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.purple)
+                HStack(spacing: 6) {
+                    PixelTag(text: commit.short, tint: AngelPalette.cerulean(scheme))
+                    Text(commit.author)
+                        .lineLimit(1)
+                    Text("·")
+                    Text(commit.dateValue.formatted(.relative(presentation: .named)))
+                        .lineLimit(1)
+                    if commit.isMerge {
+                        PixelTag(
+                            text: "Merge",
+                            glyph: .gitBranch,
+                            tint: AngelPalette.lavender(scheme)
+                        )
+                    }
                 }
+                .font(AngelFont.mono(size: 11))
+                .foregroundStyle(AngelPalette.muted(scheme))
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            PixelIcon(glyph: .chevronRight, size: 9, color: AngelPalette.muted(scheme))
+                .padding(.top, 3)
         }
-        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -199,6 +275,7 @@ struct CommitRow: View {
 
 struct GitCommitDetailScreen: View {
     @StateObject private var model: GitCommitDetailModel
+    @Environment(\.colorScheme) private var scheme
 
     init(
         remote: Remote,
@@ -229,7 +306,7 @@ struct GitCommitDetailScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
+        .background(AngelPalette.canvas(scheme))
         .navigationTitle(model.short.isEmpty ? "Commit" : model.short)
         .navigationSubtitle(Text(model.workspace.name))
         .toolbarTitleDisplayMode(.inline)
@@ -239,11 +316,11 @@ struct GitCommitDetailScreen: View {
 
     private func detailBody(_ detail: GitCommitDetail) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 14) {
                 commitCard(detail)
                 filesCard(detail)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 12)
         }
         .refreshable { await model.load() }
@@ -251,35 +328,34 @@ struct GitCommitDetailScreen: View {
 
     private func commitCard(_ detail: GitCommitDetail) -> some View {
         let commit = detail.commit
+        let accent = commit.isMerge
+            ? AngelPalette.lavender(scheme)
+            : AngelPalette.mint(scheme)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.accentColor.opacity(0.92),
-                                    Color.accentColor.opacity(0.55),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    Image(systemName: commit.isMerge ? "arrow.triangle.merge" : "checkmark.circle.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
+                    RoundedRectangle(cornerRadius: 4, style: .circular)
+                        .fill(accent.opacity(scheme == .dark ? 0.16 : 0.11))
+                    RoundedRectangle(cornerRadius: 4, style: .circular)
+                        .strokeBorder(accent.opacity(0.42), lineWidth: 1)
+                    PixelIcon(
+                        glyph: commit.isMerge ? .gitBranch : .check,
+                        size: 18,
+                        color: accent
+                    )
                 }
                 .frame(width: 40, height: 40)
                 .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(commit.subject.isEmpty ? "Untitled commit" : commit.subject)
-                        .font(.system(.title3, design: .rounded).weight(.semibold))
+                        .font(AngelFont.display(.title3))
+                        .foregroundStyle(AngelPalette.pearl(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                     if !detail.body.isEmpty {
                         Text(detail.body)
-                            .font(.system(.footnote, design: .rounded))
-                            .foregroundStyle(.secondary)
+                            .font(AngelFont.body(.footnote))
+                            .foregroundStyle(AngelPalette.muted(scheme))
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -290,7 +366,7 @@ struct GitCommitDetailScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(commit.refs, id: \.self) { ref in
-                            GitRefChip(text: ref, highlighted: ref.hasPrefix("HEAD"))
+                            CommitRefChip(text: ref, highlighted: ref.hasPrefix("HEAD"))
                         }
                     }
                 }
@@ -316,12 +392,8 @@ struct GitCommitDetailScreen: View {
                 }
             }
         }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(.primary.opacity(0.07))
-        )
+        .padding(14)
+        .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
     }
 
     private func detailRow(
@@ -332,22 +404,24 @@ struct GitCommitDetailScreen: View {
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(AngelFont.tag(9.5))
+                .tracking(0.6)
+                .foregroundStyle(AngelPalette.muted(scheme))
                 .frame(width: 54, alignment: .leading)
             VStack(alignment: .leading, spacing: 1) {
                 Text(value)
                     .font(
                         monospaced
-                            ? .system(.caption, design: .monospaced)
-                            : .system(.subheadline, design: .rounded)
+                            ? AngelFont.mono(.caption)
+                            : AngelFont.body(.subheadline)
                     )
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(size: 11))
+                        .foregroundStyle(AngelPalette.muted(scheme))
                         .textSelection(.enabled)
                 }
             }
@@ -358,25 +432,22 @@ struct GitCommitDetailScreen: View {
     private func filesCard(_ detail: GitCommitDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
+                PixelIcon(glyph: .file, size: 11, color: AngelPalette.lavender(scheme))
                 Text("Changed Files")
-                    .font(.system(.headline, design: .rounded).weight(.semibold))
-                Text("\(detail.files.count)")
-                    .font(.system(.caption2, design: .rounded).weight(.bold))
-                    .foregroundStyle(.tint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
+                PixelTag(text: "\(detail.files.count)", tint: AngelPalette.lavender(scheme))
                 Spacer(minLength: 0)
             }
 
             if detail.files.isEmpty {
                 Text("This commit doesn't change any files.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(detail.files.enumerated()), id: \.offset) { index, file in
+                VStack(spacing: 6) {
+                    ForEach(detail.files) { file in
                         NavigationLink {
                             GitDiffScreen(
                                 remote: model.remote,
@@ -391,56 +462,62 @@ struct GitCommitDetailScreen: View {
                             CommitFileRow(file: file)
                         }
                         .buttonStyle(.plain)
-                        if index < detail.files.count - 1 {
-                            Divider()
-                                .opacity(0.5)
-                                .padding(.leading, 54)
-                        }
+                        .navigationLinkIndicatorVisibility(.hidden)
+                        .pixelPanel(
+                            fill: AngelPalette.surface(scheme),
+                            border: AngelPalette.border(scheme)
+                        )
                     }
                 }
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.07))
-                )
             }
 
             if detail.truncated {
-                Text("Only the first \(detail.files.count) changed files are shown.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                PixelListFooter(text: "Only the first \(detail.files.count) changed files are shown.")
             }
         }
     }
 
     private var loadingState: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.large)
+        VStack(spacing: 12) {
+            PixelSpinner(size: 18)
             HStack(spacing: 6) {
-                Image(systemName: "sparkles")
+                PixelIcon(glyph: .sparkle, size: 11, color: AngelPalette.lavender(scheme))
                 Text("Reading commit…")
+                    .font(AngelFont.mono(size: 12, weight: .medium))
+                    .foregroundStyle(AngelPalette.muted(scheme))
             }
-            .font(.system(.subheadline, design: .rounded))
-            .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func errorState(_ message: String) -> some View {
         ScrollView {
-            ContentUnavailableView {
-                Label("Couldn't Load Commit", systemImage: "exclamationmark.triangle")
-            } description: {
+            VStack(spacing: 12) {
+                PixelIcon(glyph: .warning, size: 32, color: AngelPalette.crimson(scheme))
+                Text("Couldn't Load Commit")
+                    .font(AngelFont.display(.headline))
+                    .foregroundStyle(AngelPalette.pearl(scheme))
                 Text(message)
-            } actions: {
+                    .font(AngelFont.mono(size: 12))
+                    .foregroundStyle(AngelPalette.muted(scheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button {
                     Task { await model.load() }
                 } label: {
-                    Label("Try Again", systemImage: "arrow.clockwise")
+                    HStack(spacing: 6) {
+                        PixelIcon(glyph: .refresh, size: 11)
+                        Text("Try Again")
+                            .font(AngelFont.mono(size: 13, weight: .semibold))
+                    }
                 }
                 .buttonStyle(.glassProminent)
+                .padding(.top, 4)
             }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .pixelPanel(fill: AngelPalette.surface(scheme), border: AngelPalette.border(scheme))
+            .padding(.horizontal, 18)
             .padding(.top, 56)
         }
         .refreshable { await model.load() }
@@ -463,49 +540,50 @@ struct CommitFileRow: View {
 
     var body: some View {
         let style = GitChangeStyle(kind: file.status)
+        let tint = style.angelTint(colorScheme)
         HStack(spacing: 11) {
-            GitChangeBadge(style: style)
+            PixelTag(text: style.pixelBadgeLabel, tint: tint)
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.name)
-                    .font(.system(.subheadline, design: .rounded))
+                    .font(AngelFont.mono(size: 13.5, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AngelPalette.pearl(colorScheme))
                 if let orig = file.orig_path, !orig.isEmpty {
                     Text("from \(orig)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(size: 11))
+                        .foregroundStyle(AngelPalette.muted(colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else if !file.directory.isEmpty {
                     Text(file.directory)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(AngelFont.mono(size: 11))
+                        .foregroundStyle(AngelPalette.muted(colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 6)
             if file.binary {
-                Text("Binary")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
+                PixelTag(text: "Binary", tint: AngelPalette.muted(colorScheme))
             } else {
                 HStack(spacing: 4) {
                     if file.additions > 0 {
                         Text("+\(file.additions)")
-                            .foregroundStyle(GitPalette.add(colorScheme))
+                            .foregroundStyle(AngelPalette.mint(colorScheme))
                     }
                     if file.deletions > 0 {
                         Text("−\(file.deletions)")
-                            .foregroundStyle(GitPalette.delete(colorScheme))
+                            .foregroundStyle(AngelPalette.crimson(colorScheme))
                     }
                 }
-                .font(.system(.caption, design: .monospaced).weight(.medium))
+                .font(AngelFont.mono(size: 11, weight: .medium))
             }
-            Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            PixelIcon(
+                glyph: .chevronRight,
+                size: 9,
+                color: AngelPalette.muted(colorScheme)
+            )
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

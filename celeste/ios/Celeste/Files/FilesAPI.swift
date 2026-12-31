@@ -33,7 +33,6 @@ struct TextDocument: Decodable {
     let modified: Int64
     let eol: String
     let bom: Bool
-    let lines: Int
 
     /// The same document after a successful save.
     func updated(with result: SaveResult, text: String) -> TextDocument {
@@ -44,8 +43,7 @@ struct TextDocument: Decodable {
             size: result.size,
             modified: result.modified,
             eol: result.eol,
-            bom: result.bom,
-            lines: FilesAPI.lineCount(text)
+            bom: result.bom
         )
     }
 }
@@ -116,16 +114,5 @@ enum FilesAPI {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=?#%")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-    }
-
-    /// Line count using the same rule as the server (`str::lines`).
-    static func lineCount(_ text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        var count = 0
-        for byte in text.utf8 where byte == 0x0A {
-            count += 1
-        }
-        if !text.hasSuffix("\n") { count += 1 }
-        return count
     }
 }

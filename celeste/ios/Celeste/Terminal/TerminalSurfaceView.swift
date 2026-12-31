@@ -780,6 +780,7 @@ final class TerminalCanvasView: UIView, UIKeyInput, @MainActor UIEditMenuInterac
 
         let defaultBackground = TerminalTheme.background.resolvedColor(with: traits)
         let cursorColor = TerminalTheme.cursor.resolvedColor(with: traits)
+        let cursorGlowColor = cursorColor.withAlphaComponent(0.65).cgColor
         let selectionColor = TerminalTheme.selection.resolvedColor(with: traits)
         let boundsHeight = bounds.height
         let offsetY = scrollOffsetY
@@ -832,8 +833,13 @@ final class TerminalCanvasView: UIView, UIKeyInput, @MainActor UIEditMenuInterac
         if blockCursor {
             let cursorRect = metrics.cellRect(line: cursorLine, col: cursorCol, width: cursorWidth)
                 .offsetBy(dx: 0, dy: -offsetY)
+            // Phosphor glow: a single lightweight shadow pass around the cursor
+            // rect makes the block look backlit on the CRT glass.
+            context.saveGState()
+            context.setShadow(offset: .zero, blur: 5, color: cursorGlowColor)
             context.setFillColor(cursorColor.cgColor)
             context.fill(cursorRect)
+            context.restoreGState()
         }
 
         // Pass 2: glyphs. CoreText draws in a y-up space, so flip around the
@@ -969,6 +975,8 @@ final class TerminalCanvasView: UIView, UIKeyInput, @MainActor UIEditMenuInterac
         if cursorShown, !blockCursor {
             let rect = metrics.cellRect(line: cursorLine, col: cursorCol, width: cursorWidth)
                 .offsetBy(dx: 0, dy: -offsetY)
+            context.saveGState()
+            context.setShadow(offset: .zero, blur: 5, color: cursorGlowColor)
             context.setFillColor(cursorColor.cgColor)
             switch emulator.cursorStyle {
             case .underline:
@@ -978,6 +986,7 @@ final class TerminalCanvasView: UIView, UIKeyInput, @MainActor UIEditMenuInterac
             case .block:
                 break
             }
+            context.restoreGState()
         }
     }
 
