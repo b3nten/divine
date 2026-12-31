@@ -212,6 +212,36 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 `rust-cs-bevy` uses Bevy 0.20.1 app, ECS, input, time, transform and window types. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
 
+### 3D graphics and cameras
+
+Enable `rust-cs-bevy/graphics3d` and install Bevy's `DefaultPlugins`. Call `let assets = builder.register_graphics3d(app.world().resource::<AssetServer>())?;` once. It includes the 2D bindings, so omit separate calls to `register_graphics` and `register_transform`. The smaller 2D and translation-only registrations keep their existing layout.
+
+```cs
+using RustCS;
+using RustCS.Ecs;
+using System.Numerics;
+
+static class View {
+    [System(Schedule.Startup)]
+    static void Start() {
+        Commands.Spawn(new Camera3d(), new Perspective(1.1f, 0.1f, 500),
+            Transform.FromXYZ(0, 3, 8).LookingAt(Vector3.Zero));
+    }
+
+    [System(Schedule.Update)]
+    static void Move(Query<Read<Camera3d>, Write<Transform>> query, Time time) {
+        foreach (var batch in query.Batches()) {
+            foreach (ref var camera in batch.Write<Transform>())
+                camera.Translation += camera.Forward * time.DeltaSeconds;
+        }
+    }
+}
+```
+
+- The full local `Transform` exposes X/Y/Z, `Translation`, quaternion `Rotation` and vector `Scale`. Use `new Transform()` for identity. `Forward` is local −Z, `Up` is +Y and `Right` is +X. `LookAt(target)` mutates the value and `LookingAt(target)` returns a copy. Use coordinates in the parent's space.
+- `RotateX/Y/Z` rotate around parent axes and `RotateLocalX/Y/Z` around local axes. Angles are radians. Use `System.Numerics.Quaternion.CreateFromYawPitchRoll` for absolute orientation.
+- `Camera3d` supplies a perspective projection by default. The `Perspective` view maps Bevy's `Projection` component. It exposes vertical `Fov`, `Near` and `Far`, preserving automatic aspect ratio. On orthographic or custom projections `IsPerspective` returns false and writes are ignored.
+
 ### Built-in 2D graphics
 
 With the `graphics` feature, [Game.cs](bevy/examples/sprites/Game.cs) spawns a camera, loads an eight-frame sheet and switches from Loading to Playing to animate twelve native Bevy sprites. The [Rust host](bevy/examples/sprites/main.rs) installs the plugins and bindings.

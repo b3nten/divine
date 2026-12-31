@@ -92,8 +92,8 @@ fn mixed_native_transform_and_pod_columns_share_one_dynamic_update() {
     let editor = fs::read_to_string(dir.path().join(".rust-cs/Host.g.cs")).unwrap();
     assert!(dir.path().join("RustCS.Generated.csproj").is_file());
     assert!(
-        editor.contains("public struct Position")
-            && editor.contains("public struct Transform")
+        editor.contains("public partial struct Position")
+            && editor.contains("public partial struct Transform")
             && editor.contains("FieldOffset(8)")
             && editor.contains("public float Z;")
             && editor.contains("Query<W, R>")

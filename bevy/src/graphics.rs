@@ -138,6 +138,13 @@ impl DynamicBuilder {
         server: &AssetServer,
     ) -> Result<ScriptAssets<Image>, Error> {
         self.register_transform()?;
+        self.register_graphics_common(server)
+    }
+
+    pub(crate) fn register_graphics_common(
+        &mut self,
+        server: &AssetServer,
+    ) -> Result<ScriptAssets<Image>, Error> {
         self.register_readonly_component_adapter::<NativeGlobal, GlobalTransform>(|global| {
             let p = global.translation();
             GlobalTransform {

@@ -206,7 +206,10 @@ fn native_resources_mix_with_script_values_and_commit_once_per_system() {
     let dir = tempfile::tempdir().unwrap();
     b.generate_project(dir.path()).unwrap();
     let editor = fs::read_to_string(dir.path().join(".rust-cs/Host.g.cs")).unwrap();
-    assert!(editor.contains("public struct Settings") && editor.contains("public struct Motion"));
+    assert!(
+        editor.contains("public partial struct Settings")
+            && editor.contains("public partial struct Motion")
+    );
     let game = load(b, r#"using RustCS; using RustCS.Ecs;
 [Component] struct A { public float X; }
 [Component] struct B { public float X; }

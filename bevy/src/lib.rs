@@ -15,6 +15,10 @@ mod dynamic;
 mod events;
 #[cfg(feature = "graphics")]
 mod graphics;
+#[cfg(feature = "graphics3d")]
+mod graphics3d;
+#[cfg(feature = "graphics3d")]
+pub use graphics3d::Graphics3dAssets;
 mod input;
 mod manifest;
 mod messages;

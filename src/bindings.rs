@@ -123,7 +123,10 @@ fn read_field(out: &mut String, field: &Field) {
     writeln!(out, "            this.{} = {value};", field.name).unwrap();
 }
 
-fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
+fn render_struct(out: &mut String, ty: &ValueType, runtime: bool, native: bool) {
+    // Native adapters can add methods and computed properties in binding source.
+    // Explicit POD offsets and runtime schema checks still govern storage.
+    let modifier = if native { "partial " } else { "" };
     out.push('\n');
     if let Some(layout) = ty.pod {
         const INTEROP: &str = "global::System.Runtime.InteropServices";
@@ -151,12 +154,12 @@ fn render_struct(out: &mut String, ty: &ValueType, runtime: bool) {
         .unwrap();
         writeln!(
             out,
-            "    public struct {} : global::RustCS.IRustValue",
+            "    public {modifier}struct {} : global::RustCS.IRustValue",
             ty.name
         )
         .unwrap();
     } else {
-        writeln!(out, "    public struct {}", ty.name).unwrap();
+        writeln!(out, "    public {modifier}struct {}", ty.name).unwrap();
     }
     writeln!(out, "    {{").unwrap();
     for (index, field) in ty.fields.iter().enumerate() {
@@ -267,7 +270,13 @@ fn render(registry: &Registry, runtime: bool) -> String {
             } else if runtime && registry.native_pods.contains(ty.name) {
                 out.push_str("    [global::RustCS.Ecs.NativeComponent]\n");
             }
-            render_struct(&mut out, ty, runtime);
+            render_struct(
+                &mut out,
+                ty,
+                runtime,
+                registry.native_resources.contains(ty.name)
+                    || registry.native_pods.contains(ty.name),
+            );
         }
     }
     out.push_str("}\n");
@@ -553,7 +562,7 @@ mod tests {
         let player = ValueType::of::<Player>();
 
         let mut runtime = String::new();
-        render_struct(&mut runtime, &player, true);
+        render_struct(&mut runtime, &player, true, false);
         for line in [
             "    [global::RustCS.RustValueAttribute(\"Player{Position:Vec2{X:f,Y:f},Health:i,Alive:b,Label:s}\")]",
             "    public struct Player : global::RustCS.IRustValue",
@@ -577,7 +586,7 @@ mod tests {
         }
 
         let mut stub = String::new();
-        render_struct(&mut stub, &player, false);
+        render_struct(&mut stub, &player, false, false);
         for line in [
             "    public struct Player",
             "        public global::RustCS.Vec2 Position;",
