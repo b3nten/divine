@@ -29,6 +29,7 @@ fn main() -> Result<(), Error> {
             WorldSerializationPlugin,
             MeshPlugin,
             GltfPlugin::default(),
+            AnimationPlugin,
         ))
         .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
         .init_asset::<StandardMaterial>();

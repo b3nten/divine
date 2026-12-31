@@ -7,7 +7,7 @@ edition = "2024"
 # Optional windowed demo and Bevy clock integration.
 graphics = ["dep:bevy", "assets"]
 graphics3d = [
-    "graphics", "bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/bevy_mikktspace", "bevy/jpeg",
+    "graphics", "bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/gltf_animation", "bevy/bevy_mikktspace", "bevy/jpeg",
     "bevy/reflect_auto_register", "bevy/tonemapping_luts", "bevy/zstd_rust",
 ]
 ui = ["graphics", "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_ui_widgets", "bevy/bevy_picking", "bevy/ui_picking", "bevy/default_font"]

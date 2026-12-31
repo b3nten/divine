@@ -266,9 +266,37 @@ Commands.Spawn(Mesh3d.Plane(20, 20), floor);
 ```
 
 - `Assets.Load<Model>` loads scene zero from a .glb or .gltf file. Use `Model.Load("level.gltf", 1)` or an explicit `#Scene1` label to select another scene. Paths are relative to Bevy's asset directory. `Assets.Status` and `Assets.Error` include dependencies. Asset readiness and insertion of scene entities are separate steps.
-- Each `ModelInstance` maps to a native `WorldAssetRoot`. Bevy instantiates the imported scene as children and handles meshes, materials and textures. Query `Read<ModelInstance>` with `Write<Transform>` to move a whole model. To replace its scene, insert another `ModelInstance`. Writing the root every frame would cause Bevy to respawn the hierarchy. Skeletal animation playback controls are outside this API.
+- Each `ModelInstance` maps to a native `WorldAssetRoot`. Bevy instantiates the imported scene as children and handles meshes, materials and textures. Query `Read<ModelInstance>` with `Write<Transform>` to move a whole model. To replace its scene, insert another `ModelInstance`. Writing the root every frame would cause Bevy to respawn the hierarchy.
 - Use `Mesh3d.Cuboid(width, height, depth)`, `Mesh3d.Sphere(radius)` and `Mesh3d.Plane(width, depth)` with `new Material3d(color, roughness, metallic, texture)`. The last three arguments are optional. Colors are sRGBA, roughness and metallic are in [0, 1], and the texture is an image handle. Identical requests share assets. Reuse components or release their `Source` handles when done. Rust can access the returned `images`, `models`, `meshes` and `materials` registries. Unregistered native handles read as empty.
 - All three lights have `Color` and `ShadowsEnabled`. `DirectionalLight.Illuminance` uses lux. `PointLight` and `SpotLight` expose `Intensity` in lumens, `Range` and `Radius`. Use radians for the spot's `InnerAngle` and `OuterAngle`. Aim a light with its transform.
+
+#### Imported animation clips
+
+Place an `Animator` on the same entity as a file-backed `ModelInstance`. It can start a named or indexed clip before loading completes. Bevy applies the file's animation curves to its own scene nodes and skinned joints.
+
+```cs
+[System(Schedule.Startup)]
+static void Spawn() {
+    var model = Assets.Load<Model>("rover.glb");
+    Commands.Spawn(new ModelInstance(model), new Animator("Scan"));
+}
+
+[System(Schedule.Update)]
+static void Animate(Query<Write<Animator>> query, Input input) {
+    foreach (var batch in query.Batches()) {
+        foreach (ref var animator in batch.Write<Animator>()) {
+            if (input.JustPressed(KeyCode.Digit1)) animator.CrossFade("Scan", 0.25f);
+            if (input.JustPressed(KeyCode.Digit2)) animator.CrossFade("Nod", 0.25f, loop: false);
+            if (input.JustPressed(KeyCode.Space)) animator.Paused = !animator.Paused;
+        }
+    }
+}
+```
+
+- Use `new Animator()` to start idle. `Play("Scan")` or `Play(0)` starts at the beginning, even when repeating the same request. Call once per transition. Names are case-sensitive and indices follow the file's zero-based animation order. `CrossFade` takes a duration in seconds. Both methods loop by default. A one-shot holds its last pose until another request.
+- Set `Speed` to a finite nonnegative multiplier. `Pause()` freezes both time and blend weights. `Resume()` continues playback, `Restart()` plays the selected clip from the start, and `Seek(seconds)` clamps to its duration. `Stop()` clears playback and leaves the current pose. Set `Paused` after a play request to start paused.
+- Read `Ready`, `ClipCount`, `CurrentIndex` (−1 when stopped), `Playing`, `Blending`, `Finished`, `PositionSeconds` and `DurationSeconds` on the following update. An invalid selection sets `Failed` and reports the error once via `ScriptReport` while the previous clip continues. A later valid selection clears it.
+- Requests run after C# systems and before Bevy's animation pass in PostUpdate. The last selection in a frame wins. Playback uses Bevy time, so skipping a script system does not pause the player. Compatible code reloads preserve playback. Instances share a graph with independent player state. This controls the players in the selected scene as a group. Use `DefaultPlugins` or include `AnimationPlugin` alongside the glTF and world serialization plugins in custom hosts.
 
 ### Built-in 2D graphics
 

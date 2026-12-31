@@ -118,6 +118,7 @@ fn instantiate_labeled_gltf_once_and_create_bevy_meshes_materials_and_lights() {
         WorldSerializationPlugin,
         MeshPlugin,
         GltfPlugin::default(),
+        AnimationPlugin,
     ))
     .init_asset::<StandardMaterial>();
     install(
@@ -229,4 +230,196 @@ static class Game {
             (1., 0.3, 0.6)
         );
     }
+}
+
+#[test]
+fn independent_skinned_instances_pause_blend_seek_and_survive_script_reload() {
+    use bevy::{
+        animation::{AnimatedBy, graph::AnimationGraphHandle},
+        gltf::GltfPlugin,
+        image::{CompressedImageFormats, ImageLoader},
+        mesh::{MeshPlugin, skinning::SkinnedMesh},
+        time::TimeUpdateStrategy,
+        world_serialization::WorldSerializationPlugin,
+    };
+    use std::time::{Duration, Instant};
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin {
+            file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fly/assets").into(),
+            ..default()
+        },
+        ImagePlugin::default(),
+        TransformPlugin,
+        WorldSerializationPlugin,
+        MeshPlugin,
+        GltfPlugin::default(),
+        AnimationPlugin,
+    ))
+    .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
+    .init_asset::<StandardMaterial>()
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        100,
+    )));
+    let source = r#"using RustCS; using RustCS.Ecs;
+[Component] public struct Controlled { public int Id; }
+static class Game {
+    [System(Schedule.Startup)] static void Start() {
+        var model = new ModelInstance(Assets.Load<Model>("rover.glb"));
+        Commands.Spawn(model, new Animator("Scan"), new Controlled());
+        Commands.Spawn(model, new Animator(1) { Paused = true }, Transform.FromXYZ(5,0,0));
+    }
+    [System(Schedule.Update)] static void Control(Query<Write<Animator>, Read<Controlled>> q, Input keys) {
+        foreach (var b in q.Batches()) {
+            ref var a = ref b.Write<Animator>()[0];
+            if (!a.Ready) continue;
+            if (a.ClipCount != 2) throw new System.Exception("clip count");
+            Host.Log($"state {a.CurrentIndex} {a.Playing} {a.Finished} {a.Blending}");
+            if (keys.Pressed(KeyCode.KeyN)) a.CrossFade("Nod", 0.5f, loop: false);
+            if (keys.Pressed(KeyCode.KeyP)) a.Pause();
+            if (keys.Pressed(KeyCode.KeyR)) { a.Speed = 2; a.Resume(); }
+            if (keys.Pressed(KeyCode.KeyS)) { a.Seek(0.3f); a.Pause(); }
+            if (keys.Pressed(KeyCode.KeyI)) a.Play(0);
+            if (keys.Pressed(KeyCode.KeyX)) a.Stop();
+            if (keys.Pressed(KeyCode.KeyB)) a.Play("Bogus", loop: false);
+            if (keys.Pressed(KeyCode.KeyO)) a.Play(100);
+            if (keys.Pressed(KeyCode.KeyA)) a.Restart();
+        }
+    }
+}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Game.cs");
+    fs::write(&path, source).unwrap();
+    let mut builder = DynamicPlugin::builder(CSharp::new());
+    builder
+        .register_graphics3d(app.world().resource::<AssetServer>())
+        .unwrap();
+    // SAFETY: neither revision retains references across system calls.
+    let plugin = unsafe { builder.load(dir.path()) }.unwrap();
+    app.add_plugins(
+        plugin
+            .watch(Duration::ZERO, Duration::ZERO)
+            .collect_shared_values(),
+    );
+    app.finish();
+    app.cleanup();
+    let start = Instant::now();
+    loop {
+        update(&mut app);
+        if !app.world().resource::<ScriptReport>().logs.is_empty() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "waiting for animator"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let world = app.world_mut();
+    let mut players = world.query::<(Entity, &AnimationPlayer, &AnimationGraphHandle)>();
+    let (id, _, graph) = players
+        .iter(world)
+        .find(|(_, p, _)| !p.all_paused())
+        .unwrap();
+    let (other, _, other_graph) = players
+        .iter(world)
+        .find(|(_, p, _)| p.all_paused())
+        .unwrap();
+    assert_eq!(graph.0, other_graph.0);
+    let joint = world
+        .query::<&SkinnedMesh>()
+        .iter(world)
+        .map(|skin| skin.joints[1])
+        .find(|bone| world.get::<AnimatedBy>(*bone).unwrap().0 == id)
+        .unwrap();
+    let pose = |app: &App| app.world().get::<Transform>(joint).unwrap().rotation;
+    assert!(pose(&app).y.abs() > 0.01);
+    let step = |app: &mut App, key| {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(key);
+    };
+    let weights = |app: &App| {
+        let player = app.world().get::<AnimationPlayer>(id).unwrap();
+        let mut samples: Vec<_> = player
+            .playing_animations()
+            .map(|(n, a)| (n.index(), a.seek_time(), a.weight()))
+            .collect();
+        samples.sort_by_key(|s| s.0);
+        samples
+    };
+    step(&mut app, KeyCode::KeyN);
+    let blend = weights(&app);
+    assert_eq!(blend.len(), 2);
+    assert!((blend[1].2 - 0.2).abs() < 1e-5);
+    step(&mut app, KeyCode::KeyP);
+    let frozen = pose(&app);
+    fs::write(&path, source.replace("state ", "after ")).unwrap();
+    update(&mut app);
+    let report = app.world().resource::<ScriptReport>();
+    assert!(
+        report.reloaded && report.logs == ["after 1 False False True"],
+        "{report:?}"
+    );
+    assert_eq!(weights(&app), blend);
+    assert_eq!(pose(&app), frozen);
+    step(&mut app, KeyCode::KeyR);
+    assert!((weights(&app)[1].1 - 0.3).abs() < 1e-5);
+    for _ in 0..8 {
+        update(&mut app);
+    }
+    assert_eq!(weights(&app).len(), 1);
+    assert_eq!(
+        app.world().resource::<ScriptReport>().logs,
+        ["after 1 False True False"]
+    );
+    step(&mut app, KeyCode::KeyS);
+    assert_eq!(weights(&app)[0].1, 0.3);
+    assert!(pose(&app).x.abs() > 0.1);
+    step(&mut app, KeyCode::KeyA);
+    assert!((weights(&app)[0].1 - 0.2).abs() < 1e-5);
+    step(&mut app, KeyCode::KeyI);
+    assert_eq!(weights(&app)[0].0, blend[0].0);
+    step(&mut app, KeyCode::KeyB);
+    assert!(app.world().resource::<ScriptReport>().errors[0].contains("Bogus"));
+    update(&mut app);
+    assert_eq!(weights(&app)[0].0, blend[0].0);
+    for _ in 0..25 {
+        update(&mut app);
+    }
+    assert!(
+        app.world()
+            .get::<AnimationPlayer>(id)
+            .unwrap()
+            .playing_animations()
+            .next()
+            .unwrap()
+            .1
+            .completions()
+            >= 1
+    );
+    assert_eq!(
+        app.world().resource::<ScriptReport>().logs,
+        ["after 0 True False False"]
+    );
+    step(&mut app, KeyCode::KeyP);
+    let saved = weights(&app);
+    step(&mut app, KeyCode::KeyO);
+    assert!(app.world().resource::<ScriptReport>().errors[0].contains("out of range"));
+    update(&mut app);
+    assert_eq!(weights(&app), saved);
+    step(&mut app, KeyCode::KeyX);
+    assert!(weights(&app).is_empty());
+    update(&mut app);
+    assert_eq!(
+        app.world().resource::<ScriptReport>().logs,
+        ["after -1 False False False"]
+    );
+    let paused = app.world().get::<AnimationPlayer>(other).unwrap();
+    assert!(paused.all_paused() && paused.playing_animations().next().unwrap().1.seek_time() == 0.);
 }

@@ -1,5 +1,6 @@
 //! 3D bindings. Register these instead of the translation-only 2D bindings.
 use crate::{DynamicBuilder, ScriptAssets};
+mod animation;
 mod lights;
 mod models;
 use bevy::prelude::{
@@ -148,6 +149,7 @@ impl DynamicBuilder {
             },
         )?;
         self.host.add_binding_source(include_str!("Graphics3d.cs"));
+        animation::register(self)?;
         lights::register(self)?;
         models::register(self, server, images)
     }
