@@ -210,7 +210,31 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 ## Bevy integration
 
-`rust-cs-bevy` uses Bevy 0.20.1 app, ECS, input, time, transform and window types. The renderer is opt-in; the core `rust-cs` library doesn't depend on Bevy.
+`rust-cs-bevy` accepts Bevy 0.20.x. This workspace locks 0.20.1. The renderer is opt-in and the core `rust-cs` library has no Bevy dependency.
+
+### Named modules in an existing app
+
+For commands and other on-demand extensions, initialize a `ScriptModules` resource. Each trusted file or directory has its own entry point, managed state and host bindings. No game systems or renderer are installed.
+
+```rust
+use rust_cs_bevy::ScriptModules;
+
+app.init_resource::<ScriptModules>();
+let mut modules = app.world_mut().resource_mut::<ScriptModules>();
+modules.load("text.tools", "trusted/Uppercase.cs")?;
+let result = modules.call::<String>("text.tools", "uppercase", ("Hello".to_owned(),))?;
+assert_eq!(result, "HELLO");
+modules.unload("text.tools");
+```
+
+```cs
+// trusted/Uppercase.cs
+RustCS.Host.Export("uppercase", (string value) => value.ToUpperInvariant());
+```
+
+Use `load_with(id, &host, path)` with a configured `CSharp` to expose typed host functions. `get` and `get_mut` access the core plugin, including logs and explicit reload. Call `poll_reloads()` at a host-chosen safe point for a list of changed IDs and results. Polling and compilation are synchronous. A bad revision leaves the previous instance running and other IDs are still checked. Unloading drops the instance. The host owns cleanup of actions, queued work and other effects.
+
+See [using Bedtime actions with C#](bevy/bedtime.md) for a tested workbench adapter and integration considerations.
 
 ### 3D graphics and cameras
 

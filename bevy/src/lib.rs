@@ -22,6 +22,8 @@ pub use graphics3d::Graphics3dAssets;
 mod input;
 mod manifest;
 mod messages;
+mod modules;
+pub use modules::ScriptModules;
 mod native;
 #[cfg(feature = "ui")]
 mod ui;
