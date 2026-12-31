@@ -199,6 +199,30 @@ impl DynamicBuilder {
         self.bind::<C, P>(Some(Adapter::new(read, None)))
     }
 
+    // A scene root must only be changed by structural operations. Bevy uses
+    // its change tick to decide when to instantiate the entire scene again.
+    #[cfg(feature = "graphics3d")]
+    pub(crate) fn register_readonly_with_constructor<C, P>(
+        &mut self,
+        read: impl Fn(&C) -> P + Clone + Send + Sync + 'static,
+        create: impl Fn(P) -> Option<C> + Send + Sync + 'static,
+    ) -> Result<(), Error>
+    where
+        C: Component,
+        P: CSharpPod + Send + Sync,
+    {
+        let mut adapter = Adapter::captured(read, None::<fn(&mut C, P)>);
+        adapter.insert = Some(Arc::new(move |entity, bytes| {
+            assert_eq!(bytes.len(), size_of::<P>());
+            // SAFETY: P accepts every bit pattern and the length was checked.
+            let view = unsafe { bytes.as_ptr().cast::<P>().read_unaligned() };
+            if let Some(value) = create(view) {
+                entity.insert(value);
+            }
+        }));
+        self.bind::<C, P>(Some(adapter))
+    }
+
     // A marker supports structural commands but has no writable payload.
     #[cfg(feature = "graphics")]
     pub(crate) fn register_marker<C, P>(&mut self, read: fn(&C) -> P) -> Result<(), Error>

@@ -69,6 +69,19 @@ impl<A: Asset> ScriptAssets<A> {
         Ok(id)
     }
 
+    #[cfg(feature = "graphics3d")]
+    pub(crate) fn generated(
+        &self,
+        server: &AssetServer,
+        name: String,
+        build: impl FnOnce() -> A,
+    ) -> AssetId {
+        self.lookup(&name).unwrap_or_else(|| {
+            self.bind(name, server.add(build()), true)
+                .unwrap_or_default()
+        })
+    }
+
     /// Find the key registered under this name.
     pub fn lookup(&self, name: &str) -> Option<AssetId> {
         self.0.read().unwrap().names.get(name).copied()
@@ -235,7 +248,16 @@ impl DynamicBuilder {
         server: &bevy_asset::AssetServer,
         name: &str,
     ) -> Result<ScriptAssets<A>, Error> {
-        let assets = self.register_assets::<A>(name)?;
+        self.register_labeled_loader(server, name, None)
+    }
+
+    pub(crate) fn register_labeled_loader<A: Asset>(
+        &mut self,
+        server: &AssetServer,
+        name: &str,
+        default_label: Option<&'static str>,
+    ) -> Result<ScriptAssets<A>, Error> {
+        let assets = self.register_controlled_assets::<A>(server, name)?;
         let loader = server.clone();
         let cache = assets.clone();
         self.host
@@ -249,10 +271,14 @@ impl DynamicBuilder {
                 let Ok(path) = bevy_asset::AssetPath::try_parse(&name) else {
                     return AssetId::default();
                 };
-                let handle = loader.load::<A>(path.into_owned());
+                let path = path.into_owned();
+                let path = match default_label {
+                    Some(label) if path.label().is_none() => path.with_label(label),
+                    _ => path,
+                };
+                let handle = loader.load::<A>(path);
                 cache.bind(name, handle, true).unwrap_or_default()
             })?;
-        self.register_loader_controls(server.clone(), assets.clone())?;
         let server = server.clone();
         let cache = assets.clone();
         self.host
@@ -261,6 +287,16 @@ impl DynamicBuilder {
                     .resolve(id)
                     .is_some_and(|handle| server.is_loaded_with_dependencies(handle.id()))
             })?;
+        Ok(assets)
+    }
+
+    pub(crate) fn register_controlled_assets<A: Asset>(
+        &mut self,
+        server: &AssetServer,
+        name: &str,
+    ) -> Result<ScriptAssets<A>, Error> {
+        let assets = self.register_assets::<A>(name)?;
+        self.register_loader_controls(server.clone(), assets.clone())?;
         Ok(assets)
     }
 

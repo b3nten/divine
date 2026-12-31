@@ -1,14 +1,20 @@
 //! 3D bindings. Register these instead of the translation-only 2D bindings.
 use crate::{DynamicBuilder, ScriptAssets};
+mod lights;
+mod models;
 use bevy::prelude::{
     AssetServer, Camera3d as NativeCamera3d, Image, Projection, Quat, Transform as NativeTransform,
     Vec3, Vec4,
 };
+use bevy::prelude::{Mesh, StandardMaterial, WorldAsset};
 use rust_cs::{CSharpPod, Error, PodBool};
 
 /// The registries used by a 3D script, shared with native code.
 pub struct Graphics3dAssets {
     pub images: ScriptAssets<Image>,
+    pub models: ScriptAssets<WorldAsset>,
+    pub meshes: ScriptAssets<Mesh>,
+    pub materials: ScriptAssets<StandardMaterial>,
 }
 
 #[repr(C)]
@@ -142,6 +148,7 @@ impl DynamicBuilder {
             },
         )?;
         self.host.add_binding_source(include_str!("Graphics3d.cs"));
-        Ok(Graphics3dAssets { images })
+        lights::register(self)?;
+        models::register(self, server, images)
     }
 }

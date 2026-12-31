@@ -242,6 +242,23 @@ static class View {
 - `RotateX/Y/Z` rotate around parent axes and `RotateLocalX/Y/Z` around local axes. Angles are radians. Use `System.Numerics.Quaternion.CreateFromYawPitchRoll` for absolute orientation.
 - `Camera3d` supplies a perspective projection by default. The `Perspective` view maps Bevy's `Projection` component. It exposes vertical `Fov`, `Near` and `Far`, preserving automatic aspect ratio. On orthographic or custom projections `IsPerspective` returns false and writes are ignored.
 
+#### glTF models, primitives and lights
+
+```cs
+// Inside a startup system
+var rover = Assets.Load<Model>("rover.glb");
+Commands.Spawn(new ModelInstance(rover), Transform.FromXYZ(0, 0, 0));
+Commands.Spawn(new DirectionalLight { Illuminance = 15000, ShadowsEnabled = true },
+    Transform.FromXYZ(4, 8, 2).LookingAt(Vector3.Zero));
+var floor = new Material3d(new Color { R = 0.3f, G = 0.4f, B = 0.5f, A = 1 });
+Commands.Spawn(Mesh3d.Plane(20, 20), floor);
+```
+
+- `Assets.Load<Model>` loads scene zero from a .glb or .gltf file. Use `Model.Load("level.gltf", 1)` or an explicit `#Scene1` label to select another scene. Paths are relative to Bevy's asset directory. `Assets.Status` and `Assets.Error` include dependencies. Asset readiness and insertion of scene entities are separate steps.
+- Each `ModelInstance` maps to a native `WorldAssetRoot`. Bevy instantiates the imported scene as children and handles meshes, materials and textures. Query `Read<ModelInstance>` with `Write<Transform>` to move a whole model. To replace its scene, insert another `ModelInstance`. Writing the root every frame would cause Bevy to respawn the hierarchy. Skeletal animation playback controls are outside this API.
+- Use `Mesh3d.Cuboid(width, height, depth)`, `Mesh3d.Sphere(radius)` and `Mesh3d.Plane(width, depth)` with `new Material3d(color, roughness, metallic, texture)`. The last three arguments are optional. Colors are sRGBA, roughness and metallic are in [0, 1], and the texture is an image handle. Identical requests share assets. Reuse components or release their `Source` handles when done. Rust can access the returned `images`, `models`, `meshes` and `materials` registries. Unregistered native handles read as empty.
+- All three lights have `Color` and `ShadowsEnabled`. `DirectionalLight.Illuminance` uses lux. `PointLight` and `SpotLight` expose `Intensity` in lumens, `Range` and `Radius`. Use radians for the spot's `InnerAngle` and `OuterAngle`. Aim a light with its transform.
+
 ### Built-in 2D graphics
 
 With the `graphics` feature, [Game.cs](bevy/examples/sprites/Game.cs) spawns a camera, loads an eight-frame sheet and switches from Loading to Playing to animate twelve native Bevy sprites. The [Rust host](bevy/examples/sprites/main.rs) installs the plugins and bindings.
