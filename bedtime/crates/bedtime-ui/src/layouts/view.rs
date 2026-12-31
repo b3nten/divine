@@ -2505,8 +2505,13 @@ mod tests {
                             let tab = Tab::from_world(&world, panel);
                             let galley = tab.layout_label(ui.painter(), font.clone());
                             let format = &galley.job.sections[0].format;
-                            assert_eq!(format.font_id, font);
-                            assert_eq!(format.italics, italic);
+                            let expected = if italic {
+                                crate::fonts::monospace_italic(size)
+                            } else {
+                                font.clone()
+                            };
+                            assert_eq!(format.font_id, expected);
+                            assert!(!format.italics, "Real italic faces need no synthetic shear");
                             assert_eq!(format.underline, egui::Stroke::NONE);
                             assert_eq!(format.color, egui::Color32::PLACEHOLDER);
                             if panel == normal {

@@ -593,13 +593,14 @@ mod tests {
             italic: None,
             bold_italic: None,
         };
+        let bundled = definitions();
         let defs = build(None, &[fallback("First"), fallback("Second")]);
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let chain = &defs.families[&family];
             assert_eq!(chain[0], DEFAULT_FAMILY);
             assert!(chain[1].contains("First"));
             assert!(chain[2].contains("Second"));
-            assert!(chain.iter().position(|n| n == "Hack").unwrap() > 2);
+            assert_eq!(&chain[3..], &bundled.families[&family][1..]);
         }
         for family in [
             monospace_bold(1.0).family,
@@ -610,7 +611,7 @@ mod tests {
             assert!(chain[0].starts_with(DEFAULT_FAMILY));
             assert!(chain[1].contains("First"));
             assert!(chain[2].contains("Second"));
-            assert!(chain.iter().position(|n| n == "Hack").unwrap() > 2);
+            assert_eq!(&chain[3..], &bundled.families[&family][1..]);
         }
     }
 }
