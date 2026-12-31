@@ -5,6 +5,8 @@
 mod flyover;
 mod internals;
 pub mod scene;
+#[cfg(test)]
+mod scripting_tests;
 
 use bedtime::ui::{BackdropStatus, SurfaceBackdrop, layouts::LayoutSurface};
 use bedtime::workbench::{

@@ -6,6 +6,9 @@ publish = false
 license.workspace = true
 description = "Trusted C# modules for bedtime applications"
 
+[features]
+scenes = ["bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/bevy_core_pipeline", "bevy/reflect_auto_register"]
+
 [dependencies]
 bevy = { workspace = true, features = ["std"] }
 rust-cs = { path = "../../rust-cs" }

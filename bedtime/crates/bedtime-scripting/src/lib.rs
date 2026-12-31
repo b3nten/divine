@@ -1,6 +1,11 @@
 //! Trusted C# modules. The application decides which programs may run.
 use bevy::prelude::*;
 
+#[cfg(feature = "scenes")]
+mod scene;
+#[cfg(feature = "scenes")]
+pub use scene::ScriptScene;
+
 pub use rust_cs as runtime;
 pub use rust_cs_bevy as ecs;
 pub use rust_cs_bevy::ScriptModules;

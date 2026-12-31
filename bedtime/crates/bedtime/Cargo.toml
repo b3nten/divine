@@ -55,6 +55,7 @@ markdown = ["dep:bedtime-markdown", "code"]
 mascots = ["dep:bedtime-mascots", "workbench"]
 # Trusted C# modules and scenes.
 scripting = ["dep:bedtime-scripting"]
+scripted_scenes = ["scripting", "bedtime-scripting/scenes"]
 # 3D model files.
 model = ["dep:bedtime-model", "workbench", "filesystem"]
 # Notes kept with the workspace.
