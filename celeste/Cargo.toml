@@ -59,6 +59,7 @@ voice = ["celeste-server/voice"]
 celeste-chat.workspace = true
 celeste-client.workspace = true
 rpassword = "7.5"
+qrcode = { version = "0.14", default-features = false }
 celeste-core.workspace = true
 celeste-providers.workspace = true
 celeste-server.workspace = true

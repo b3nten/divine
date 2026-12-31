@@ -715,3 +715,90 @@ async fn interject_steers_with_the_structured_message_and_reports_its_label() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].messages.last().unwrap().as_ref(), &message);
 }
+
+#[tokio::test]
+async fn thread_keeps_stable_session_id_and_replays_turn_state_only_within_a_turn() {
+    use celeste_core::{CompletionStream, ModelSpec, StreamItem};
+    use std::sync::Mutex;
+
+    struct StickyModel {
+        spec: ModelSpec,
+        requests: Mutex<Vec<CompletionRequest>>,
+        replies: Mutex<Vec<(Option<&'static str>, AssistantMessage)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for StickyModel {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+
+        async fn stream(
+            &self,
+            request: &CompletionRequest,
+        ) -> celeste_core::Result<CompletionStream> {
+            self.requests.lock().unwrap().push(request.clone());
+            let (state, message) = self.replies.lock().unwrap().remove(0);
+            let mut stream =
+                CompletionStream::new(futures_util::stream::iter([Ok(StreamItem::End(message))]));
+            if let Some(state) = state {
+                stream = stream.with_turn_state(state);
+            }
+            Ok(stream)
+        }
+    }
+
+    let model = Arc::new(StickyModel {
+        spec: ModelSpec::new("test", "codex"),
+        requests: Mutex::new(vec![]),
+        replies: Mutex::new(vec![
+            (
+                Some("tok-1"),
+                AssistantMessage {
+                    parts: vec![celeste_core::AssistantPart::ToolCall(call("c1", "echo"))],
+                    stop: Some(celeste_core::StopReason::ToolUse),
+                    ..Default::default()
+                },
+            ),
+            (
+                Some("tok-1-ignored"),
+                AssistantMessage {
+                    parts: vec![celeste_core::AssistantPart::ToolCall(call("c2", "echo"))],
+                    stop: Some(celeste_core::StopReason::ToolUse),
+                    ..Default::default()
+                },
+            ),
+            (None, AssistantMessage::text_message("turn 1 done")),
+            (Some("tok-2"), AssistantMessage::text_message("turn 2 done")),
+        ]),
+    });
+
+    let mut thread = Agent::builder(model.clone())
+        .tools(Arc::new(Executor))
+        .build()
+        .spawn();
+
+    thread.say(Message::user("first"));
+    while !matches!(next(&mut thread).await, EventKind::Idle { .. }) {}
+
+    thread.say(Message::user("second"));
+    while !matches!(next(&mut thread).await, EventKind::Idle { .. }) {}
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let session = requests[0]
+        .session_id
+        .as_deref()
+        .expect("thread must assign a session_id");
+    assert_eq!(session.len(), 36);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.session_id.as_deref() == Some(session)),
+        "session_id must stay constant across rounds and turns"
+    );
+    assert_eq!(requests[0].turn_state, None);
+    assert_eq!(requests[1].turn_state.as_deref(), Some("tok-1"));
+    assert_eq!(requests[2].turn_state.as_deref(), Some("tok-1"));
+    assert_eq!(requests[3].turn_state, None);
+}

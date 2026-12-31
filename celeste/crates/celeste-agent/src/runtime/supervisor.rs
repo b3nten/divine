@@ -272,6 +272,9 @@ impl Supervisor {
         if agent.cancel.is_cancelled() {
             return Err("parent stopped".into());
         }
+        // Children have independent conversation history and cache affinity.
+        agent.request.session_id = None;
+        agent.request.turn_state = None;
         let specs = agent.tools.specs();
         if agent.worker_tools {
             // A worker with no effort configured uses its provider's default.

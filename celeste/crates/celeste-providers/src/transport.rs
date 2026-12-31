@@ -119,7 +119,7 @@ pub(super) async fn send(
         .bearer_auth(credential(config)?)
         .header("accept", "text/event-stream")
         .json(&wire.body);
-    for &(name, value) in wire.headers {
+    for (name, value) in &wire.headers {
         post = post.header(name, value);
     }
     for (name, value) in &config.headers {
@@ -136,7 +136,17 @@ pub(super) async fn send(
             .await
             .map_err(|e| network_error(id, e))?;
         if res.status().is_success() {
-            return Ok(stream::decode(id, decoder, res));
+            let turn_state = res
+                .headers()
+                .get("x-codex-turn-state")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut decoded = stream::decode(id, decoder, res);
+            if let Some(state) = turn_state {
+                decoded = decoded.with_turn_state(state);
+            }
+            return Ok(decoded);
         }
         let error = rejected(id, res).await;
         if attempt < 2

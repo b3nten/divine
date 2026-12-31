@@ -21,14 +21,13 @@ pub use celeste_protocol::voice::{RealtimeOptions, ServerTool};
 pub use celeste_protocol::{
     Approval, ApprovalMode, CancelScope, Checkpoint, ClientCommand, Command, CompactionId,
     CompactionOutcome, CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History,
-    HistoryItem, IdleReason, MAX_INPUT, ModelConfig, PendingKind, PendingMessage,
-    PreferenceChange, Preferences, ProviderId, ProviderInfo, ProviderRegistration, QueueId,
-    ReviewDecision, ReviewEvent, SandboxMode, ServerEvent, ServerExtension, ServerHistory,
-    ServerItem, SessionInfo, SessionOptions, SessionSnapshot, SettingsChange, StatusId,
-    StatusRecord, StatusReport, SubagentInstance, ThreadId, ThreadInfo, ThreadPermission, TurnId,
-    TurnLimits, TurnOutcome, TurnRequest, TurnResult, TurnStatus, TurnTool, WorkspaceConfig,
-    WorkspaceInfo,
-    http::{Completion, UpdateThread},
+    HistoryItem, IdleReason, MAX_INPUT, ModelConfig, PendingKind, PendingMessage, PreferenceChange,
+    Preferences, ProviderId, ProviderInfo, ProviderRegistration, QueueId, ReviewDecision,
+    ReviewEvent, SandboxMode, ServerEvent, ServerExtension, ServerHistory, ServerItem, SessionInfo,
+    SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord, StatusReport,
+    SubagentInstance, ThreadId, ThreadInfo, ThreadPermission, TurnId, TurnLimits, TurnOutcome,
+    TurnRequest, TurnResult, TurnStatus, TurnTool, WorkspaceConfig, WorkspaceInfo,
+    http::{Completion, Pairing, UpdateThread},
 };
 use celeste_protocol::{ENDPOINT_FILE, http::*};
 use futures_util::{StreamExt, TryStreamExt};
@@ -108,6 +107,19 @@ impl Client {
         body: impl Serialize,
     ) -> Result<T> {
         self.request_json(method, path, encode(&body)?).await
+    }
+
+    /// Enable personal mobile access on the daemon's Tailscale interface.
+    pub async fn remote_up(&self) -> Result<Pairing> {
+        self.json(Method::POST, REMOTE, ()).await
+    }
+
+    pub async fn remote_down(&self) -> Result<()> {
+        self.json(Method::DELETE, REMOTE, ()).await
+    }
+
+    pub async fn remote_status(&self) -> Result<Option<std::net::SocketAddrV4>> {
+        self.get(REMOTE).await
     }
 
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {

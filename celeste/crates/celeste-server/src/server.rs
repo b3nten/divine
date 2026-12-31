@@ -18,6 +18,7 @@ pub struct Server {
     config_dir: PathBuf,
     config_path: PathBuf,
     config: Config,
+    pub(crate) remote_control: bool,
     pub(crate) workspaces: Option<crate::workspace::Workspaces>,
     pub(crate) registry: Arc<Registry>,
     pub(crate) resolve: Arc<Resolver>,
@@ -46,6 +47,7 @@ impl Server {
             config_dir,
             config_path,
             config,
+            remote_control: false,
             workspaces: None,
             registry,
             custom_resolver: false,
@@ -122,6 +124,14 @@ impl Server {
     ) -> Self {
         self.workspaces = None;
         self.executor = Arc::new(factory);
+        self
+    }
+
+    /// Allow authenticated local clients to start and stop a mobile listener.
+    /// This grants full host shell access. Off by default for embedded servers.
+    #[cfg(unix)]
+    pub fn with_remote_control(mut self) -> Self {
+        self.remote_control = true;
         self
     }
 

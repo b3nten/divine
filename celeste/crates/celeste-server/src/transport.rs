@@ -45,6 +45,30 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(unix)]
+mod files;
+#[cfg(unix)]
+mod git;
+#[cfg(unix)]
+mod remote;
+#[cfg(unix)]
+mod terminal;
+
+#[cfg(unix)]
+fn root(app: &App, id: u64) -> io::Result<std::path::PathBuf> {
+    let path =
+        app.store.workspace(id)?.directory.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "workspace has no directory")
+        })?;
+    if app.server.workspace(&path, true)?.path() != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace directory was replaced",
+        ));
+    }
+    Ok(path)
+}
+
 pub(crate) fn resolve(provider: &str, name: &str) -> celeste_core::Result<Arc<dyn Model>> {
     let kind = provider
         .parse::<ProviderId>()
@@ -114,7 +138,14 @@ impl Listener {
         let server = self.server.clone();
         let sessions = blocking(move || Sessions::new(server)).await?;
         let (_lifetime, shutdown) = watch::channel(());
-        let routes = api()
+        let routes = api();
+        #[cfg(unix)]
+        let routes = if self.server.remote_control {
+            routes.merge(remote::controls())
+        } else {
+            routes
+        };
+        let routes = routes
             .with_state(Arc::new(sessions))
             .layer(Extension(shutdown));
         let capacity = Arc::new(Semaphore::new(128));
@@ -202,12 +233,21 @@ async fn authenticate(State(auth): State<Arc<Auth>>, request: Request, next: Nex
 type App = Arc<Sessions>;
 
 fn api() -> Router<App> {
-    let routes = Router::new();
-    let routes = routes
+    Router::new()
         .route(celeste_protocol::voice::PATH, get(crate::voice::upgrade))
-        .layer(Extension(Arc::new(crate::voice::Service::default())));
-    routes
+        .layer(Extension(Arc::new(crate::voice::Service::default())))
         .route(AUTH, get(|| async { StatusCode::UNAUTHORIZED }))
+        .route(PROVIDERS, post(add_provider))
+        .route(TURNS, post(turn).layer(DefaultBodyLimit::max(MAX_FRAME)))
+        .route(
+            COMPLETIONS,
+            post(complete).layer(DefaultBodyLimit::max(MAX_FRAME)),
+        )
+        .merge(conversations())
+}
+
+fn conversations() -> Router<App> {
+    Router::new()
         .route(WORKSPACES, get(workspaces).post(create_workspace))
         .route(
             &format!("{WORKSPACES}/{{id}}/sessions"),
@@ -228,13 +268,8 @@ fn api() -> Router<App> {
         .route(&format!("{THREADS}/{{id}}/status"), post(status))
         .route(PREFERENCES, get(preferences).patch(update_preferences))
         .route(THREADS, get(list))
-        .route(PROVIDERS, get(providers).post(add_provider))
-        .route(TURNS, post(turn).layer(DefaultBodyLimit::max(MAX_FRAME)))
+        .route(PROVIDERS, get(providers))
         .route(VALIDATE_MODEL, post(validate_model))
-        .route(
-            COMPLETIONS,
-            post(complete).layer(DefaultBodyLimit::max(MAX_FRAME)),
-        )
         .route(LIVE, get(live))
 }
 

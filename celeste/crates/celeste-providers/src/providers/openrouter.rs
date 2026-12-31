@@ -76,7 +76,17 @@ impl Provider for OpenRouter {
 
     fn request(&self, model: &ModelSpec, req: &CompletionRequest) -> Result<ProviderRequest> {
         let mut wire = chat::request(self, model, req)?;
+        if !req.extra.contains_key("session_id")
+            && let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty())
+        {
+            let clamped: String = session_id.chars().take(256).collect();
+            wire.headers.push(("x-session-id".into(), clamped.clone()));
+            wire.body["session_id"] = json!(clamped);
+        }
         let body = &mut wire.body;
+        if model.name.starts_with("anthropic/") && !req.extra.contains_key("cache_control") {
+            body["cache_control"] = json!({"type": "ephemeral"});
+        }
         if model.reasoning != Some(false)
             && let Some(level) = req.reasoning
         {

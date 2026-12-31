@@ -126,6 +126,50 @@ pub(super) struct Driver {
     next_queue_id: u64,
     next_compaction: u64,
     changes: Vec<SettingsChange>,
+    session_id: String,
+    turn_state: Option<String>,
+}
+
+fn new_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        bytes = nanos.to_le_bytes();
+    }
+    // RFC 4122 version 4, variant 1.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+fn resolve_session_id(agent: &Agent) -> String {
+    agent
+        .request
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(new_session_id)
 }
 
 impl Drop for Driver {
@@ -138,6 +182,7 @@ impl Driver {
     pub fn direct(mut agent: Agent) -> Self {
         agent.cancel = agent.cancel.child();
         let next_compaction = agent.history.next_compaction_id().get();
+        let session_id = resolve_session_id(&agent);
         Self {
             agent,
             mail: None,
@@ -149,11 +194,14 @@ impl Driver {
             next_queue_id: 0,
             next_compaction,
             changes: vec![],
+            session_id,
+            turn_state: None,
         }
     }
 
     pub fn actor(agent: Agent, mail: Mailbox) -> Self {
         let next_compaction = agent.history.next_compaction_id().get();
+        let session_id = resolve_session_id(&agent);
         Self {
             agent,
             mail: Some(mail),
@@ -165,6 +213,8 @@ impl Driver {
             next_queue_id: 0,
             next_compaction,
             changes: vec![],
+            session_id,
+            turn_state: None,
         }
     }
 
@@ -306,6 +356,7 @@ impl Driver {
                 Ok(model) => {
                     self.agent.model = model;
                     self.token_correction = 0;
+                    self.turn_state = None;
                 }
                 Err(reason) => return self.emit(EventKind::ConfigureFailed { reason }),
             }
@@ -761,7 +812,9 @@ impl Driver {
     }
 
     async fn run_turn(&mut self, input: Option<Message>) -> Result<Run, Stop> {
+        self.turn_state = None;
         let result = self.turn_inner(input).await;
+        self.turn_state = None;
         if result.is_err()
             && let Some(mail) = &self.mail
             && mail.supervisor.definitions().is_some()
@@ -881,6 +934,8 @@ impl Driver {
             messages,
             tools,
             system,
+            session_id: Some(self.session_id.clone()),
+            turn_state: None,
             ..self.agent.request.clone()
         })
     }
@@ -990,6 +1045,8 @@ impl Driver {
         let request = CompletionRequest {
             messages,
             tools: self.agent.tools.specs(),
+            session_id: Some(self.session_id.clone()),
+            turn_state: None,
             ..self.agent.request.clone()
         };
         self.execute(deadline, request, RoundMode::Normal).await
@@ -1073,6 +1130,7 @@ impl Driver {
                  tools. Use the results so far and clearly identify any unfinished work or blockers.",
             )));
         }
+        request.turn_state = self.turn_state.clone();
         self.execute(deadline, request, mode).await
     }
 
@@ -1096,6 +1154,11 @@ impl Driver {
             .wait(deadline, Phase::Completion, model.stream(&request))
             .await?
             .map_err(failed)?;
+        if self.turn_state.is_none()
+            && let Some(state) = stream.turn_state()
+        {
+            self.turn_state = Some(state.to_owned());
+        }
         loop {
             match self.wait(deadline, Phase::Completion, stream.next()).await {
                 Ok(Some(delta)) => self.emit(EventKind::Delta {

@@ -39,16 +39,26 @@ fn protocols_preserve_optional_tool_parameters_and_schema() {
         assert_eq!(wire["custom"], 42);
         assert_eq!(wire["stream"], true);
         match kind {
-            OpenAi | Codex => {
+            OpenAi => {
                 assert_eq!(wire["instructions"], "rules");
                 assert_eq!(wire["tools"][0]["parameters"], schema);
                 assert_eq!(wire["tools"][0]["strict"], false);
                 assert_eq!(wire["tool_choice"]["name"], "read");
                 assert_eq!(wire["text"]["format"]["name"], "reply");
+                assert_eq!(wire["max_output_tokens"].as_u64(), Some(60));
+            }
+            Codex => {
+                assert!(wire.get("instructions").is_none());
                 assert_eq!(
-                    wire["max_output_tokens"].as_u64(),
-                    (kind == OpenAi).then_some(60)
+                    wire["input"][0],
+                    json!({"role": "developer", "content": "rules"})
                 );
+                assert_eq!(wire["input"][1]["content"], "hello");
+                assert_eq!(wire["tools"][0]["parameters"], schema);
+                assert_eq!(wire["tools"][0]["strict"], false);
+                assert_eq!(wire["tool_choice"]["name"], "read");
+                assert_eq!(wire["text"]["format"]["name"], "reply");
+                assert!(wire.get("max_output_tokens").is_none());
             }
             _ => {
                 assert_eq!(wire["messages"][0]["content"], "rules");
@@ -71,6 +81,100 @@ fn codex_restrictions_survive_extra_fields() {
     assert_eq!(wire["store"], false);
     assert_eq!(wire["stream"], true);
     assert!(wire.get("max_output_tokens").is_none());
+    assert!(wire.get("instructions").is_none());
+}
+
+#[test]
+fn responses_and_codex_attach_prompt_cache_key_and_sticky_headers() {
+    let long_id = "a".repeat(80);
+    let expected = "a".repeat(64);
+    let req = CompletionRequest::user("hi")
+        .with_system("be concise")
+        .with_session_id(&long_id)
+        .with_turn_state("turn-tok-1");
+
+    let openai = OpenAi
+        .implementation()
+        .request(&ModelSpec::new("gpt-5.4", "openai"), &req)
+        .unwrap();
+    assert_eq!(openai.body["prompt_cache_key"], expected);
+    assert_eq!(openai.body["instructions"], "be concise");
+    assert!(openai.headers.is_empty());
+
+    let codex = Codex
+        .implementation()
+        .request(&ModelSpec::new("gpt-6.3-astra", "codex"), &req)
+        .unwrap();
+    assert_eq!(codex.body["prompt_cache_key"], expected);
+    assert!(codex.body.get("instructions").is_none());
+    assert_eq!(
+        codex.body["input"][0],
+        json!({"role": "developer", "content": "be concise"})
+    );
+    assert_eq!(codex.body["input"][1]["content"], "hi");
+    assert!(
+        codex
+            .headers
+            .iter()
+            .any(|(k, v)| k == "originator" && v == "celeste")
+    );
+    assert!(
+        codex
+            .headers
+            .iter()
+            .any(|(k, v)| k == "session-id" && v == &expected)
+    );
+    assert!(
+        codex
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-client-request-id" && v == &expected)
+    );
+    assert!(
+        codex
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-turn-state" && v == "turn-tok-1")
+    );
+}
+
+#[test]
+fn openrouter_sets_session_id_and_anthropic_automatic_cache_control() {
+    let long_id = "s".repeat(300);
+    let expected = "s".repeat(256);
+    let req = CompletionRequest::user("hi").with_session_id(&long_id);
+
+    let claude = OpenRouter
+        .implementation()
+        .request(&ModelSpec::new("anthropic/claude-sonnet-4.6", "openrouter"), &req)
+        .unwrap();
+    assert_eq!(claude.body["session_id"], expected);
+    assert_eq!(claude.body["cache_control"], json!({"type": "ephemeral"}));
+    assert!(
+        claude
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-session-id" && v == &expected)
+    );
+
+    let gemini = OpenRouter
+        .implementation()
+        .request(&ModelSpec::new("google/gemini-2.5-pro", "openrouter"), &req)
+        .unwrap();
+    assert_eq!(gemini.body["session_id"], expected);
+    assert!(gemini.body.get("cache_control").is_none());
+
+    let custom = CompletionRequest::user("hi")
+        .with_session_id("sess-1")
+        .with_extra("cache_control", json!({"type": "ephemeral", "ttl": "1h"}));
+    let claude_custom = OpenRouter
+        .implementation()
+        .request(&ModelSpec::new("anthropic/claude-sonnet-4.6", "openrouter"), &custom)
+        .unwrap();
+    assert_eq!(
+        claude_custom.body["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
 }
 
 #[test]

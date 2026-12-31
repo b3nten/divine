@@ -4,6 +4,25 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const AUTH: &str = "/v3/auth";
+/// Local daemon control only. Never routed on the mobile listener.
+pub const REMOTE: &str = "/v3/remote";
+
+#[derive(Serialize, Deserialize)]
+pub struct Pairing {
+    pub address: std::net::SocketAddrV4,
+    pub fingerprint: String,
+    pub token: String,
+}
+
+impl Pairing {
+    pub fn code(&self) -> String {
+        format!(
+            "celeste1 {} {} {}",
+            self.address, self.fingerprint, self.token
+        )
+    }
+}
+
 pub const LIVE: &str = "/v3/live";
 pub const TURNS: &str = "/v3/turns";
 pub const COMPLETIONS: &str = "/v3/completions";

@@ -37,6 +37,10 @@ enum Command {
     Provider(provider::Action),
     /// Manage the celeste server.
     Server(ServerArgs),
+    /// Pair an iPhone over Tailscale (grants full host shell access).
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Remote(RemoteCommand),
 }
 
 #[derive(Args)]
@@ -70,6 +74,17 @@ struct AskArgs {
 struct ServerArgs {
     #[command(subcommand)]
     command: ServerCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// Enable remote access and display a private QR code. Repeats show the current code.
+    Up,
+    /// Revoke the pairing and close remote connections, keeping local sessions running.
+    Down,
+    /// Check the listener without printing credentials.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -110,6 +125,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let client = local_client()?;
             tokio::runtime::Runtime::new()?.block_on(action.run(client))
         }
+        #[cfg(unix)]
+        Command::Remote(action) => remote(action),
         Command::Server(args) => match args.command {
             ServerCommand::Up => server_up(true),
             ServerCommand::Down => server_down(),
@@ -211,10 +228,58 @@ fn default_model(provider: &str) -> &'static str {
         .model
 }
 
+#[cfg(unix)]
+fn remote(action: RemoteCommand) -> Result<(), Box<dyn std::error::Error>> {
+    use qrcode::{QrCode, render::unicode::Dense1x2};
+
+    let dir = celeste_server::server::config_dir()?;
+    if !matches!(action, RemoteCommand::Up)
+        && celeste_server::pidfile::running_pid(&celeste_server::server::pid_path_in(&dir))?
+            .is_none()
+    {
+        println!("remote access is off");
+        return Ok(());
+    }
+    let client = local_client()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    match action {
+        RemoteCommand::Up => {
+            let pairing = runtime.block_on(client.remote_up())?;
+            println!("Celeste is on Tailscale at {}", pairing.address);
+            println!(
+                "Private: this code grants full shell access as you. Revoke with `celeste remote down`."
+            );
+            let code = pairing.code();
+            if std::io::stdout().is_terminal() {
+                // Light blocks on a dark terminal give a black-on-white QR.
+                println!(
+                    "{}",
+                    QrCode::new(&code)?
+                        .render::<Dense1x2>()
+                        .dark_color(Dense1x2::Light)
+                        .light_color(Dense1x2::Dark)
+                        .build()
+                );
+            }
+            println!("{code}");
+        }
+        RemoteCommand::Down => {
+            runtime.block_on(client.remote_down())?;
+            println!("remote access is off");
+        }
+        RemoteCommand::Status => match runtime.block_on(client.remote_status())? {
+            Some(address) => println!("remote access is on at {address}"),
+            None => println!("remote access is off"),
+        },
+    }
+    Ok(())
+}
+
 fn server_run() -> Result<(), Box<dyn std::error::Error>> {
-    celeste_server::Server::load_or_init()?
-        .with_configured_workspace()?
-        .run()?;
+    let server = celeste_server::Server::load_or_init()?.with_configured_workspace()?;
+    #[cfg(unix)]
+    let server = server.with_remote_control();
+    server.run()?;
     Ok(())
 }
 

@@ -50,17 +50,25 @@ async fn next(thread: &mut ThreadHandle) -> EventKind {
 }
 
 #[test]
-fn trigger_reserves_output_and_requires_a_known_window_by_default() {
+fn trigger_reserves_output_caps_large_windows_and_requires_a_known_window_by_default() {
     let mut policy = CompactionPolicy::default();
     let mut request = CompletionRequest::user("before").with_messages([Message::user("after")]);
     assert!(!policy.should_compact(&request, None, u32::MAX));
     assert!(!policy.should_compact(&request, Some(0), u32::MAX));
     assert!(!policy.should_compact(&request, Some(200_000), 159_999));
     assert!(policy.should_compact(&request, Some(200_000), 160_000));
-    assert!(!policy.should_compact(&request, Some(400_000), 379_999));
-    assert!(policy.should_compact(&request, Some(400_000), 380_000));
+    assert!(!policy.should_compact(&request, Some(400_000), 239_999));
+    assert!(policy.should_compact(&request, Some(400_000), 240_000));
+    assert!(!policy.should_compact(&request, Some(1_050_000), 239_999));
+    assert!(policy.should_compact(&request, Some(1_050_000), 240_000));
     request.sampling.max_tokens = Some(100_000);
     assert!(policy.should_compact(&request, Some(200_000), 150_000));
+    policy.threshold_tokens = Some(500_000);
+    assert!(!policy.should_compact(&request, Some(400_000), 299_999));
+    assert!(policy.should_compact(&request, Some(400_000), 300_000));
+    assert!(!policy.should_compact(&request, Some(1_050_000), 499_999));
+    assert!(policy.should_compact(&request, Some(1_050_000), 500_000));
+    policy.threshold_tokens = None;
     policy.threshold_percent = Some(35);
     assert!(policy.should_compact(&request, Some(200_000), 70_000));
     policy.automatic = false;
@@ -68,7 +76,7 @@ fn trigger_reserves_output_and_requires_a_known_window_by_default() {
 }
 
 #[test]
-fn pruning_is_only_a_projection_and_preserves_two_recent_turns() {
+fn pruning_is_off_by_default_and_when_enabled_preserves_two_recent_turns() {
     let mut history = vec![];
     for id in ["old", "current", "next"] {
         history.push(Message::user(id));
@@ -77,6 +85,9 @@ fn pruning_is_only_a_projection_and_preserves_two_recent_turns() {
     }
     let history: Vec<_> = history.into_iter().map(Arc::new).collect();
     let mut policy = CompactionPolicy::default();
+    assert!(!policy.prune_tool_results);
+    assert_eq!(policy.context(&history, None, Some(4096)).unwrap(), history);
+    policy.prune_tool_results = true;
     let view = policy.context(&history, None, Some(4096)).unwrap();
     check(&view).unwrap();
     let result = view[2].tool_results().next().unwrap();
@@ -85,8 +96,6 @@ fn pruning_is_only_a_projection_and_preserves_two_recent_turns() {
     assert_eq!(history[2].tool_results().next().unwrap().text().len(), 4096);
     assert_eq!(&view[3..], &history[3..]);
     assert_eq!(policy.context(&history, None, Some(8192)).unwrap(), history);
-    policy.prune_tool_results = false;
-    assert_eq!(policy.context(&history, None, Some(4096)).unwrap(), history);
 }
 
 #[tokio::test]

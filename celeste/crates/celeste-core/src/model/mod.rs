@@ -320,6 +320,14 @@ pub struct CompletionRequest {
     /// builds. The escape hatch that keeps this struct from growing a field
     /// per provider.
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// Stable identifier for the conversation or thread, used by providers for
+    /// prompt-cache affinity and session routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Ephemeral sticky-routing token received from the provider on an earlier
+    /// round of the same turn (such as `x-codex-turn-state`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<String>,
 }
 
 impl CompletionRequest {
@@ -373,6 +381,16 @@ impl CompletionRequest {
 
     pub fn with_extra(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
         self.extra.insert(key.into(), value);
+        self
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_turn_state(mut self, turn_state: impl Into<String>) -> Self {
+        self.turn_state = Some(turn_state.into());
         self
     }
 }
@@ -449,6 +467,9 @@ pub struct CompletionStream {
     partial: AssistantMessage,
     /// The message the provider said the turn was, once it says so.
     done: Option<AssistantMessage>,
+    /// Sticky-routing token sent back by the provider in response headers for
+    /// subsequent rounds of the same turn.
+    turn_state: Option<String>,
 }
 
 impl CompletionStream {
@@ -457,7 +478,17 @@ impl CompletionStream {
             inner: Box::pin(inner),
             partial: AssistantMessage::default(),
             done: None,
+            turn_state: None,
         }
+    }
+
+    pub fn with_turn_state(mut self, turn_state: impl Into<String>) -> Self {
+        self.turn_state = Some(turn_state.into());
+        self
+    }
+
+    pub fn turn_state(&self) -> Option<&str> {
+        self.turn_state.as_deref()
     }
 
     /// The message as it stands. Useful for a provider that dies mid-stream:

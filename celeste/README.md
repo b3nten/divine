@@ -49,6 +49,12 @@ Both `celeste provider add` and `/provider add` accept only the supported provid
 
 For an OpenAI Codex subscription, use `provider add codex`. The CLI opens the browser for OpenAI sign-in on the loopback callback registered for Codex, then the server stores and refreshes the credential in the OS keychain. The `codex` provider uses the `openai` models.dev catalog and sends requests to the Codex backend with the Responses API; model availability depends on the subscription.
 
+### iPhone and iPad over Tailscale
+
+[Celeste for iOS](ios/README.md) connects to the same workspaces, sessions and live threads as the CLI. It also includes a text editor, file previews, Git and an interactive terminal. [Simulator screenshots](screenshots/README.md).
+
+On a trusted Mac or Linux host with Tailscale connected, run `celeste remote up`. This starts the local daemon if needed, binds a **separate** TLS listener to its Tailscale IPv4 address and prints a QR code and pasteable pairing code. Treat both like a password to your computer: **they grant full shell access as the daemon user**, independent of agent approvals. `celeste remote status` never prints credentials. `celeste remote down` closes the listener and revokes the pairing without stopping local sessions. Remote access is off by default and doesn’t persist across daemon restarts. Never forward the regular loopback port.
+
 ### Provider development
 
 `ProviderId` selects a stateless `Provider` in `crates/celeste-providers/src/providers/`. Add a provider there, register it in `provider.rs`, and supply trusted defaults, capabilities, request construction and a fresh `StreamDecoder`. Compose `protocol::chat::Dialect` or reuse `protocol::responses` where appropriate. Shared protocol code does not switch on vendor IDs. HTTP connection pooling, credential resolution, timeouts, and retries are in `transport.rs`. Only explicit 429/503 rejections with short numeric `Retry-After` headers are retried, at most twice, before accepting a stream.

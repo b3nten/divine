@@ -163,7 +163,7 @@ async fn codex_sends_headers_and_responses_payload_to_the_backend() {
         stream.push_str(&event.to_string());
         stream.push_str("\n\n");
     }
-    let (addr, server) = serve(stream).await;
+    let (addr, server) = serve_reply("200 OK\r\nx-codex-turn-state: sticky-turn-42", stream).await;
     let model = ProviderModel::new(
         ProviderId::Codex
             .config()
@@ -173,10 +173,17 @@ async fn codex_sends_headers_and_responses_payload_to_the_backend() {
         "gpt-5-codex",
     )
     .unwrap();
-    let answer = model
-        .complete(&CompletionRequest::user("hello"))
+    let stream = model
+        .stream(
+            &CompletionRequest::user("hello")
+                .with_system("be helpful")
+                .with_session_id("sess-uuid-1")
+                .with_turn_state("sticky-turn-41"),
+        )
         .await
         .unwrap();
+    assert_eq!(stream.turn_state(), Some("sticky-turn-42"));
+    let answer = stream.finish().await.unwrap();
     assert_eq!(answer.text(), "hi");
     let (head, body) = server.await.unwrap();
     let lower = head.to_ascii_lowercase();
@@ -184,12 +191,21 @@ async fn codex_sends_headers_and_responses_payload_to_the_backend() {
     assert!(lower.contains("authorization: bearer secret-key"));
     assert!(lower.contains("originator: celeste"));
     assert!(lower.contains("chatgpt-account-id: acct-1"));
+    assert!(lower.contains("session-id: sess-uuid-1"));
+    assert!(lower.contains("x-client-request-id: sess-uuid-1"));
+    assert!(lower.contains("x-codex-turn-state: sticky-turn-41"));
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["model"], "gpt-5-codex");
     assert_eq!(json["stream"], true);
     assert_eq!(json["store"], false);
+    assert_eq!(json["prompt_cache_key"], "sess-uuid-1");
+    assert!(json.get("instructions").is_none());
     assert!(json.get("max_output_tokens").is_none());
-    assert_eq!(json["input"][0]["content"], "hello");
+    assert_eq!(
+        json["input"][0],
+        serde_json::json!({"role": "developer", "content": "be helpful"})
+    );
+    assert_eq!(json["input"][1]["content"], "hello");
 }
 
 #[tokio::test]

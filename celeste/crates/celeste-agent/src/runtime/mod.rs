@@ -84,6 +84,10 @@ impl AgentBuilder {
         self.0.request.reasoning = Some(reasoning);
         self
     }
+    pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.0.request.session_id = Some(session_id.into());
+        self
+    }
     pub fn tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
         self.0.tools = tools;
         self
@@ -190,6 +194,10 @@ impl Agent {
     }
     pub fn with_id(mut self, id: ThreadId) -> Self {
         self.id = id;
+        self
+    }
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.request.session_id = Some(session_id.into());
         self
     }
     pub fn with_history(mut self, history: impl IntoIterator<Item = Message>) -> Self {

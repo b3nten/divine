@@ -9,6 +9,12 @@ use celeste_core::{
 };
 use serde_json::{Value, json};
 
+const MAX_PROMPT_CACHE_KEY_LEN: usize = 64;
+
+pub(crate) fn clamp_cache_key(key: &str) -> String {
+    key.chars().take(MAX_PROMPT_CACHE_KEY_LEN).collect()
+}
+
 pub(crate) fn request(model: &ModelSpec, req: &CompletionRequest) -> Result<ProviderRequest> {
     validate_input(model, req)?;
     let inputs = model.input;
@@ -98,10 +104,13 @@ pub(crate) fn request(model: &ModelSpec, req: &CompletionRequest) -> Result<Prov
     {
         body["reasoning"] = json!({"effort":effort_for(model,level)});
     }
+    if let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
+        body["prompt_cache_key"] = json!(clamp_cache_key(session_id));
+    }
     options(&mut body, model, req, true);
     Ok(ProviderRequest {
         path: "responses",
-        headers: &[],
+        headers: vec![],
         body,
     })
 }

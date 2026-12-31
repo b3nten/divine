@@ -70,7 +70,7 @@ pub struct ProviderDefaults {
 /// The JSON is already in the service's native wire format. Never contains credentials.
 pub struct ProviderRequest {
     pub path: &'static str,
-    pub headers: &'static [(&'static str, &'static str)],
+    pub headers: Vec<(String, String)>,
     pub body: Value,
 }
 

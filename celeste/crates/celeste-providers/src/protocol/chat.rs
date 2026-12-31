@@ -61,7 +61,7 @@ pub(crate) fn request(
     options(&mut body, model, req, false);
     Ok(ProviderRequest {
         path: "chat/completions",
-        headers: &[],
+        headers: vec![],
         body,
     })
 }

@@ -29,6 +29,11 @@ celeste-protocol.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 getrandom = "0.4"
+base64 = "0.22"
+sha2 = "0.11"
+subtle = "2"
+tokio-rustls = "0.26"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
 celeste-core = { workspace = true, features = ["testing"] }
