@@ -317,7 +317,28 @@ pub(crate) fn source(registry: &Registry) -> String {
     render(registry, true)
 }
 
-fn csproj_source() -> String {
+fn csproj_source(file: Option<&str>) -> String {
+    let sources = match file {
+        None => r#"<Compile Include="**/*.cs" Exclude="**/bin/**;**/obj/**;**/.git/**;**/.rust-cs/**" />"#.to_owned(),
+        Some(name) => {
+            // Escape MSBuild item syntax, then the XML attribute. A source file
+            // must not turn into a wildcard, a list or a property expression.
+            let mut literal = String::new();
+            for ch in name.chars() {
+                match ch {
+                    '%' | '$' | '@' | '(' | ')' | ';' | '?' | '*' | '\'' => {
+                        write!(literal, "%{:02X}", ch as u32).unwrap();
+                    }
+                    '&' => literal.push_str("&amp;"),
+                    '<' => literal.push_str("&lt;"),
+                    '>' => literal.push_str("&gt;"),
+                    '"' => literal.push_str("&quot;"),
+                    _ => literal.push(ch),
+                }
+            }
+            format!(r#"<Compile Include="{literal}" />"#)
+        }
+    };
     format!(
         r#"{CSPROJ_HEADER}
 <Project Sdk="Microsoft.NET.Sdk">
@@ -329,7 +350,7 @@ fn csproj_source() -> String {
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="**/*.cs" Exclude="**/bin/**;**/obj/**;**/.git/**;**/.rust-cs/**" />
+    {sources}
     <Compile Include=".rust-cs/Host.g.cs" />
   </ItemGroup>
 </Project>
@@ -368,8 +389,25 @@ fn check_target(path: &Path, marker: &str, contents: &str) -> Result<bool, Error
 }
 
 /// Write an IDE-only `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` stub
-/// tree into `dir`. Existing files are only replaced when they are ours.
-pub(crate) fn project(registry: &Registry, dir: &Path) -> Result<(), Error> {
+/// tree beside one script or in a script directory.
+pub(crate) fn project(registry: &Registry, path: &Path) -> Result<(), Error> {
+    let (dir, file) = if !path.is_dir()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cs"))
+    {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error("expected a UTF-8 script name".into()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (parent, Some(name))
+    } else {
+        (path, None)
+    };
     ensure_dir(dir)?;
     let csproj_path = dir.join("RustCS.Generated.csproj");
     let stub_dir = dir.join(".rust-cs");
@@ -380,7 +418,7 @@ pub(crate) fn project(registry: &Registry, dir: &Path) -> Result<(), Error> {
         return Err(Error(format!("not a directory: {}", stub_dir.display())));
     }
 
-    let csproj = csproj_source();
+    let csproj = csproj_source(file);
     let stubs = render(registry, false);
     // Validate both targets before writing either so a refusal changes nothing.
     let csproj_needed = check_target(&csproj_path, CSPROJ_HEADER, &csproj)?;
@@ -461,6 +499,20 @@ mod tests {
             let head = line.split(" => ").next().unwrap();
             assert!(stubs.contains(&format!("{head} => {STUB_BODY};")), "{head}");
         }
+    }
+
+    #[test]
+    fn project_for_one_file_excludes_siblings_and_escapes_the_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("My & $(Tool);1.cs");
+        fs::write(&path, "// source").unwrap();
+        fs::write(dir.path().join("Other.cs"), "// unrelated").unwrap();
+        project(&Registry::default(), &path).unwrap();
+        let xml = fs::read_to_string(dir.path().join("RustCS.Generated.csproj")).unwrap();
+        assert!(xml.contains(r#"Include="My &amp; %24%28Tool%29%3B1.cs""#));
+        assert!(!xml.contains("**/*.cs") && !xml.contains("Other.cs"));
+        assert!(dir.path().join(".rust-cs/Host.g.cs").is_file());
+        assert_eq!(fs::read_to_string(path).unwrap(), "// source");
     }
 
     #[test]

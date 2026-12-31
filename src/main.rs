@@ -14,12 +14,12 @@ fn main() -> ExitCode {
             println!("{}", rust_cs::bundle_dir().display());
             Ok(())
         }
-        [flag, dir] if flag == "--generate" => CSharp::new().generate_project(dir),
+        [flag, path] if flag == "--generate" => CSharp::new().generate_project(path),
         [flag, path] if flag == "--watch" => run(path, true),
         [path] if path != "--generate" && path != "--watch" => run(path, false),
         _ => {
             eprintln!(
-                "usage: rust-cs [--watch] <file.cs | directory>\n       rust-cs --bundle-dir | --generate directory"
+                "usage: rust-cs [--watch] <file.cs | directory>\n       rust-cs --bundle-dir | --generate <file.cs | directory>"
             );
             return ExitCode::from(2);
         }

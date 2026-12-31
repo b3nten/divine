@@ -122,9 +122,9 @@ impl CSharp {
         bindings::source(&self.registry)
     }
 
-    /// Write an optional editor project and stubs; not needed for runtime compilation.
-    pub fn generate_project(&self, dir: impl AsRef<Path>) -> Result<(), Error> {
-        bindings::project(&self.registry, dir.as_ref())
+    /// Write editor stubs in a script directory or beside a single .cs file.
+    pub fn generate_project(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        bindings::project(&self.registry, path.as_ref())
     }
 
     /// Compile and initialize a trusted .cs file or directory.
