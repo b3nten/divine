@@ -13,6 +13,8 @@ pub use assets::ScriptAssets;
 mod audio;
 mod dynamic;
 mod events;
+mod game;
+pub use game::CSharpGame;
 #[cfg(feature = "graphics")]
 mod graphics;
 #[cfg(feature = "graphics3d")]
@@ -103,8 +105,7 @@ impl Default for ScriptDelta {
 
 /// Copy Bevy's virtual time step into scripts. With `DefaultPlugins`, order
 /// this system in `PreUpdate` with `.before(CSharpUpdate)` to respect Bevy pause and time scaling.
-#[cfg(feature = "graphics")]
-pub fn sync_script_delta(clock: Res<bevy::prelude::Time>, mut delta: ResMut<ScriptDelta>) {
+pub fn sync_script_delta(clock: Res<bevy_time::Time>, mut delta: ResMut<ScriptDelta>) {
     delta.0 = clock.delta_secs();
 }
 

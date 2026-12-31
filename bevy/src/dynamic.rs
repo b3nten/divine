@@ -519,6 +519,11 @@ impl DynamicPlugin {
         self
     }
 
+    pub(crate) fn watch_default(mut self) -> Self {
+        self.0.get_mut().unwrap().as_mut().unwrap().watch = true;
+        self
+    }
+
     /// Reload code only; a changed component, resource or system signature
     /// requires a new world. Startup commands are never replayed on reload.
     pub fn watch(mut self, interval: Duration, debounce: Duration) -> Self {

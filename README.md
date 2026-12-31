@@ -212,6 +212,31 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 `rust-cs-bevy` accepts Bevy 0.20.x. This workspace locks 0.20.1. The renderer is opt-in and the core `rust-cs` library has no Bevy dependency.
 
+### A game in an existing Bevy app
+
+Use `CSharpGame` for a single program with ECS systems. This example assumes the `graphics3d` feature, Bevy's normal asset directory and trusted scripts.
+
+```rust
+use bevy::prelude::*;
+use rust_cs_bevy::CSharpGame;
+
+fn main() -> Result<(), rust_cs::Error> {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins);
+    let game = CSharpGame::new("scripts").graphics3d().watch();
+    // SAFETY: trusted scripts and edits keep ECS borrows within each callback.
+    unsafe { game.install(&mut app)? };
+    app.run();
+    Ok(())
+}
+```
+
+- Install before finishing Bevy setup. `install` returns a result so the host can present startup diagnostics. It adds the script systems to your app. Your app chooses the window, renderer, asset directory and plugins.
+- Select `.graphics2d()`, `.graphics3d()`, `.ui()`, `.audio()` or `.hierarchy()` as needed. UI includes 2D. Combining 2D and 3D registers the full transform once. A bare `CSharpGame` uses the headless ECS API. `.watch()` uses the runtime's default polling and debounce.
+- The game copies Bevy time into `ScriptDelta` when available and prints logs and errors at the end of each frame. Use `.manual_delta()` for a host-controlled step and `.quiet()` to handle `ScriptReport` yourself.
+- Use `CSharpGame::with_host(path, host)` for custom Rust functions. Register additional native types with `game.builder_mut()`. For direct access to typed asset registries or custom reload timing, use `DynamicPlugin::builder` as shown below.
+- To generate an editor project without executing C#, call `game.generate_project(&app)?` in place of installation. Both paths consume the same configuration.
+
 ### Named modules in an existing app
 
 For commands and other on-demand extensions, initialize a `ScriptModules` resource. Each trusted file or directory has its own entry point, managed state and host bindings. No game systems or renderer are installed.
@@ -1100,6 +1125,8 @@ The [Bevy benchmark](bevy/benches/movement.rs) measures warmed, full headless `A
 ## Optional editor setup
 
 `cargo run -- --generate examples/gameplay` generates `RustCS.Generated.csproj` and `.rust-cs/Host.g.cs` for the built-in host. For custom functions, **generate from the application's registry** after registration: `cs.generate_project("scripts")?`. Try `cargo run --example interop -- --generate` for the combat project's full API.
+
+For a single program, `cargo run -- --generate examples/hello.cs` writes the project beside the file and includes only that script and its bindings. There is one generated project per directory. Use separate directories for independent projects that need different bindings.
 
 Open the generated project with a .NET 10 capable editor and regenerate when registrations change. Stubs are for completion and type checking only, not execution. Neither file is read by the runtime, and you can delete them at any time. No project generation is needed to compile and run scripts.
 
