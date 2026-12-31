@@ -23,8 +23,6 @@ pub struct Sandbox {
     directory: Arc<File>,
     access: Access,
     read_only: bool,
-    #[cfg(target_os = "macos")]
-    cargo_home: Arc<std::sync::Mutex<Option<platform::CargoShim>>>,
 }
 
 /// Host resources made visible read-only inside the sandbox. Credentials and
@@ -33,11 +31,15 @@ pub struct Sandbox {
 pub(crate) struct Access {
     /// Existing canonical paths allowed for reading and execution.
     pub(crate) read_paths: Vec<PathBuf>,
+    /// Extra literal paths (such as symlinks) allowed for reading without exposing siblings.
+    pub(crate) read_literals: Vec<PathBuf>,
     /// Existing canonical directories added after `/usr/bin:/bin` in PATH.
     pub(crate) path_dirs: Vec<PathBuf>,
     /// Extra environment variables for visible toolchains.
     pub(crate) env: Vec<(OsString, OsString)>,
-    /// Host Cargo registry and git caches mapped into the scratch Cargo home.
+    /// Host Cargo home when its registry or git cache is visible read-only.
+    pub(crate) cargo_home: Option<PathBuf>,
+    /// Host Cargo registry and git caches.
     pub(crate) cargo_registry: Option<PathBuf>,
     pub(crate) cargo_git: Option<PathBuf>,
 }
@@ -71,8 +73,6 @@ impl Sandbox {
                 directory: Arc::new(directory),
                 access: Access::discover(),
                 read_only: false,
-                #[cfg(target_os = "macos")]
-                cargo_home: Arc::new(std::sync::Mutex::new(None)),
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -201,18 +201,29 @@ impl Access {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
-        if let Some(cargo_home) = cargo_home {
+        if let Some(cargo_home) = cargo_home.and_then(canonical_dir) {
             if let Some(bin) = canonical_dir(cargo_home.join("bin")) {
                 access.add_read(bin.clone());
                 access.add_path(bin);
             }
             if let Some(registry) = canonical_dir(cargo_home.join("registry")) {
+                let link = cargo_home.join("registry");
+                if link != registry {
+                    access.add_read_literal(link);
+                }
                 access.add_read(registry.clone());
                 access.cargo_registry = Some(registry);
             }
             if let Some(git) = canonical_dir(cargo_home.join("git")) {
+                let link = cargo_home.join("git");
+                if link != git {
+                    access.add_read_literal(link);
+                }
                 access.add_read(git.clone());
                 access.cargo_git = Some(git);
+            }
+            if access.cargo_registry.is_some() || access.cargo_git.is_some() {
+                access.cargo_home = Some(cargo_home);
             }
         }
 
@@ -236,6 +247,12 @@ impl Access {
         }
         self.read_paths.retain(|known| !known.starts_with(&path));
         self.read_paths.push(path);
+    }
+
+    fn add_read_literal(&mut self, path: PathBuf) {
+        if !self.read_literals.contains(&path) {
+            self.read_literals.push(path);
+        }
     }
 
     fn add_path(&mut self, path: PathBuf) {

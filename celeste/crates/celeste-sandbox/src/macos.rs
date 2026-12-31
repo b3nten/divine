@@ -15,6 +15,21 @@ pub const BOOTSTRAP: &str = r#"
 printf '\001'; exec /bin/bash --noprofile --norc -c -- "$1"
 "#;
 
+fn allow_developer_dir(access: &mut Access, path: impl AsRef<Path>) -> Option<PathBuf> {
+    let dir = access.allow_dir(path)?;
+    // Xcode's shims (cc, xcrun, xcodebuild) read Contents/Info.plist and load
+    // Contents/SharedFrameworks from the enclosing .app bundle.
+    if dir.file_name() == Some(std::ffi::OsStr::new("Developer"))
+        && let Some(contents) = dir.parent()
+        && contents.file_name() == Some(std::ffi::OsStr::new("Contents"))
+        && let Some(bundle) = contents.parent()
+        && bundle.extension() == Some(std::ffi::OsStr::new("app"))
+    {
+        let _ = access.allow_dir(bundle);
+    }
+    Some(dir)
+}
+
 pub fn discover(access: &mut Access) {
     for root in ["/opt/homebrew", "/usr/local"] {
         if let Some(root) = access.allow_dir(root) {
@@ -22,16 +37,29 @@ pub fn discover(access: &mut Access) {
         }
     }
     let _ = access.allow_dir("/usr/include");
-    let developer = std::env::var_os("DEVELOPER_DIR")
+    let env_developer = std::env::var_os("DEVELOPER_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .and_then(|path| access.allow_dir(path))
-        .or_else(|| access.allow_dir("/Library/Developer/CommandLineTools"))
-        .or_else(|| access.allow_dir("/Applications/Xcode.app/Contents/Developer"));
-    if let Some(developer) = developer {
+        .and_then(|path| allow_developer_dir(access, path));
+    if let Some(developer) = &env_developer {
+        access.set_env("DEVELOPER_DIR", developer.clone().into_os_string());
+    }
+    let mut active_developer = env_developer;
+    for candidate in [
+        "/private/var/select/developer_dir",
+        "/private/var/db/xcode_select_link",
+        "/Applications/Xcode.app/Contents/Developer",
+        "/Library/Developer/CommandLineTools",
+    ] {
+        if let Some(dir) = allow_developer_dir(access, candidate)
+            && active_developer.is_none()
+        {
+            active_developer = Some(dir);
+        }
+    }
+    if let Some(developer) = active_developer {
         let _ = access.allow_bin(developer.join("usr/bin"));
-        access.set_env("DEVELOPER_DIR", developer.into_os_string());
     }
 }
 
@@ -60,7 +88,8 @@ const PROFILE_START: &str = r#"
     (subpath "/System/Library")
     (subpath "/private/etc/ssl")
     (literal "/private/etc/localtime")
-    (literal "/private/var/select/sh" "/private/var/db/xcode_select_link")
+    (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+    (literal "/var" "/private/var/select/sh" "/private/var/select/developer_dir" "/private/var/db/xcode_select_link")
     (literal "/dev/zero" "/dev/random" "/dev/urandom" "/dev/fd")
 "#;
 
@@ -83,18 +112,13 @@ const PROFILE_END: &str = r#"(deny file-write-unlink (literal (param "WORKSPACE"
 
 const SYSTEM_METADATA_TARGETS: &[&str] = &[
     "/System/Library",
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
     "/private/etc/ssl",
     "/private/etc/localtime",
     "/private/var/select/sh",
     "/private/var/db/xcode_select_link",
     "/dev/fd",
 ];
-
-#[derive(Debug)]
-pub(crate) struct CargoShim {
-    _dir: TempDir,
-    path: PathBuf,
-}
 
 pub struct Scratch {
     _dir: TempDir,
@@ -121,36 +145,6 @@ fn parameter(key: &str, path: &Path) -> OsString {
     value
 }
 
-fn ensure_cargo_shim(sandbox: &Sandbox, access: &Access) -> io::Result<Option<PathBuf>> {
-    if access.cargo_registry.is_none() && access.cargo_git.is_none() {
-        return Ok(None);
-    }
-    let mut guard = sandbox
-        .cargo_home
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(shim) = guard.as_ref() {
-        return Ok(Some(shim.path.clone()));
-    }
-    let dir = tempfile::Builder::new()
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .tempdir_in("/private/tmp")?;
-    for (name, source) in [
-        ("registry", &access.cargo_registry),
-        ("git", &access.cargo_git),
-    ] {
-        if let Some(source) = source {
-            std::os::unix::fs::symlink(source, dir.path().join(name))?;
-        }
-    }
-    let path = dir.path().canonicalize()?;
-    *guard = Some(CargoShim {
-        _dir: dir,
-        path: path.clone(),
-    });
-    Ok(Some(path))
-}
-
 pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(Command, Scratch)> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -164,19 +158,18 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
     builder.create(&home)?;
     builder.create(&tmp)?;
 
-    let cargo_shim = ensure_cargo_shim(sandbox, access)?;
-    let cargo_home = cargo_shim
+    let cargo_home = access
+        .cargo_home
         .clone()
         .unwrap_or_else(|| scratch.path().join(".cargo"));
 
-    let mut read_paths: Vec<&Path> = access.read_paths.iter().map(PathBuf::as_path).collect();
-    if let Some(shim) = cargo_shim.as_deref() {
-        read_paths.push(shim);
-    }
+    let read_paths: Vec<&Path> = access.read_paths.iter().map(PathBuf::as_path).collect();
+    let read_literals: Vec<&Path> = access.read_literals.iter().map(PathBuf::as_path).collect();
 
     let mut ancestors: Vec<PathBuf> = Vec::new();
     let mut bases = vec![sandbox.root.as_path(), scratch.path()];
     bases.extend(read_paths.iter().copied());
+    bases.extend(read_literals.iter().copied());
     bases.extend(SYSTEM_METADATA_TARGETS.iter().map(Path::new));
     for base in bases {
         for ancestor in base.ancestors().skip(1) {
@@ -194,6 +187,9 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
         profile.push_str(&format!(
             "    (subpath (param \"READ{index}\"))\n    (literal (param \"READ{index}\"))\n"
         ));
+    }
+    for index in 0..read_literals.len() {
+        profile.push_str(&format!("    (literal (param \"READLIT{index}\"))\n"));
     }
     profile.push_str(
         ")\n(allow file-read-metadata\n    (literal \"/\")\n    (literal (param \"WORKSPACE\"))\n    (literal (param \"SCRATCH\"))\n",
@@ -216,6 +212,10 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
         .arg(parameter("SCRATCH=", scratch.path()));
     for (index, path) in read_paths.iter().enumerate() {
         cmd.arg("-D").arg(parameter(&format!("READ{index}="), path));
+    }
+    for (index, path) in read_literals.iter().enumerate() {
+        cmd.arg("-D")
+            .arg(parameter(&format!("READLIT{index}="), path));
     }
     for (index, path) in ancestors.iter().enumerate() {
         cmd.arg("-D")

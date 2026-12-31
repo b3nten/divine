@@ -2,7 +2,7 @@ use std::{
     fs::File,
     io::{self, Seek, Write},
     os::fd::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
@@ -20,16 +20,36 @@ pub fn discover(access: &mut Access) {
     let _ = access.allow_bin("/usr/local/bin");
 }
 
-pub fn home(_: &File) -> &Path {
+pub struct Scratch {
+    _filter: File,
+    cargo_home: PathBuf,
+}
+
+pub fn home(_: &Scratch) -> &Path {
     Path::new("/tmp/home")
 }
 
-pub fn temp(_: &File) -> &Path {
+pub fn temp(_: &Scratch) -> &Path {
     Path::new("/tmp/tmp")
 }
 
-pub fn cargo_home(_: &File) -> &Path {
-    Path::new("/tmp/.cargo")
+pub fn cargo_home(scratch: &Scratch) -> &Path {
+    &scratch.cargo_home
+}
+
+fn usable_cargo_home<'a>(sandbox: &Sandbox, access: &'a Access) -> Option<&'a Path> {
+    let home = access.cargo_home.as_deref()?;
+    if home.starts_with(&sandbox.root)
+        || home.starts_with("/workspace")
+        || home.starts_with("/dev")
+        || home.starts_with("/proc")
+        || home == Path::new("/tmp")
+        || home.starts_with("/tmp/home")
+        || home.starts_with("/tmp/tmp")
+    {
+        return None;
+    }
+    Some(home)
 }
 
 fn find_bwrap() -> &'static str {
@@ -88,7 +108,7 @@ fn already_bound(path: &Path) -> bool {
     .any(|base| path.starts_with(base))
 }
 
-pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(Command, File)> {
+pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(Command, Scratch)> {
     let filter = network_filter()?;
     let filter_fd = filter.as_raw_fd();
     let root_fd = sandbox.directory.as_raw_fd();
@@ -156,17 +176,33 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
         }
         cmd.arg("--ro-bind").arg(path).arg(path);
     }
-    if access.cargo_registry.is_some() || access.cargo_git.is_some() {
-        cmd.args(["--dir", "/tmp/.cargo"]);
-        if let Some(registry) = &access.cargo_registry {
-            cmd.arg("--ro-bind")
-                .arg(registry)
-                .arg("/tmp/.cargo/registry");
+    let cargo_home = if let Some(host_cargo) = usable_cargo_home(sandbox, access) {
+        for (name, source) in [
+            ("registry", &access.cargo_registry),
+            ("git", &access.cargo_git),
+        ] {
+            if let Some(source) = source {
+                let target = host_cargo.join(name);
+                if target != *source {
+                    cmd.arg("--ro-bind").arg(source).arg(target);
+                }
+            }
         }
-        if let Some(git) = &access.cargo_git {
-            cmd.arg("--ro-bind").arg(git).arg("/tmp/.cargo/git");
+        host_cargo.to_path_buf()
+    } else {
+        if access.cargo_registry.is_some() || access.cargo_git.is_some() {
+            cmd.args(["--dir", "/tmp/.cargo"]);
+            if let Some(registry) = &access.cargo_registry {
+                cmd.arg("--ro-bind")
+                    .arg(registry)
+                    .arg("/tmp/.cargo/registry");
+            }
+            if let Some(git) = &access.cargo_git {
+                cmd.arg("--ro-bind").arg(git).arg("/tmp/.cargo/git");
+            }
         }
-    }
+        PathBuf::from("/tmp/.cargo")
+    };
     cmd.arg(if sandbox.read_only {
         "--ro-bind-fd"
     } else {
@@ -197,5 +233,11 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
             Ok(())
         });
     }
-    Ok((cmd, filter))
+    Ok((
+        cmd,
+        Scratch {
+            _filter: filter,
+            cargo_home,
+        },
+    ))
 }
