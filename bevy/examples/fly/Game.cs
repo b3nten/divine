@@ -17,7 +17,7 @@ public static class Hangar
     {
         Commands.Spawn(new Camera3d(), new Perspective(0.93f), Home(), new FlyCamera { Speed = 4 });
         var rover = Assets.Load<Model>("rover.glb");
-        Commands.Spawn(new ModelInstance(rover), new Transform());
+        Commands.Spawn(new ModelInstance(rover), new Transform(), new Animator("Scan"));
 
         Commands.Spawn(new DirectionalLight { Illuminance = 18000, ShadowsEnabled = true },
             Transform.FromXYZ(5, 8, 4).LookingAt(Vector3.Zero));
@@ -61,6 +61,23 @@ public static class Hangar
         if (status != AssetStatus.Ready)
             throw new Exception($"rover.glb ({status}): {Assets.Error(model)}");
         Host.Log("Rover ready");
+    }
+
+    [System(Schedule.Update)]
+    static void Mast(Query<Write<Animator>> query, Input input)
+    {
+        foreach (var batch in query.Batches())
+        {
+            foreach (ref var animation in batch.Write<Animator>())
+            {
+                if (input.JustPressed(KeyCode.Digit1)) animation.CrossFade("Scan", 0.25f);
+                if (input.JustPressed(KeyCode.Digit2)) animation.CrossFade("Nod", 0.25f, loop: false);
+                if (input.JustPressed(KeyCode.Digit0)) animation.Stop();
+                if (input.JustPressed(KeyCode.Space)) animation.Paused = !animation.Paused;
+                if (input.JustPressed(KeyCode.Minus)) animation.Speed = MathF.Max(0.25f, animation.Speed / 2);
+                if (input.JustPressed(KeyCode.Equal)) animation.Speed = MathF.Min(4, animation.Speed * 2);
+            }
+        }
     }
 
     [System(Schedule.Update)]

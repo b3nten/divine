@@ -3,8 +3,9 @@ use bevy::{
     gltf::{GltfMaterial, GltfPlugin},
     image::{CompressedImageFormats, ImageLoader},
     input::mouse::AccumulatedMouseMotion,
-    mesh::MeshPlugin,
+    mesh::{MeshPlugin, skinning::SkinnedMesh},
     prelude::*,
+    time::TimeUpdateStrategy,
     world_serialization::WorldSerializationPlugin,
 };
 use rust_cs::{CSharp, Error};
@@ -32,12 +33,15 @@ fn main() -> Result<(), Error> {
             AnimationPlugin,
         ))
         .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
-        .init_asset::<StandardMaterial>();
+        .init_asset::<StandardMaterial>()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1. / 60.,
+        )));
     } else {
         app.add_plugins(DefaultPlugins.set(assets).set(WindowPlugin {
             primary_window: Some(Window {
                 title:
-                    "Kestrel   /   WASD fly    Q/E down/up    Right drag to look    R reset".into(),
+                    "Kestrel   /   WASD fly    Right drag to look    R reset    1 scan    2 nod    Space pause    −/+ speed".into(),
                 ..default()
             }),
             ..default()
@@ -161,7 +165,54 @@ fn verify_scene(app: &mut App) {
         .press(KeyCode::KeyR);
     update(app);
     assert_eq!(app.world().get::<Transform>(camera).unwrap(), &before);
+    verify_mast(app);
     println!(
-        "Loaded rover.glb with 4 meshes and an embedded texture. Verified flight, mouse look and reset."
+        "Verified rover.glb, flight, mouse look, reset, skeletal playback, pause and crossfade."
     );
+}
+
+fn verify_mast(app: &mut App) {
+    let world = app.world_mut();
+    world.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+    world.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+    let bone = world.query::<&SkinnedMesh>().single(world).unwrap().joints[1];
+    let pose = |app: &App| app.world().get::<Transform>(bone).unwrap().rotation;
+    let tap = |app: &mut App, key| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(key);
+        update(app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    };
+    // Allow the glTF metadata and animation graph to finish loading.
+    let start = Instant::now();
+    while pose(app).y.abs() < 0.02 {
+        update(app);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Scan did not animate the mast"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    tap(app, KeyCode::Space);
+    let paused = pose(app);
+    update(app);
+    assert_eq!(pose(app), paused);
+    tap(app, KeyCode::Digit2);
+    let world = app.world_mut();
+    assert_eq!(
+        world
+            .query::<&AnimationPlayer>()
+            .single(world)
+            .unwrap()
+            .playing_animations()
+            .count(),
+        2
+    );
+    for _ in 0..18 {
+        update(app);
+    }
+    assert!(pose(app).x.abs() > 0.1 && pose(app).y.abs() < 0.001);
 }
