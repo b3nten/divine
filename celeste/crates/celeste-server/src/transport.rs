@@ -50,7 +50,7 @@ mod files;
 #[cfg(unix)]
 mod git;
 #[cfg(unix)]
-mod remote;
+pub(crate) mod remote;
 #[cfg(unix)]
 mod terminal;
 
@@ -85,7 +85,7 @@ pub(crate) fn resolve(provider: &str, name: &str) -> celeste_core::Result<Arc<dy
     Ok(Arc::new(ProviderModel::new(kind.config(), name)?))
 }
 
-fn save(path: &FilePath, value: &Endpoint) -> io::Result<()> {
+fn save(path: &FilePath, value: &impl serde::Serialize) -> io::Result<()> {
     let text = ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default())
         .map_err(io::Error::other)?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -136,20 +136,18 @@ impl Listener {
 
     pub async fn serve(self) -> Result<()> {
         let server = self.server.clone();
-        let sessions = blocking(move || Sessions::new(server)).await?;
+        let sessions = Arc::new(blocking(move || Sessions::new(server)).await?);
         let (_lifetime, shutdown) = watch::channel(());
+        let mut tasks = JoinSet::new();
         let routes = api();
         #[cfg(unix)]
         let routes = if self.server.remote_control {
-            routes.merge(remote::controls())
+            routes.merge(remote::controls(sessions.clone(), &mut tasks).await)
         } else {
             routes
         };
-        let routes = routes
-            .with_state(Arc::new(sessions))
-            .layer(Extension(shutdown));
+        let routes = routes.with_state(sessions).layer(Extension(shutdown));
         let capacity = Arc::new(Semaphore::new(128));
-        let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => (),

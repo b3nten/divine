@@ -127,7 +127,7 @@ impl Server {
         self
     }
 
-    /// Allow authenticated local clients to start and stop a mobile listener.
+    /// Restore a saved mobile listener and allow authenticated local clients to control it.
     /// This grants full host shell access. Off by default for embedded servers.
     #[cfg(unix)]
     pub fn with_remote_control(mut self) -> Self {
@@ -151,6 +151,23 @@ pub(crate) type Resolver =
 /// Path to the pidfile inside `config_dir`.
 pub fn pid_path_in(config_dir: &Path) -> PathBuf {
     config_dir.join(PID_FILE_NAME)
+}
+
+/// Check for a pairing even when its listener is offline, without reading credentials.
+#[cfg(unix)]
+pub fn has_remote_pairing(config_dir: &Path) -> Result<bool> {
+    Ok(config_dir
+        .join(transport::remote::PAIRING_FILE)
+        .try_exists()?)
+}
+
+/// Remove the saved pairing while the daemon is stopped. Hold its lock so
+/// a concurrent startup cannot restore the pairing as we remove it.
+#[cfg(unix)]
+pub fn revoke_remote_offline(config_dir: &Path) -> Result<()> {
+    let _pid = crate::PidFile::acquire(pid_path_in(config_dir))?;
+    transport::remote::revoke(config_dir)?;
+    Ok(())
 }
 
 /// Resolve the celeste config directory.

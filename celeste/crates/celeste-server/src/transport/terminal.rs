@@ -4,7 +4,7 @@
 //! This is full host access by design: commands run with the server user's
 //! privileges, outside the agent sandbox, on the machine that runs Celeste.
 //! The endpoint is only merged into the remote (Tailscale) listener, which is
-//! itself authenticated and only started with `celeste remote up`.
+//! authenticated and stays enabled from `celeste remote up` until `celeste remote down`.
 //!
 //! Route (merged by the parent under the authenticated remote API):
 //! - `GET /v3/workspaces/{id}/terminal?cols=&rows=` — WebSocket upgrade

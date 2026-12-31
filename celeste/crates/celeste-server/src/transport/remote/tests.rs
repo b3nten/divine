@@ -37,18 +37,26 @@ fn accepts_only_tailnet_addresses() {
 #[tokio::test]
 async fn listener_is_isolated_and_revocable() -> io::Result<()> {
     let config = tempfile::tempdir()?;
-    let server = Server::load_or_init_in(config.path())
-        .unwrap()
-        .with_configured_workspace()
-        .unwrap();
-    let app = Arc::new(Sessions::new(server)?);
-    let lease = start(app.clone(), Ipv4Addr::LOCALHOST).await?;
-    let control = Control::default();
-    let pair = lease.pairing.clone();
+    let open = || async {
+        let listener = Server::load_or_init_in(config.path())
+            .unwrap()
+            .with_configured_workspace()
+            .unwrap()
+            .with_remote_control()
+            .bind()
+            .await
+            .unwrap();
+        let local = celeste_client::Client::local_in(config.path()).unwrap();
+        (local, tokio::spawn(listener.serve()))
+    };
+    let (local, task) = open().await;
+    assert!(local.remote_status().await.unwrap().is_none());
+    let pair = local.remote_up().await.unwrap();
+    let path = config.path().join(PAIRING_FILE);
+    assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
     let addr = pair.address;
     let url = |path: &str| format!("https://{addr}{path}");
-    *control.lock().await = Some(lease);
-    assert_eq!(status(Extension(control.clone())).await.0, Some(addr));
+    assert_eq!(local.remote_status().await.unwrap(), Some(addr));
     // No bearer should be sent until we see the certificate from the pairing code.
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -78,7 +86,7 @@ async fn listener_is_isolated_and_revocable() -> io::Result<()> {
         .unwrap();
     assert_eq!(denied.status(), 401);
     let project = tempfile::tempdir()?;
-    let ws = app.create_workspace(project.path())?;
+    let ws = local.create_workspace(project.path()).await.unwrap();
     let data = client
         .get(url(WORKSPACES))
         .bearer_auth(&pair.token)
@@ -98,8 +106,24 @@ async fn listener_is_isolated_and_revocable() -> io::Result<()> {
             .unwrap();
         assert_eq!(r.status(), 404);
     }
-    let _ = down(Extension(control.clone())).await;
-    assert!(status(Extension(control.clone())).await.0.is_none());
+    // Stop without revoking. A fresh server must accept the same pinned
+    // client, including its original URL and bearer.
+    task.abort();
+    let _ = task.await;
+    let (local, task) = open().await;
+    assert_eq!(local.remote_status().await.unwrap(), Some(addr));
+    let reply = client
+        .get(url(WORKSPACES))
+        .bearer_auth(&pair.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+
+    assert!(local.remote_up().await.unwrap().code() == pair.code());
+    local.remote_down().await.unwrap();
+    assert!(!path.exists());
+    assert!(local.remote_status().await.unwrap().is_none());
     assert!(
         client
             .get(url(WORKSPACES))
@@ -108,9 +132,63 @@ async fn listener_is_isolated_and_revocable() -> io::Result<()> {
             .await
             .is_err()
     );
-    let new_lease = start(app, Ipv4Addr::LOCALHOST).await?;
-    assert_ne!(pair.token, new_lease.pairing.token);
-    assert_ne!(pair.fingerprint, new_lease.pairing.fingerprint);
+    task.abort();
+    let _ = task.await;
+    let (local, task) = open().await;
+    assert!(local.remote_status().await.unwrap().is_none());
+    let fresh = local.remote_up().await.unwrap();
+    assert!(pair.token != fresh.token);
+    assert_ne!(pair.fingerprint, fresh.fingerprint);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_restore_preserves_the_pairing_until_offline_revocation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = Server::load_or_init_in(dir.path()).unwrap();
+    let app = Arc::new(Sessions::new(server)?);
+    let lease = start(app.clone(), Ipv4Addr::LOCALHOST, None).await?;
+    let pair = lease.pairing.clone();
+    lease.stop().await;
+    let path = dir.path().join(PAIRING_FILE);
+    let saved = std::fs::read(&path)?;
+
+    let offline = async { Err(io::Error::other("offline")) };
+    assert!(restore(app.clone(), offline).await.is_err());
+    let changed = async { Ok(Ipv4Addr::new(100, 64, 1, 2)) };
+    assert!(restore(app.clone(), changed).await.is_err());
+    let busy = TcpListener::bind(pair.address).await?;
+    let ip = || async { Ok(Ipv4Addr::LOCALHOST) };
+    assert!(restore(app.clone(), ip()).await.is_err());
+    assert!(std::fs::read(&path)? == saved);
+    drop(busy);
+    let lease = restore(app, ip()).await?.unwrap();
+    assert!(lease.pairing.code() == pair.code());
+    lease.stop().await;
+
+    crate::server::revoke_remote_offline(dir.path()).unwrap();
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn refuses_exposed_or_invalid_saved_credentials() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(PAIRING_FILE);
+    std::fs::create_dir(path.parent().unwrap())?;
+    save(
+        &path,
+        &Identity::generate(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345))?,
+    )?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    assert!(Identity::load(dir.path()).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(&path, "broken")?;
+    assert!(Identity::load(dir.path()).is_err());
+    revoke(dir.path())?;
+    assert!(Identity::load(dir.path())?.is_none());
     Ok(())
 }
 
@@ -129,6 +207,12 @@ async fn local_control_is_opt_in_and_cannot_override_read_only() {
             .unwrap()
             .with_configured_workspace()
             .unwrap();
+        let path = dir.path().join(PAIRING_FILE);
+        save(
+            &path,
+            &Identity::generate(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)).unwrap(),
+        )
+        .unwrap();
         let server = if enabled {
             server.with_remote_control()
         } else {
@@ -140,6 +224,7 @@ async fn local_control_is_opt_in_and_cannot_override_read_only() {
         if enabled {
             assert!(client.remote_status().await.unwrap().is_none());
             client.remote_down().await.unwrap();
+            assert!(!path.exists());
             assert!(
                 client
                     .remote_up()
