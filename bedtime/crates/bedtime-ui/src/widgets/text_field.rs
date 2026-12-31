@@ -209,9 +209,6 @@ impl egui::Widget for TextField<'_> {
                 theme::color(p.panel_background),
                 theme::color(border),
             );
-            if focused || self.invalid {
-                crate::retro::focus(&painter, rect, theme::color(border));
-            }
         }
 
         let gap = (font_size * 0.4).round();
@@ -264,25 +261,32 @@ impl egui::Widget for TextField<'_> {
                 .max_rect(inner)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
+        if boxed > 0.0 {
+            let clip = child.clip_rect().intersect(rect.shrink2(egui::vec2(0.0, 1.0)));
+            child.set_clip_rect(clip);
+        }
         let mut edit = egui::TextEdit::singleline(&mut *self.text).char_limit(self.char_limit);
         if let Some(filter) = self.event_filter {
             edit = edit.event_filter(filter);
         }
         let text_color = theme::color(if self.muted { p.muted } else { p.text });
         let (password, width) = (self.password, inner.width());
-        let output = caret::text_edit(&mut child, id, &font, services.motion, |ui| {
-            edit.id(id)
-                .frame(egui::Frame::NONE)
-                .margin(0.0)
-                .background_color(egui::Color32::TRANSPARENT)
-                .font(font.clone())
-                .text_color(text_color)
-                .desired_width(width)
-                .hint_text(hint)
-                .password(password)
-                .vertical_align(egui::Align::Center)
-                .show(ui)
-        });
+        let caret_margin = 3.0_f32.min((rect.height() - font_size).max(2.0) * 0.5);
+        let caret_y = egui::Rangef::new(rect.top() + caret_margin, rect.bottom() - caret_margin);
+        let output =
+            caret::text_edit_bounded(&mut child, id, &font, services.motion, Some(caret_y), |ui| {
+                edit.id(id)
+                    .frame(egui::Frame::NONE)
+                    .margin(0.0)
+                    .background_color(egui::Color32::TRANSPARENT)
+                    .font(font.clone())
+                    .text_color(text_color)
+                    .desired_width(width)
+                    .hint_text(hint)
+                    .password(password)
+                    .vertical_align(egui::Align::Center)
+                    .show(ui)
+            });
         if let Some(characters) = self.select {
             let mut state = output.state.clone();
             state

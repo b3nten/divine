@@ -529,7 +529,11 @@ impl<'services> UiFrame<'services> {
             );
         }
         let ink = theme::color(theme::mix(p.muted, p.panel_background, lift)).to_opaque();
-        let center = rect.center() + egui::vec2(0.0, if down { 1.0 } else { -lift.round() });
+        let center = if down {
+            rect.center() + egui::Vec2::Y
+        } else {
+            rect.center()
+        };
         self.icons
             .lock()
             .unwrap()

@@ -156,6 +156,20 @@ pub(crate) fn text_edit(
     motion: MotionPolicy,
     show: impl FnOnce(&mut egui::Ui) -> egui::text_edit::TextEditOutput,
 ) -> egui::text_edit::TextEditOutput {
+    text_edit_bounded(ui, id, font, motion, None, show)
+}
+
+/// Like [`text_edit`], optionally clamping the caret's vertical span and clip
+/// to `caret_y` (in screen coordinates) so a tall font's line metrics never
+/// push the caret onto a single-line field's border.
+pub(crate) fn text_edit_bounded(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    font: &egui::FontId,
+    motion: MotionPolicy,
+    caret_y: Option<egui::Rangef>,
+    show: impl FnOnce(&mut egui::Ui) -> egui::text_edit::TextEditOutput,
+) -> egui::text_edit::TextEditOutput {
     let key = id.with("caret");
     let mut kept: Kept = ui.data(|data| data.get_temp(key)).unwrap_or_default();
     let focused = ui.memory(|memory| memory.has_focus(id));
@@ -186,6 +200,14 @@ pub(crate) fn text_edit(
 
     // Focus may have arrived or left in the edit itself (a click, Escape).
     let focused = ui.memory(|memory| memory.has_focus(id));
+    let origin = output.galley_pos - egui::vec2(output.galley.rect.left(), 0.0);
+    // Room for a caret at either horizontal edge of the text without letting
+    // it bleed vertically over a field's border.
+    let mut clip = output.text_clip_rect.expand2(egui::Vec2::X);
+    if let Some(y_range) = caret_y {
+        clip.min.y = clip.min.y.max(y_range.min);
+        clip.max.y = clip.max.y.min(y_range.max);
+    }
     let caret = output
         .cursor_range
         .filter(|_| !kept.composing)
@@ -194,14 +216,25 @@ pub(crate) fn text_edit(
             // An empty galley has no row to take a height from.
             let row = ui.fonts_mut(|fonts| fonts.row_height(font));
             rect.max.y = rect.max.y.max(rect.min.y + row);
-            (range.primary.index.0, rect.expand(1.5))
+            if let Some(y_range) = caret_y {
+                let local_min = y_range.min - origin.y;
+                let local_max = y_range.max - origin.y;
+                if local_max > local_min {
+                    rect.min.y = rect.min.y.max(local_min);
+                    rect.max.y = rect.max.y.min(local_max);
+                    if rect.max.y < rect.min.y {
+                        rect.min.y = local_min;
+                        rect.max.y = local_max;
+                    }
+                }
+            }
+            (range.primary.index.0, rect)
         });
     let (head, rect) = caret.unwrap_or((0, Rect::NOTHING));
     kept.animation.paint(
         ui,
-        // Room for a caret at either edge of the text.
-        output.text_clip_rect.expand(1.0),
-        output.galley_pos - egui::vec2(output.galley.rect.left(), 0.0),
+        clip,
+        origin,
         focused,
         head,
         rect,

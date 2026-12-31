@@ -114,16 +114,22 @@ pub(crate) fn well(painter: &Painter, rect: Rect, fill: Color32, edge: Color32) 
     if !rect.is_positive() {
         return;
     }
-    painter.rect(
-        rect,
-        0.0,
-        fill,
-        egui::Stroke::new(1.0, edge),
-        egui::StrokeKind::Inside,
-    );
+    let mut px = Pixels::default();
+    let (l, t, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
+    if w >= 2.0 && h >= 2.0 {
+        px.block(rect.shrink(1.0), fill);
+        px.block(Rect::from_min_size(pos2(l, t), vec2(w, 1.0)), edge);
+        px.block(Rect::from_min_size(pos2(l, t + h - 1.0), vec2(w, 1.0)), edge);
+        px.block(Rect::from_min_size(pos2(l, t + 1.0), vec2(1.0, h - 2.0)), edge);
+        px.block(
+            Rect::from_min_size(pos2(l + w - 1.0, t + 1.0), vec2(1.0, h - 2.0)),
+            edge,
+        );
+    } else {
+        px.block(rect, fill);
+    }
     let r = rect.shrink(1.0);
     if r.height() >= 3.0 && r.width() >= 2.0 {
-        let mut px = Pixels::default();
         px.block(
             Rect::from_min_size(r.min, vec2(r.width(), 1.0)),
             Color32::from_black_alpha(64),
@@ -132,8 +138,8 @@ pub(crate) fn well(painter: &Painter, rect: Rect, fill: Color32, edge: Color32) 
             Rect::from_min_size(r.left_bottom() - Vec2::Y, vec2(r.width(), 1.0)),
             Color32::from_white_alpha(30),
         );
-        px.paint(painter);
     }
+    px.paint(painter);
 }
 
 const BAYER: [[usize; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];

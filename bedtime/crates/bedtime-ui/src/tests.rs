@@ -541,3 +541,114 @@ fn a_text_edit_gets_the_shared_caret_in_place_of_eguis() {
     assert_eq!(carets[0].center().x, head.center().x);
     assert!(carets[0].y_range().contains(head.center().y));
 }
+
+#[test]
+fn focused_text_field_keeps_caret_inside_its_border_and_draws_a_single_well() {
+    use std::sync::Arc;
+    let ctx = egui::Context::default();
+    ctx.set_fonts(fonts::definitions());
+    let theme = Arc::new(Theme::dark());
+    let metrics = Metrics::default();
+    theme.apply(&metrics, &ctx);
+    let still = MotionPolicy {
+        enabled: false,
+        ..default()
+    };
+    let icons = Arc::new(Mutex::new(icon_cache::IconCache::default()));
+    let id = egui::Id::new("focused-field");
+    let mut text = String::new();
+    let mut field_rect = egui::Rect::NOTHING;
+    let mut carets = Vec::new();
+    let mut well_meshes = 0usize;
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ambient::install(ui.ctx(), Arc::clone(&theme), still, Arc::clone(&icons));
+            ui.memory_mut(|memory| memory.request_focus(id));
+            let top = ui.cursor().top();
+            let left = ui.cursor().left();
+            ui.add(TextField::new(&mut text).id(id).width(200.0));
+            field_rect = egui::Rect::from_min_size(
+                egui::pos2(left, top),
+                egui::vec2(200.0, Control::height(ui)),
+            );
+        });
+        carets = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.width() == 2.0 => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        well_meshes = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default()))
+            .count();
+        output.textures_delta.clear();
+    }
+    assert_eq!(well_meshes, 1, "focused TextField draws one well mesh without overlapping focus corners");
+    assert_eq!(carets.len(), 1, "focused TextField draws one caret");
+    let caret = carets[0];
+    assert!(
+        caret.top() >= field_rect.top() + 2.0 && caret.bottom() <= field_rect.bottom() - 2.0,
+        "caret {caret:?} must sit inside the field's border and bevels ({field_rect:?})"
+    );
+}
+
+#[test]
+fn hovered_icon_ink_button_keeps_its_icon_centered() {
+    let ctx = egui::Context::default();
+    let theme = Theme::dark();
+    let metrics = Metrics::default();
+    theme.apply(&metrics, &ctx);
+    let still = MotionPolicy {
+        enabled: false,
+        ..default()
+    };
+    let registry = icons::IconRegistry::default();
+    registry.register(
+        icons::IconTier::Library,
+        icons::IconPack::embedded("bedtime-ui", icons::PACK),
+    );
+    let icons = Mutex::new(icon_cache::IconCache::with_registry(registry));
+    let mut button_rect = egui::Rect::NOTHING;
+    let mut icon_rect = None;
+    for pass in 0..3 {
+        let mut input = egui::RawInput::default();
+        if pass > 0 {
+            input
+                .events
+                .push(egui::Event::PointerMoved(button_rect.center()));
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
+            let mut frame = UiFrame {
+                view: Entity::PLACEHOLDER,
+                surface: Entity::PLACEHOLDER,
+                ui,
+                theme: &theme,
+                metrics: &metrics,
+                motion: still,
+                icons: &icons,
+            };
+            button_rect = frame.icon_ink_button(icons::TERMINAL, 16.0).rect;
+        });
+        icon_rect = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.fill_texture_id() != egui::TextureId::default() => {
+                Some(rect.rect)
+            }
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                Some(mesh.calc_bounds())
+            }
+            _ => None,
+        });
+        output.textures_delta.clear();
+    }
+    let icon_rect = icon_rect.expect("icon_ink_button paints its icon");
+    assert_eq!(
+        icon_rect.center(),
+        button_rect.center(),
+        "hovered icon_ink_button should keep its icon centered in the cap"
+    );
+}
