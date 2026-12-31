@@ -52,16 +52,16 @@ pub fn has_extension(path: &std::path::Path, extensions: &[&str]) -> bool {
 pub enum Speakers {
     #[default]
     Closed,
-    Open(rodio::OutputStream),
+    Open(rodio::MixerDeviceSink),
     Unavailable,
 }
 
 impl Speakers {
     /// A new sink on the device, opening it if need be.
-    pub fn sink(world: &mut World) -> Result<rodio::Sink, String> {
+    pub fn sink(world: &mut World) -> Result<rodio::Player, String> {
         let mut speakers = world.non_send_mut::<Speakers>();
         if matches!(*speakers, Speakers::Closed) {
-            *speakers = match rodio::OutputStreamBuilder::open_default_stream() {
+            *speakers = match rodio::DeviceSinkBuilder::open_default_sink() {
                 Ok(mut stream) => {
                     stream.log_on_drop(false);
                     Speakers::Open(stream)
@@ -70,7 +70,7 @@ impl Speakers {
             };
         }
         match &*speakers {
-            Speakers::Open(stream) => Ok(rodio::Sink::connect_new(stream.mixer())),
+            Speakers::Open(stream) => Ok(rodio::Player::connect_new(stream.mixer())),
             _ => Err("There's no audio output to play to".into()),
         }
     }
@@ -118,7 +118,7 @@ impl Default for AudioPanel {
 }
 
 struct Player {
-    sink: rodio::Sink,
+    sink: rodio::Player,
     sound: Arc<Analysis>,
 }
 

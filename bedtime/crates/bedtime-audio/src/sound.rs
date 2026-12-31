@@ -83,8 +83,8 @@ pub fn decoder(bytes: Arc<[u8]>) -> Result<rodio::Decoder<Cursor<Arc<[u8]>>>, St
 impl Analysis {
     pub fn read(bytes: Arc<[u8]>) -> Result<Self, String> {
         let decoder = decoder(bytes.clone())?;
-        let channels = decoder.channels().max(1);
-        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels().get();
+        let sample_rate = decoder.sample_rate().get();
         let mut analyzer = Analyzer::new();
         let mut frame = 0.0;
         let mut in_frame = 0;
@@ -107,7 +107,7 @@ impl Analysis {
             bytes,
             channels,
             sample_rate,
-            duration: Duration::from_secs_f64(samples as f64 / sample_rate.max(1) as f64),
+            duration: Duration::from_secs_f64(samples as f64 / sample_rate as f64),
             peaks,
             spectrogram,
         })

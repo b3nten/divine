@@ -60,7 +60,7 @@ impl Synth {
         };
         ensure!(
             dir.is_dir(),
-            "missing {}; run sh crates/celeste-voice/{setup}.sh",
+            "missing {}; run sh celeste/crates/celeste-voice/{setup}.sh",
             dir.display()
         );
         let file = |name: &str| -> Result<String> {

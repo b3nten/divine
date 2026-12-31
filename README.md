@@ -1,89 +1,30 @@
-# bEd (Ben's EDitor)
+# Divine
 
-bEd is a next-gen IDE built with [Bevy](https://bevy.org/). it brings code editing, terminals, git, and viewers for nearly any file together in a customizable workbench.
+One Git repository and one Cargo workspace for the editor, its framework, the assistant and C# scripting. Open this directory in your editor. All local dependencies, the Cargo lockfile and the Bevy patches live here.
 
-**prerelease:** bEd currently runs on macOS with Apple silicon. expect rough edges and breaking changes to settings and saved workspaces. Linux support is planned.
+| Directory | Contents | Run from the repository root |
+| --- | --- | --- |
+| [bed](bed/README.md) | bEd desktop editor and plugin composition | `cargo run --locked` |
+| [bedtime](bedtime/crates/bedtime/src/lib.rs) | Bevy and egui framework, plugins and examples | `cargo run --locked -p bedui` |
+| [celeste](celeste/README.md) | CLI, server, client, providers and [iOS app](celeste/ios/README.md) | `cargo run --locked -p celeste -- --help` |
+| [rust-cs](rust-cs/README.md) | Embedded C# runtime, derives and Bevy integration | `cargo run --locked -p rust-cs -- rust-cs/examples/hello.cs` |
 
-![screenshot of bed](src/bed/assets/screenshot_01.png)
+## Development
 
-## features
-
-- **code editing:** tree-sitter syntax highlighting for 30+ languages, multiple carets, folding, a structure outline with breadcrumbs, find and replace, auto-closing pairs, comment toggling, soft wrap, undo/redo, and VS Code-style keybindings ootb.
-- **language intelligence:** LSP completions, diagnostics, hover docs, go to definition, references, rename, code actions, and formatting. language servers are managed in the **Language Servers** panel.
-- **command palette:** every action in one searchable list (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> or <kbd>F1</kbd>).
-- **project search:** search and replace across the workspace, plus a panel that collects TODO/FIXME/HACK comments.
-- **git:** browse changes and diffs, stage or unstage individual changes, commit and amend, switch branches, fetch, pull, push, and resolve conflicts.
-- **terminals:** high performance shell sessions with command navigation, completion notifications, and clickable file paths and links.
-- **previews and data:** live Markdown previews, JSON/TOML trees, editable CSV/TSV tables, an SQLite browser and editor, and a hex viewer for any binary file.
-- **media viewers:** images (including SVG and animated formats), audio with waveform, spectrum and spectrogram views, video, glTF/GLB/STL models, and fonts.
-- **more panels:** an HTTP client, a web browser, workspace notes, and a file explorer.
-- **the workbench:** tabs and split panels, saved layout slots, recent workspaces, multiple windows, and persisted workspace state.
-- **make it yours:** 20 bundled color themes plus a theme editor, configurable fonts and keybindings, global and workspace settings, and shader effects.
-
-![screenshot of bed](src/bed/assets/screenshot_02.png)
-
-![screenshot of bed](src/bed/assets/screenshot_03.png)
-
-## C# backdrops
-
-Choose **Settings → Window → Backdrop → Rover (C# · full access)** for a working 3D example. Copy the `Rover` folder under `~/.config/bed/backdrops/` to make your own scene. [Writing a backdrop](bedtime/crates/bedtime-scripting/README.md) covers installation, the scene API and reloading. Only install C# you trust. It runs with the editor's permissions.
-
-## installation
-
-### prerequisites
-
-- a Mac with Apple silicon
-- a current stable [Rust toolchain](https://www.rust-lang.org/tools/install)
-- Python 3 for packaging the macOS app
-
-The first editor build fetches a pinned .NET runtime and Roslyn compiler. No system .NET SDK is required. For offline builds, set `RUST_CS_ARCHIVES` to a directory containing the [verified archives](bedtime/rust-cs/README.md).
-
-language servers are separate tools installed on your os. install the ones you need and make their executables available on `PATH`, or set their paths in the **Language Servers** panel. git features use the installed `git` executable.
-
-### build and install the macOS app
-
-clone the repository and run the packaging script. it builds `bEd.app` and a ZIP in `target/dist`, `--install` also copies the app into `/Applications`:
+Use current stable Rust and Xcode command line tools on Apple silicon macOS for the full editor. Cargo builds bEd by default. Use `-p` to work on an individual package or `--workspace` to include the whole repository. All packages share `target/`. The iOS client uses its own Xcode project.
 
 ```sh
-git clone https://github.com/b3nten/bEd.git
-cd bEd
-bash tools/package-macos.sh --install
-open /Applications/bEd.app
+cargo build --locked
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
 ```
 
-### run from source
+Run a smaller suite with `cargo bed-test`, `cargo bedtime-test`, `cargo celeste-test` or `cargo cs-test`. Voice inference, the Bevy avatar and the rust-cs renderer are opt-in. See [editor development](AGENTS.md) for UI automation and packaging.
 
-from the repository root:
+The first C# build downloads pinned .NET and Roslyn archives and checks their hashes. No system .NET SDK is required. See [offline setup](rust-cs/README.md#build-and-distribution) and [writing a C# backdrop](bedtime/crates/bedtime-scripting/README.md). Scripts run with the host's permissions.
 
-```sh
-# launch with the default workspace
-cargo run --locked --release -p bed
+## Repository history
 
-# open a project folder
-cargo run --locked --release -p bed -- /path/to/project
-```
+The mainline histories from bEd, Celeste and rust-cs are connected by merge commits. The editor's C# packaging changes are included in `rust-cs/`. No sibling checkouts or submodules are required. Keep internal dependencies in the root `Cargo.toml` and commit changes to the single root `Cargo.lock`.
 
-## development
-
-bEd is the reference app for **bedtime**, a set of crates for building desktop apps with Bevy and egui. they live in [`bedtime/crates`](bedtime/crates):
-
-- **[`bedtime-ui`](bedtime/crates/bedtime-ui/README.md):** themes, fonts, widgets, viewers, and layouts of tabbed panels. Run `cargo run --locked -p bedui` for the [interactive showcase](src/bedui/main.rs).
-- **`bedtime-workbench`:** an app's services (actions and keys, menus, settings, the status bar, background work), with documents and workspaces as opt-in parts. `AppPlugins::new("Name")` is an app from its name.
-- **plugins:** each feature above is its own crate (`bedtime-code`, `bedtime-git`, `bedtime-terminal`, `bedtime-image`, ...) that an app adds as a Bevy plugin.
-- **`bedtime`:** the one dependency: every crate above re-exported behind a Cargo feature. [`src/hello`](src/hello/main.rs) is a whole app on it in about a hundred lines.
-
-bEd itself is two small things, in the one `bed` package. its library, [`bed`](bed/lib.rs), is bEd as plugins: it depends on `bedtime` alone, composes its plugins as `BedPlugins` and adds what's bEd's own (its titlebar, themes, look, and the glue between plugins). the app is the few lines of [`src/bed/main.rs`](src/bed/main.rs). another app can add `BedPlugins` and build on it.
-
-useful cargo features for the `bed` package:
-
-- `automation`: lets scripts drive the running app over the Bevy Remote Protocol. [`tools/bed.py`](tools/bed.py) uses it to click, type, and take screenshots.
-- `profile`: times every system for the **Schedules** panel's timeline.
-
-```sh
-cargo test --workspace
-cargo run -p bed --features automation
-```
-
-## license
-
-bEd is licensed under [GPL-3.0-only](LICENSE). see [NOTICE](NOTICE) for third-party attribution; packaged apps include dependency and asset notices.
+See the editor's [license](LICENSE) and [notices](NOTICE) and the individual projects for attribution.

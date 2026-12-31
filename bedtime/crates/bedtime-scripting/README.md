@@ -39,8 +39,8 @@ Scene.OnUpdate(Orbit);
 
 ## Host a script in another app
 
-Enable the `scripting` feature of `bedtime` and add `bedtime::scripting::ScriptingPlugin`. The plugin initializes `ScriptModules` without loading programs. The app decides which trusted directories to load and when to call their exports or unload them. See the [action adapter](../../rust-cs/bevy/bedtime.md).
+Enable the `scripting` feature of `bedtime` and add `bedtime::scripting::ScriptingPlugin`. The plugin initializes `ScriptModules` without loading programs. The app decides which trusted directories to load and when to call their exports or unload them. See the [action adapter](../../../rust-cs/bevy/bedtime.md).
 
 Enable `scripted_scenes` for `ScriptScene` with Bevy's asset, world serialization, GLB and PBR plugins. Call `ScriptScene::load` for a root, then `start` until ready with an image and a dedicated render layer. Call `update` for each frame. Despawn the root on failure, cancellation or unload. `ScriptScene::generate_project` writes optional editor bindings without executing the script.
 
-The [runtime](../../rust-cs/README.md) is a standalone Cargo workspace imported from `rust-cs` revision `aa88e4f`. bEd uses its own Bevy lockfile and local patches. Run the integration tests from the bEd root with `cargo test --locked -p bed --lib scripting_tests`. Run runtime tests separately from `bedtime/rust-cs`. bEd's macOS packager copies the private runtime and compiler to `Contents/Resources/rust-cs-bundle/`.
+The [runtime](../../../rust-cs/README.md) and bEd share Divine's Bevy lockfile and local patches. Run `cargo test --locked -p bed --lib scripting_tests` for the integration tests and `cargo cs-test` for the runtime and headless Bevy adapter. The macOS packager copies the private runtime and compiler to `Contents/Resources/rust-cs-bundle/`.

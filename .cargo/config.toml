@@ -1,6 +1,8 @@
 [alias]
 bed-test = "test --locked -p bed --features automation"
-bedtime-test = "test --locked --workspace --exclude bed --all-features"
+bedtime-test = "test --locked -p bedtime -p bedtime-* -p hello -p bedui --all-features"
+celeste-test = "test --locked -p celeste -p celeste-*"
+cs-test = "test --locked -p rust-cs -p rust-cs-* --features rust-cs-bevy/assets"
 test-full = "test --locked --workspace --all-features"
 test-automation = "!python3 tools/bed.py run"
 test-native = "!python3 scripts/run-native-smokes.py"

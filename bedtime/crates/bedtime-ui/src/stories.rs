@@ -1,5 +1,5 @@
 //! Stories: each component shown on its own, with the knobs that change it.
-//! A playground (`src/bedui`) lists them; a story is a function, so it's
+//! A playground (`bedtime/examples/bedui`) lists them; a story is a function, so it's
 //! also a usage example that has to compile.
 use crate::{Theme, icons, prelude::*, theme};
 use std::{

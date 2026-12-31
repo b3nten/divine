@@ -36,7 +36,7 @@ fn parse_audio_mode(value: &str) -> Result<AudioMode, String> {
     }
 }
 fn hint(err: ClientError) -> anyhow::Error {
-    anyhow::Error::new(err).context("no daemon or voice endpoint; start `./target/debug/celeste server up` or install with `./install.sh --voice`")
+    anyhow::Error::new(err).context("no daemon or voice endpoint; start `./target/debug/celeste server up` or install with `./celeste/install.sh --voice`")
 }
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -3,10 +3,6 @@ name = "rust-cs"
 version = "0.1.0"
 edition = "2024"
 
-[workspace]
-members = ["derive", "bevy"]
-resolver = "3"
-
 [dependencies]
 rust-cs-derive = { path = "derive" }
 libloading = "0.8.9"

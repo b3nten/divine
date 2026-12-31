@@ -1,4 +1,4 @@
-"""The bedtime-ui playground (src/bedui): its three panels open on the first
+"""The bedtime-ui playground (bedtime/examples/bedui): its three panels open on the first
 run, each story draws when it's chosen (a screenshot of each, in the dark
 and the light theme, in target/automation), and a control changes the story."""
 import shutil

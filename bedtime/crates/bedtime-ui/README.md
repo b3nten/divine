@@ -17,7 +17,7 @@ and progress, edit the notes, then copy the list as Markdown or plain text.
 
 - **Stories:** filter by group or component (try `NumberField`, `MenuItem` or `Viewers`). Click a result or press Enter. Clear the filter to see the full list.
 - **Canvas:** interact with the real components. Drag panel dividers to test smaller widths. In **Icons**, filter the catalog and copy a Rust variant; in **Palette**, click a swatch to copy its hex value.
-- **Controls:** search **Theme** for any of [bEd's 20 bundled themes](../../../src/bedui/themes/), toggle motion, or change the selected example. The theme is saved in bedui's own configuration, independently of bEd. Switching stories keeps edits during the session. **Reset story** restores just that example, not appearance or workbench settings. Reopen a closed panel from **View**.
+- **Controls:** search **Theme** for any of [bEd's 20 bundled themes](../../../bedtime/examples/bedui/themes/), toggle motion, or change the selected example. The theme is saved in bedui's own configuration, independently of bEd. Switching stories keeps edits during the session. **Reset story** restores just that example, not appearance or workbench settings. Reopen a closed panel from **View**.
 
 ## Crate map
 
@@ -29,7 +29,7 @@ and progress, edit the notes, then copy the list as Markdown or plain text.
 | [Bevy integration](#host-integration) | `UiPlugin`, surfaces and cameras, [drawing systems](#drawing-a-panel-with-a-system), input, clipboard and [image-backed viewports](#icons-and-viewports). |
 | [Layouts](#layouts) | Dockable panels, tabs, split areas, zoom, window chrome and error dialogs. `persistence` adds snapshots and templates; `native` adds macOS chrome. |
 
-The [showcase app](../../../src/bedui/main.rs) uses `bedtime-workbench` for its
+The [showcase app](../../../bedtime/examples/bedui/main.rs) uses `bedtime-workbench` for its
 window and saved panel layout. **Actions and Settings** demonstrates that
 crate's `ActionButton` and `SettingToggle`; ordinary widgets don't require it.
 The [layouts example](examples/layouts.rs) shows a host without workbench.

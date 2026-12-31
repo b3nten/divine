@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 case "$*" in
-    '') cargo build --release -p celeste ;;
+    '') cargo build --locked --release -p celeste ;;
     --voice)
-        cargo build --release -p celeste --features voice
+        cargo build --locked --release -p celeste --features voice
         # An installed daemon cannot rely on the checkout or Cargo's target directory.
         models=${XDG_CONFIG_HOME:-$HOME/.config}/celeste/voice-models
-        CELESTE_MODEL_CACHE="$PWD/target/voice-models" sh crates/celeste-voice/models.sh --server "$models"
+        CELESTE_MODEL_CACHE="$PWD/target/voice-models" sh celeste/crates/celeste-voice/models.sh --server "$models"
         ;;
     *) echo 'Usage: ./install.sh [--voice]' >&2; exit 2 ;;
 esac

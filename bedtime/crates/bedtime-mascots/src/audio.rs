@@ -1,14 +1,14 @@
 //! One lazily opened device; each view owns its replaceable playback sink.
 use crate::{MascotKind, MascotScene};
 use bevy::prelude::*;
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, buffer::SamplesBuffer};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, buffer::SamplesBuffer};
 use std::io::Cursor;
 
 #[derive(Default)]
 pub(crate) enum AudioOutput {
     #[default]
     Pending,
-    Ready(OutputStream),
+    Ready(MixerDeviceSink),
     Unavailable,
 }
 
@@ -17,7 +17,7 @@ pub(crate) fn play(world: &mut World, entity: Entity, kind: MascotKind) {
         let sink = {
             let mut output = world.non_send_mut::<AudioOutput>();
             if matches!(*output, AudioOutput::Pending) {
-                *output = match OutputStreamBuilder::open_default_stream() {
+                *output = match DeviceSinkBuilder::open_default_sink() {
                     Ok(mut stream) => {
                         stream.log_on_drop(false);
                         AudioOutput::Ready(stream)
@@ -31,7 +31,7 @@ pub(crate) fn play(world: &mut World, entity: Entity, kind: MascotKind) {
             let AudioOutput::Ready(stream) = &*output else {
                 return;
             };
-            Sink::connect_new(stream.mixer())
+            Player::connect_new(stream.mixer())
         };
         world.get_mut::<MascotScene>(entity).unwrap().sound = Some(sink);
     }
@@ -48,7 +48,11 @@ pub(crate) fn play(world: &mut World, entity: Entity, kind: MascotKind) {
                 return;
             }
         },
-        MascotKind::Duck => sink.append(SamplesBuffer::new(1, 22_050, squeak_samples())),
+        MascotKind::Duck => sink.append(SamplesBuffer::new(
+            rodio::ChannelCount::MIN,
+            rodio::SampleRate::new(22_050).unwrap(),
+            squeak_samples(),
+        )),
     }
     sink.play();
 }

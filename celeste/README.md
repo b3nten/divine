@@ -23,6 +23,8 @@ Pick the smallest layer that owns the work you need. Only the server needs a run
 
 ## Try it
 
+Run the CLI examples from `celeste/`. From the [Divine workspace root](../README.md), use `cargo run -p celeste -- ...`. The build outputs are in the root `target/` directory.
+
 `celeste chat` and `celeste provider` start the local server when necessary. Running `celeste` with no subcommand is an alias for `celeste chat`. Register a provider using its models.dev ID. Enter the key at the hidden prompt, not on the command line.
 
 ```sh
@@ -360,4 +362,4 @@ There is one `bash` tool: it runs in the workspace sandbox by default and accept
 
 ## Verification
 
-`cargo test --workspace` runs offline-capable tests with scripted models. [The layer integration test](crates/celeste-server/tests/layers.rs) exercises both a local calendar agent with a remote model and a persistent server agent with a read-only workspace. Live provider tests are ignored by default.
+`cargo celeste-test` runs offline-capable tests with scripted models. [The layer integration test](crates/celeste-server/tests/layers.rs) exercises both a local calendar agent with a remote model and a persistent server agent with a read-only workspace. Live provider tests are ignored by default.

@@ -170,11 +170,11 @@ impl TrackedClient {
 #[tokio::test]
 #[ignore = "needs the local speech packs in target/voice-models"]
 async fn voice_turn_transcribes_answers_plays_audio_and_keeps_history() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = workspace.join("target/voice-models");
     assert!(
         models.is_dir(),
-        "missing {}; run sh crates/celeste-voice/models.sh from the workspace root",
+        "missing {}; run sh celeste/crates/celeste-voice/models.sh from the workspace root",
         models.display()
     );
     let models = std::fs::canonicalize(&models).expect("canonicalize voice-models");

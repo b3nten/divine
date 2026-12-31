@@ -11,5 +11,5 @@ scenes = ["bevy/bevy_pbr", "bevy/bevy_gltf", "bevy/bevy_core_pipeline", "bevy/re
 
 [dependencies]
 bevy = { workspace = true, features = ["std"] }
-rust-cs = { path = "../../rust-cs" }
-rust-cs-bevy = { path = "../../rust-cs/bevy" }
+rust-cs.workspace = true
+rust-cs-bevy.workspace = true

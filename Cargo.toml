@@ -1,99 +1,20 @@
-# bEd: the library in `bed/` (bEd as plugins: `BedPlugins`, a few plugins on
-# `bedtime`, for the app and for apps that build on it), and the app in
-# `src/bed/` (`main.rs`, a few lines, and its assets). `src/hello` is another
-# app, on `bedtime` alone.
-[package]
-name = "bed"
-version.workspace = true
-edition = "2024"
-publish = false
-license.workspace = true
-description = "bEd, an editor built with Bevy: the app, and bEd as plugins"
-
-[lib]
-path = "bed/lib.rs"
-
-[[bin]]
-name = "bed"
-path = "src/bed/main.rs"
-
-[features]
-# Let scripts drive the app (tools/bed.py).
-automation = ["bedtime/automation"]
-# Time every system, for the Schedules panel's timeline.
-profile = ["bedtime/profile"]
-
-[dependencies]
-# bEd is bedtime's plugins, arranged: everything it's made of comes from here.
-bedtime = { workspace = true, features = [
-    "workspaces", "documents", "filesystem", "system-fonts",
-    "file_explorer", "code", "terminal", "git", "search",
-    "markdown", "datatree", "table", "sqlite", "diagram", "hex",
-    "image", "audio", "video", "model", "font",
-    "http_client", "web", "notes", "schedules", "mascots",
-    "cat", "frame_rate", "scripted_scenes",
-] }
-bevy_egui.workspace = true
-bedtime-ui.workspace = true
-bevy = { workspace = true, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_winit", "bevy_log", "png", "keyboard", "mouse", "x11", "wayland"] }
-# Celeste chat, linked locally for now (`../cait`).
-celeste-client.workspace = true
-celeste-core.workspace = true
-celeste-protocol.workspace = true
-celeste-media.workspace = true
-async-channel.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
-
-# The root package belongs to the workspace implicitly. Listing "." in members
-# would also claim the standalone rust-cs workspace below it.
 [workspace]
 members = [
-    "src/hello",
-    "src/bedui",
-    "bedtime/crates/bedtime-clipboard",
-    "bedtime/crates/bedtime-code",
-    "bedtime/crates/bedtime-hex",
-    "bedtime/crates/bedtime-image",
-    "bedtime/crates/bedtime-model",
-    "bedtime/crates/bedtime-scripting",
-    "bedtime/crates/bedtime-document",
-    "bedtime/crates/bedtime-ui",
-    "bedtime/crates/bedtime-ui-macros",
-    "bedtime/crates/bedtime-video",
-    "bedtime/crates/bedtime-audio",
-    "bedtime/crates/bedtime-automation",
-    "bedtime/crates/bedtime-persistence",
-    "bedtime/crates/bedtime-markdown",
-    "bedtime/crates/bedtime-datatree",
-    "bedtime/crates/bedtime-persistence-macros",
-    "bedtime/crates/bedtime-table",
-    "bedtime/crates/bedtime-terminal",
-    "bedtime/crates/bedtime-filesystem",
-    "bedtime/crates/bedtime-file-explorer",
-    "bedtime/crates/bedtime-font",
-    "bedtime/crates/bedtime-git",
-    "bedtime/crates/bedtime-search",
-    "bedtime/crates/bedtime-http-client",
-    "bedtime/crates/bedtime-grammars",
-    "bedtime/crates/bedtime-syntax",
-    "bedtime/crates/bedtime-mascots",
-    "bedtime/crates/bedtime",
-    "bedtime/crates/bedtime-workbench",
-    "bedtime/crates/bedtime-web",
-    "bedtime/crates/bedtime-sqlite",
-    "bedtime/crates/bedtime-schedules",
-    "bedtime/crates/bedtime-notes",
-    "bedtime/crates/bedtime-diagram",
-    "bedtime/crates/bedtime-cat",
-    "bedtime/crates/bedtime-frame-rate",
-    "bedtime/crates/bedtime-acp",
+    "bed",
+    "bedtime/crates/*",
+    "bedtime/examples/*",
+    "celeste",
+    "celeste/crates/*",
+    "rust-cs",
+    "rust-cs/bevy",
+    "rust-cs/derive",
 ]
-default-members = ["."]
-exclude = ["bedtime/rust-cs", "vendor/arboard", "vendor/egui", "vendor/rio-vt"]
+default-members = ["bed"]
+exclude = ["vendor/arboard", "vendor/egui", "vendor/rio-vt"]
 resolver = "3"
 
 [workspace.package]
+edition = "2024"
 version = "0.1.0"
 license = "GPL-3.0-only"
 
@@ -139,20 +60,37 @@ bedtime-cat = { path = "bedtime/crates/bedtime-cat" }
 bedtime-frame-rate = { path = "bedtime/crates/bedtime-frame-rate" }
 bedtime-acp = { path = "bedtime/crates/bedtime-acp" }
 agent-client-protocol = { version = "5.6.1", features = ["process"] }
-celeste-client = { path = "../cait/crates/celeste-client" }
-celeste-core = { path = "../cait/crates/celeste-core" }
-celeste-protocol = { path = "../cait/crates/celeste-protocol" }
-celeste-media = { path = "../cait/crates/celeste-media" }
+celeste-auth = { path = "celeste/crates/celeste-auth" }
+celeste-chat = { path = "celeste/crates/celeste-chat" }
+celeste-core = { path = "celeste/crates/celeste-core" }
+celeste-media = { path = "celeste/crates/celeste-media" }
+celeste-tools = { path = "celeste/crates/celeste-tools" }
+celeste-sandbox = { path = "celeste/crates/celeste-sandbox" }
+celeste-audio = { path = "celeste/crates/celeste-audio" }
+celeste-client = { path = "celeste/crates/celeste-client" }
+celeste-protocol = { path = "celeste/crates/celeste-protocol" }
+celeste-agent = { path = "celeste/crates/celeste-agent" }
+celeste-server = { path = "celeste/crates/celeste-server" }
+thiserror = "2.0.21"
+clap = { version = "4.6.10", features = ["derive"] }
+ron = "0.12"
+futures-core = "0.3.34"
+futures-util = "0.3.34"
+async-trait = "0.1"
+celeste-providers = { path = "celeste/crates/celeste-providers" }
+tempfile = "3"
+rust-cs = { path = "rust-cs" }
+rust-cs-bevy = { path = "rust-cs/bevy" }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
 async-channel = "2"
-tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
-wgpu = "=30.0.1"
+tokio = { version = "1.54.1", features = ["full"] }
 bevy = { version = "=0.20.0", default-features = false }
 egui = "=0.36.2"
 bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
 stl_io = "=0.10.0"
 arboard = { version = "=3.6.1", default-features = false, features = ["wayland-data-control"] }
 rfd = "=0.17.2"
-serde_json = "1"
+serde_json = "1.0.154"
 pulldown-cmark = "=0.13.4"
 toml = { version = "=1.1.8", default-features = false }
 fontdb = { version = "=0.24.0", default-features = false, features = ["std", "fs", "fontconfig"] }
@@ -163,7 +101,7 @@ draco-core = { version = "=2.2.1", default-features = false, features = ["decode
 glam = "=0.33.12"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 base64 = "=0.22.1"
-serde = "=1.0.229"
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
 resvg = { version = "=0.48.1", default-features = false }
 rio-vt = { version = "=0.5.28", default-features = false, features = ["graphics"] }
 rio-graphics = "=0.5.28"
@@ -175,7 +113,7 @@ regex = "=1.13.1"
 globset = "=0.4.21"
 ureq = "=3.5.0"
 encoding_rs = "=0.8.44"
-rodio = { version = "=0.21.1", default-features = false, features = ["playback", "symphonia-all"] }
+rodio = { version = "=0.22.2", default-features = false, features = ["playback", "symphonia-all"] }
 libc = "=0.2.190"
 muda = { version = "=0.21.0", default-features = false }
 objc2 = "=0.6.5"

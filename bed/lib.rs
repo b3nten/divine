@@ -1,5 +1,5 @@
 //! bEd as plugins: a workbench of bedtime's plugins, arranged. A library, so
-//! another app can build on it; bEd itself is `src/bed/main.rs`, a few lines,
+//! another app can build on it; bEd itself is `bed/src/main.rs`, a few lines,
 //! with the app's assets beside it.
 //!
 //! bEd is policy and coordination; what's reusable lives in bedtime.

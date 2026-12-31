@@ -6,14 +6,14 @@ Run from the workspace root. The demo has no model or voice selectors. It talks 
 
 ```sh
 # Once, including Smart Turn v3.2 (~627 MB total download):
-sh crates/celeste-voice/models.sh --server
+sh celeste/crates/celeste-voice/models.sh --server
 cargo build -p celeste --features voice
 # macOS: sign the microphone client each time it's rebuilt
-sh crates/celeste-voice/build-macos.sh demo
+sh celeste/crates/celeste-voice/build-macos.sh demo
 # Linux instead: cargo build -p celeste-voice --features demo --bin celeste-voice-demo
 ```
 
-For an installed server, `./install.sh --voice` builds the voice-enabled release, installs the fixed packs in the configuration directory (reusing verified downloads from `target/voice-models`), and restarts the daemon. Finish active work first. Plain `./install.sh` installs a non-voice build and stops the daemon. The demo does not autostart the daemon.
+For an installed server, `./celeste/install.sh --voice` builds the voice-enabled release, installs the fixed packs in the configuration directory (reusing verified downloads from `target/voice-models`), and restarts the daemon. Finish active work first. Plain `./install.sh` installs a non-voice build and stops the daemon. The demo does not autostart the daemon.
 
 For development, start the voice-enabled daemon in a separate terminal. If a non-voice build is already running, finish any active work before stopping it with `target/debug/celeste server down`. Use the voice-enabled binary below instead of a previously installed `celeste`. Set `FIREWORKS_API_KEY` in the daemon environment or register `fireworks-ai` via the provider CLI. The demo uses the default `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` router and requests **low** reasoning. Compare with `--reasoning off --timings` on the same prompt. This is a demo preference, not a change to the SDK default. The standalone `celeste-voice chat` harness still uses Off.
 
@@ -31,7 +31,7 @@ target/debug/celeste-voice-demo --web
 
 The demo prints the actual tools on connection. `--web` opts into server-reviewed `web_fetch` for public URLs and, with a registered DeepSeek key, `web_search` and DeepSeek-backed fetch. Changes take effect on reconnect. The stateless reviewer must allow each call; a denial, request for human confirmation, or unavailable reviewer fails closed. Tool events indicate a request, not proof of success. Omit both `--web` and `--notes` for no tools. There is no filesystem, shell, worker or editor access. The mic streams to localhost, transcripts and model context go to Fireworks, and web queries/URLs can leave the machine and incur costs. Use `--meter` for levels or `--audio raw` for headphones. Ctrl-C disconnects and discards conversation state.
 
-The server looks in `voice-models` under its Celeste configuration directory, then in `target/voice-models` beside development builds. For an installed daemon use `sh crates/celeste-voice/models.sh --server /path/to/config/voice-models`. The demo client needs neither model files nor Sherpa. It uses `celeste-client` with the optional `audio` feature, which uses `celeste-audio` for device I/O, native macOS echo cancellation, playback markers and streaming Rust sample-rate conversion. Embedding macOS apps must provide `NSMicrophoneUsageDescription` and be signed appropriately.
+The server looks in `voice-models` under its Celeste configuration directory, then in `target/voice-models` beside development builds. For an installed daemon use `sh celeste/crates/celeste-voice/models.sh --server /path/to/config/voice-models`. The demo client needs neither model files nor Sherpa. It uses `celeste-client` with the optional `audio` feature, which uses `celeste-audio` for device I/O, native macOS echo cancellation, playback markers and streaming Rust sample-rate conversion. Embedding macOS apps must provide `NSMicrophoneUsageDescription` and be signed appropriately.
 
 ### Local notes demo
 
@@ -66,8 +66,8 @@ The hardware-free loopback test uses the full `models.sh` packs (including the p
 English speech probes and experimental Fireworks voice chat. Run from the workspace root on Apple Silicon macOS:
 
 ```sh
-sh crates/celeste-voice/models.sh
-sh crates/celeste-voice/build-macos.sh
+sh celeste/crates/celeste-voice/models.sh
+sh celeste/crates/celeste-voice/build-macos.sh
 target/debug/celeste-voice listen --silence-ms 400
 target/debug/celeste-voice speak --voice 0 --speed 1.0 'Hello, how are you?'
 ```
@@ -89,8 +89,8 @@ The voice server and `listen --smart-turn` use the same pause policy. Speech ons
 Use `listen --smart-turn` to test the classifier without starting a server or contacting an LLM. Regular `listen` and standalone `chat` retain their original Silero defaults. The server and full setup scripts include [Pipecat Smart Turn v3.2 CPU](https://huggingface.co/pipecat-ai/smart-turn-v3) (BSD-2-Clause, 8.7 MB, pinned revision and SHA-256). To add just the classifier to existing packs:
 
 ```sh
-sh crates/celeste-voice/models.sh --smart-turn
-sh crates/celeste-voice/build-macos.sh
+sh celeste/crates/celeste-voice/models.sh --smart-turn
+sh celeste/crates/celeste-voice/build-macos.sh
 target/debug/celeste-voice listen --smart-turn --audio native
 # A more patient comparison, with a longer upper bound on silence:
 target/debug/celeste-voice listen --smart-turn --audio native --turn-threshold 0.85 --turn-timeout-ms 2500
@@ -115,7 +115,7 @@ This sends both playback and microphone audio through one Apple VoiceProcessingI
 Linux (experimental): build with `cargo build -p celeste-voice --features local` and the ALSA development package installed. Use PipeWire-Pulse or PulseAudio with WebRTC `module-echo-cancel`, `pactl` and the ALSA Pulse plugin. With the physical devices selected as defaults, run from the workspace root:
 
 ```sh
-sh crates/celeste-voice/linux-aec.sh --meter
+sh celeste/crates/celeste-voice/linux-aec.sh --meter
 ```
 
 The launcher starts `chat --audio raw` with a temporary paired echo-cancel source and sink exposed via a process-local ALSA config. The server performs cancellation; CPAL sees ordinary devices. Extra arguments go to `chat`. Set `CELESTE_VOICE_BIN` to use a different build. The module is unloaded on exit or Ctrl-C. Stop and restart chat if switching devices.
@@ -125,7 +125,7 @@ The launcher starts `chat --audio raw` with a temporary paired echo-cancel sourc
 `chat` and `speak` default to Supertonic voice 3. Other engines default to voice 0. After base setup, install the optional packs (~313 MB download) once. The archives are checksum-verified, and each model loads locally. Use the same model directory for both setup scripts.
 
 ```sh
-sh crates/celeste-voice/voices.sh
+sh celeste/crates/celeste-voice/voices.sh
 target/debug/celeste-voice voices --list
 target/debug/celeste-voice voices 'Hey, I found the problem. Want me to walk you through it?'
 target/debug/celeste-voice voices --tts supertonic,pocket --all

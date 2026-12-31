@@ -91,11 +91,11 @@ pub mod icons {
     pub const PACK: &[(&str, &[u8])] = &[
         (
             "bed/menu",
-            include_bytes!("../src/bed/assets/bed.svg"),
+            include_bytes!("src/assets/bed.svg"),
         ),
         (
             "bed/celeste",
-            include_bytes!("../src/bed/assets/celeste.svg"),
+            include_bytes!("src/assets/celeste.svg"),
         ),
     ];
 

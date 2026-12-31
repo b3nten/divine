@@ -36,7 +36,7 @@ impl SmartTurn {
         let path = root.join(MODEL);
         ensure!(
             path.is_file(),
-            "missing {}; run sh crates/celeste-voice/models.sh --smart-turn {}",
+            "missing {}; run sh celeste/crates/celeste-voice/models.sh --smart-turn {}",
             path.display(),
             root.display()
         );
@@ -547,7 +547,7 @@ mod tests {
     #[test]
     #[ignore = "requires models.sh and models.sh --smart-turn"]
     fn model_backed_pause_resume_then_timeout() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/voice-models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/voice-models");
         let wav = sherpa_onnx::Wave::read(
             root.join("sherpa-onnx-streaming-zipformer-en-2023-06-26/test_wavs/0.wav")
                 .to_str()

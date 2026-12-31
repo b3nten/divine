@@ -60,7 +60,7 @@ fn rover_loads_on_its_own_layer_and_leaves_no_camera_or_geometry() {
     fs::write(&path, include_str!("Rover.cs")).unwrap();
     fs::write(
         fixture.0.join("rover.glb"),
-        include_bytes!("../../../bedtime/rust-cs/bevy/examples/fly/assets/rover.glb"),
+        include_bytes!("../../../rust-cs/bevy/examples/fly/assets/rover.glb"),
     )
     .unwrap();
     ScriptScene::generate_project(&path).unwrap();

@@ -35,7 +35,7 @@ fn asset(root: &Path, name: &str) -> Result<String> {
     let path = root.join(name);
     ensure!(
         path.is_file(),
-        "missing {}; run sh crates/celeste-voice/models.sh from the workspace root",
+        "missing {}; run sh celeste/crates/celeste-voice/models.sh from the workspace root",
         path.display()
     );
     Ok(path
@@ -690,7 +690,7 @@ mod tests {
     }
 
     fn fixed_pack_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/voice-models")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/voice-models")
     }
 
     fn fixed_packs_installed(root: &Path) -> bool {
@@ -946,7 +946,7 @@ mod tests {
     #[test]
     #[ignore = "requires models.sh assets"]
     fn consecutive_turns_with_each_backend_and_comparison() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/voice-models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/voice-models");
         let wav =
             sherpa_onnx::Wave::read(&asset(&root.join(ZIPFORMER), "test_wavs/0.wav")?).unwrap();
         assert_eq!(wav.sample_rate(), RATE);
@@ -989,7 +989,7 @@ mod tests {
     #[test]
     #[ignore = "requires models.sh assets"]
     fn kokoro_loads() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/voice-models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/voice-models");
         let synth = crate::tts::Synth::load(&root, crate::tts::Engine::Kokoro)?;
         assert!(synth.count() > 0);
         Ok(())

@@ -12,10 +12,10 @@
         (shape: Text(at: (16, 868), text: "bedtime-workbench: the framework, in three tiers", size: 16), stroke: Muted),
         (id: "foundations", shape: Rectangle(x: 0, y: 1234, w: 1700, h: 222), stroke: Muted, dash: Dashed, rounded: true),
         (shape: Text(at: (16, 1244), text: "foundations", size: 16), stroke: Muted),
-        (id: "app-bed", shape: Group, label: "bed  (src/bed)", stroke: Green, children: [
+        (id: "app-bed", shape: Group, label: "bed  (bed/src)", stroke: Green, children: [
             (shape: Text(at: (46, 90), text: "main.rs, 17 lines:\nBevy's plugins + BedPlugins\n+ low latency\nassets/: icon, screenshots", size: 14)),
         ]),
-        (id: "app-hello", shape: Group, label: "hello  (src/hello)", stroke: Green, children: [
+        (id: "app-hello", shape: Group, label: "hello  (bedtime/examples/hello)", stroke: Green, children: [
             (shape: Text(at: (342, 90), text: "main.rs, 105 lines:                  \nAppPlugins::new(\"Hello\")\n+ its own CounterPlugin", size: 14)),
         ]),
         (id: "app-engine", shape: Group, label: "an engine on bEd  (later)", stroke: Muted, dash: Dashed, children: [

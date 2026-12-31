@@ -1,4 +1,8 @@
-# Working on bEd
+# Working in Divine
+
+Run Cargo commands from this directory. This is a virtual workspace with one lockfile and a shared target directory. The default package is bEd. Use `-p celeste` for the assistant, `-p rust-cs` for the C# runtime and `-p rust-cs-bevy` for its Bevy adapter. The iOS client is under `celeste/ios/`. Keep project-specific changes in their own directories and coordinate shared dependency versions in the root manifest.
+
+## Working on bEd
 
 bEd is the editor; **bedtime** is the reusable Bevy/egui framework it runs on. For a feature change, start in the owning crate under `bedtime/crates/`. For a decision about how features work together in this editor, start in `bed/`.
 
@@ -18,15 +22,15 @@ The supported desktop target is Apple silicon macOS with current stable Rust. Gi
 | Run a UI scenario | `python3 tools/bed.py run tests/automation/editor.py` |
 | Package the app and ZIP in `target/dist/` | `bash tools/package-macos.sh` |
 
-- The root `default-members` is **only `bed`**. Testing it does not run the plugin crates' tests. `.cargo/config.toml` defines `cargo bed-test` (bed with automation), `cargo bedtime-test` (workspace except bed, including the example apps, all features), and `cargo test-full` (whole workspace, all features). All three use `--locked`; none runs the Python scenarios.
+- The root `default-members` is **only `bed`**. Testing it does not run the plugin crates' tests. `.cargo/config.toml` defines `cargo bed-test` (bed with automation), `cargo bedtime-test` (bedtime crates and examples, all features), `cargo celeste-test`, `cargo cs-test`, and `cargo test-full` (whole workspace, all features). These aliases use `--locked`; none runs the Python scenarios.
 - Packaging needs Xcode command line tools and Python 3. `--skip-build` reuses `target/release/bed`; `--install` also replaces the installed app in `/Applications`. The script collects notices, checks linked libraries and signs the bundle.
 
 ## Where changes belong
 
-- `src/bed/main.rs` is deliberately thin. `handle_shell_command()` must run before creating the app: terminal commands such as `+open` reinvoke this binary. The app supplies Bevy defaults and low latency; `bed/lib.rs` composes `BedPlugins`. In `bed/workbench.rs`, `AppPlugins::new("bEd").without_bevy_plugins()` avoids installing Bevy twice. Keep `LanguageServersPanelPlugin` **before** `CodePlugin`: the source notes that reversing them breaks file opening. Plugin order also determines menu and global status item order.
+- `bed/src/main.rs` is deliberately thin. `handle_shell_command()` must run before creating the app: terminal commands such as `+open` reinvoke this binary. The app supplies Bevy defaults and low latency; `bed/lib.rs` composes `BedPlugins`. In `bed/workbench.rs`, `AppPlugins::new("bEd").without_bevy_plugins()` avoids installing Bevy twice. Keep `LanguageServersPanelPlugin` **before** `CodePlugin`: the source notes that reversing them breaks file opening. Plugin order also determines menu and global status item order.
 - `bed/` owns the window, titlebar tools, themes, visuals, initial layout and integration policy. For example, `bed/search.rs` seeds Find in Files from the editor selection; `bedtime-search` owns search itself. `bed/workspace.rs` seeds slot 1 only when there's no saved default. Numbered layouts and workspace switching live in `bedtime-workbench`.
-- `bedtime-ui` owns widgets, drawing, layout entities and chrome without depending on workbench. `bedtime-workbench` adds actions, menus, settings, status, background work and session management. Documents and workspaces are opt-in. `src/hello/main.rs` is a working panel, setting, status item and restore example with **neither** tier. Widget stories live in `bedtime-ui/src/stories.rs`, not the `bedui` binary.
-- **Compiling a feature does not install a plugin.** For a new plugin crate, trace the root `Cargo.toml` workspace members and dependencies, the optional dependency and feature in `bedtime/crates/bedtime/Cargo.toml`, the gated re-export in its `src/lib.rs`, then the root package's `bedtime` features and `BedPlugins`. Follow `bedtime-file-explorer` → `file_explorer` → `bedtime::file_explorer`. The facade deliberately disables workbench defaults so small apps don't acquire documents just by enabling workbench.
+- `bedtime-ui` owns widgets, drawing, layout entities and chrome without depending on workbench. `bedtime-workbench` adds actions, menus, settings, status, background work and session management. Documents and workspaces are opt-in. `bedtime/examples/hello/main.rs` is a working panel, setting, status item and restore example with **neither** tier. Widget stories live in `bedtime-ui/src/stories.rs`, not the `bedui` binary.
+- **Compiling a feature does not install a plugin.** For a new plugin crate, trace the root `Cargo.toml` workspace members and dependencies, the optional dependency and feature in `bedtime/crates/bedtime/Cargo.toml`, the gated re-export in its `src/lib.rs`, then the `bedtime` features in `bed/Cargo.toml` and `BedPlugins`. Follow `bedtime-file-explorer` → `file_explorer` → `bedtime::file_explorer`. The facade deliberately disables workbench defaults so small apps don't acquire documents just by enabling workbench.
 - The root `[patch.crates-io]` selects local `egui`, `bevy_render`, `arboard` and `rio-vt`. Read the corresponding `vendor/<crate>/BED_PATCHES.md` before changing versions or diagnosing behavior against upstream.
 
 For cross-crate flows, [docs/README.md](docs/README.md) indexes editable `.diagram` files. [docs/concerns.md](docs/concerns.md) records decisions and where code moved; its inventory also includes earlier proposals. Individual crate READMEs and [workbench guides](bedtime/crates/bedtime-workbench/docs/) cover narrower APIs.

@@ -1,5 +1,7 @@
 # rust-cs
 
+Run the examples on this page from the `rust-cs/` directory. The [Divine workspace](../README.md) shares one lockfile and writes build outputs to `../target/`.
+
 Run trusted C# source inside a Rust desktop application. No system .NET installation, SDK, `.csproj`, or separate game process is required. **Not a sandbox**: scripts have the same privileges as the application.
 
 ```sh
@@ -210,7 +212,7 @@ Run `cargo bench --bench movement`. The [benchmark](benches/movement.rs) checks 
 
 ## Bevy integration
 
-`rust-cs-bevy` accepts Bevy 0.20.x. This workspace locks 0.20.1. The renderer is opt-in and the core `rust-cs` library has no Bevy dependency.
+`rust-cs-bevy` accepts Bevy 0.20.x. Divine pins 0.20.0 with bEd’s local renderer patch. The renderer is opt-in and the core `rust-cs` library has no Bevy dependency.
 
 ### A game in an existing Bevy app
 
@@ -1141,8 +1143,8 @@ To stage the demo on macOS/Linux, starting with a fresh `dist/`:
 ```sh
 cargo build --release
 mkdir dist
-cp target/release/rust-cs dist/
-cp -R "$(target/release/rust-cs --bundle-dir)" dist/rust-cs-bundle
+cp ../target/release/rust-cs dist/
+cp -R "$(../target/release/rust-cs --bundle-dir)" dist/rust-cs-bundle
 cp -R examples/gameplay dist/
 (cd dist && ./rust-cs gameplay)
 ```

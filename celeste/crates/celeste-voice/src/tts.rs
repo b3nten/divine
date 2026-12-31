@@ -69,7 +69,7 @@ impl Audition {
         }
         anyhow::ensure!(
             !models.is_empty(),
-            "no voice packs found; run sh crates/celeste-voice/models.sh"
+            "no voice packs found; run sh celeste/crates/celeste-voice/models.sh"
         );
         for engine in models {
             let synth = Synth::load(root, engine)?;

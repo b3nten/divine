@@ -1,0 +1,41 @@
+[package]
+name = "bed"
+version.workspace = true
+edition = "2024"
+publish = false
+license.workspace = true
+description = "bEd, an editor built with Bevy: the app, and bEd as plugins"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "bed"
+path = "src/main.rs"
+
+[features]
+# Let scripts drive the app (tools/bed.py).
+automation = ["bedtime/automation"]
+# Time every system, for the Schedules panel's timeline.
+profile = ["bedtime/profile"]
+
+[dependencies]
+# bEd is bedtime's plugins, arranged: everything it's made of comes from here.
+bedtime = { workspace = true, features = [
+    "workspaces", "documents", "filesystem", "system-fonts",
+    "file_explorer", "code", "terminal", "git", "search",
+    "markdown", "datatree", "table", "sqlite", "diagram", "hex",
+    "image", "audio", "video", "model", "font",
+    "http_client", "web", "notes", "schedules", "mascots",
+    "cat", "frame_rate", "scripted_scenes",
+] }
+bevy_egui.workspace = true
+bedtime-ui.workspace = true
+bevy = { workspace = true, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_winit", "bevy_log", "png", "keyboard", "mouse", "x11", "wayland"] }
+celeste-client.workspace = true
+celeste-core.workspace = true
+celeste-protocol.workspace = true
+celeste-media.workspace = true
+async-channel.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

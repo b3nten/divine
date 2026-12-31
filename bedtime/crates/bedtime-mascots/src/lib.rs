@@ -34,7 +34,7 @@ pub struct MascotScene {
     impulse: f32,
     elapsed: f32,
     failure: Option<String>,
-    sound: Option<rodio::Sink>,
+    sound: Option<rodio::Player>,
 }
 impl MascotScene {
     pub fn new(kind: MascotKind) -> Self {

@@ -10,10 +10,10 @@ Mono, SIL OFL; licenses in `assets/`).
 
 ## Run
 
-Start a current Celeste daemon with voice support and the speech models:
+Run these commands from the Divine workspace root. Start a current Celeste daemon with voice support and the speech models:
 
 ```sh
-./install.sh --voice
+./celeste/install.sh --voice
 ```
 
 Then build and run the avatar from the workspace root:
@@ -25,7 +25,7 @@ cargo run -p celeste-avatar --features bevy
 On macOS, sign the executable so the system can attribute microphone access to the avatar instead of the terminal host:
 
 ```sh
-sh crates/celeste-avatar/build-macos.sh
+sh celeste/crates/celeste-avatar/build-macos.sh
 ./target/debug/celeste-avatar
 ```
 

@@ -20,7 +20,7 @@ pub fn seed(folder: &Path) -> std::io::Result<()> {
     }
     fs::write(
         rover.join("rover.glb"),
-        include_bytes!("../../../bedtime/rust-cs/bevy/examples/fly/assets/rover.glb"),
+        include_bytes!("../../../rust-cs/bevy/examples/fly/assets/rover.glb"),
     )?;
     fs::write(rover.join("Main.cs"), include_str!("Rover.cs"))
 }

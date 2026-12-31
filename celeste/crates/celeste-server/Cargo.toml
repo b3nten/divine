@@ -16,7 +16,7 @@ celeste-auth.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 reqwest = "0.13"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
 celeste-tools.workspace = true
 celeste-core.workspace = true
 tokio.workspace = true
