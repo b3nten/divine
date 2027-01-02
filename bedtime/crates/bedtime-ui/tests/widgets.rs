@@ -907,3 +907,22 @@ fn a_tip_leaves_the_response_as_it_was() {
         assert!(response.rect.width() > 0.0);
     });
 }
+
+#[test]
+fn a_tip_can_grow_when_the_same_widget_changes_its_preview() {
+    let ctx = egui::Context::default();
+    ctx.memory_mut(|memory| memory.set_everything_is_visible(true));
+    let preview = |text: &str| {
+        let mut id = egui::Id::NULL;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let response = ui.add(Button::new("Rail")).tip(text);
+            id = egui::Tooltip::tooltip_id(response.id, 0);
+        });
+        output.textures_delta.clear();
+        ctx.memory(|memory| memory.area_rect(id).unwrap())
+    };
+    let short = preview("Hi");
+    let long = preview("Celeste: I'll build the editor around the shared text buffer.");
+    assert!(long.width() > short.width() * 3.0, "{short:?} → {long:?}");
+    assert_eq!(long.height(), short.height());
+}

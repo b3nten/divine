@@ -13,6 +13,14 @@ pub trait Tip: Sized {
     fn tip(self, text: impl Into<String>) -> Self {
         let text = text.into();
         self.tip_ui(|ui| {
+            // egui remembers the last popup size by widget ID. A short preview
+            // must not become the wrapping width for the next one on the same rail.
+            let width = ui
+                .spacing()
+                .tooltip_width
+                .min(ui.ctx().content_rect().width());
+            let padding = egui::Frame::popup(ui.style()).total_margin().sum().x;
+            ui.set_max_width((width - padding).max(0.0));
             ui.add(Text::new(text));
         })
     }

@@ -519,6 +519,7 @@ pub fn draw_minimap_rail(
         }
     });
 
+    let mut hovered_tick = None;
     if content_height > 0.0 {
         for (index, marker) in minimap.markers.iter().enumerate() {
             let (top, bottom) = marker_rail_span(marker, rect, content_height);
@@ -543,6 +544,7 @@ pub fn draw_minimap_rail(
             let radius = egui::CornerRadius::same((height * 0.5).round().clamp(1.0, 255.0) as u8);
             let color = marker_color(marker.kind, palette);
             let color = if hovered_marker == Some(index) {
+                hovered_tick = Some((marker, tick_rect));
                 color
             } else {
                 color.gamma_multiply(0.8)
@@ -562,11 +564,13 @@ pub fn draw_minimap_rail(
         ));
     }
 
-    if let Some(index) = hovered_marker
-        && let Some(marker) = minimap.markers.get(index)
+    if let Some((marker, tick_rect)) = hovered_tick
         && let Some(preview) = one_line(&marker.preview)
     {
-        (&response).tip(truncate_preview(&preview, TOOLTIP_MAX_CHARS));
+        // egui anchors popups to interact_rect, not rect. Keep the rail's hover state.
+        let mut anchor = response;
+        anchor.interact_rect = tick_rect;
+        anchor.tip(truncate_preview(&preview, TOOLTIP_MAX_CHARS));
     }
 }
 
