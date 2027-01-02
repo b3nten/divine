@@ -14,7 +14,8 @@ bEd is a next-gen IDE built with [Bevy](https://bevy.org/). it brings code editi
 - **project search:** search and replace across the workspace, plus a panel that collects TODO/FIXME/HACK comments.
 - **git:** browse changes and diffs, stage or unstage individual changes, commit and amend, switch branches, fetch, pull, push, and resolve conflicts.
 - **terminals:** high performance shell sessions with command navigation, completion notifications, and clickable file paths and links.
-- **previews and data:** live Markdown previews, JSON/TOML trees, editable CSV/TSV tables, an SQLite browser and editor, and a hex viewer for any binary file.
+- **Markdown:** [Markdown Editor](../bedtime/crates/bedtime-markdown/README.md) opens Markdown files in Live mode. Switch to Source or Reading, or use Open With for the plain Text Editor or a separate Markdown Preview.
+- **previews and data:** JSON/TOML trees, editable CSV/TSV tables, an SQLite browser and editor, and a hex viewer for any binary file.
 - **media viewers:** images (including SVG and animated formats), audio with waveform, spectrum and spectrogram views, video, glTF/GLB/STL models, and fonts.
 - **more panels:** an HTTP client, a web browser, workspace notes, and a file explorer.
 - **the workbench:** tabs and split panels, saved layout slots, recent workspaces, multiple windows, and persisted workspace state.

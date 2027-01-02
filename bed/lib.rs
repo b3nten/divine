@@ -80,6 +80,7 @@ impl PluginGroup for BedPlugins {
             // like any other (Open to the Side shows a document's other
             // viewer beside it).
             .add(bedtime::markdown::MarkdownPlugin)
+            .add(BedMarkdownPlugin)
             .add(bedtime::datatree::DataTreePlugin)
             .add(bedtime::schedules::SchedulesPlugin)
             .add(bedtime::notes::NotesPlugin)
@@ -88,6 +89,19 @@ impl PluginGroup for BedPlugins {
             .add(bedtime::frame_rate::FrameRatePlugin)
             .add(bedtime::automation::AutomationPlugin::from_env())
             .add(window::BedWindowPlugin)
+    }
+}
+
+/// bEd opens Markdown in the Markdown Editor (Live mode); bedtime's plugin
+/// leaves the plain text editor as the default for other apps.
+struct BedMarkdownPlugin;
+
+impl Plugin for BedMarkdownPlugin {
+    fn build(&self, app: &mut App) {
+        use bedtime::workbench::FormatsAppExt as _;
+        app.set_default_viewer::<bedtime::markdown::MarkdownEditorPanel>(
+            bedtime::markdown::MARKDOWN,
+        );
     }
 }
 

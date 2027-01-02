@@ -1099,6 +1099,7 @@ dependencies = [
  "bedtime-ui",
  "bedtime-workbench",
  "bevy",
+ "pulldown-cmark",
 ]
 
 [[package]]

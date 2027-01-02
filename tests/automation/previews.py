@@ -1,6 +1,7 @@
 """Previews: the file explorer's Open With shows Markdown rendered (with its
 images) and JSON/TOML as trees, in the editor's area (the largest other than
-the explorer's), following the editor's edits."""
+the explorer's), following edits. Markdown opens in the Markdown Editor
+(Live mode); Markdown Preview and the classic Text Editor are in Open With."""
 import shutil
 import tempfile
 from pathlib import Path
@@ -17,18 +18,26 @@ def until(bed, check, what):
 
 
 def tabs(bed, name):
-    """`name`'s tabs, left to right: its editor's, then its other viewer's.
+    """`name`'s tabs, left to right: its Markdown Editor's, then its other viewer's.
     (Buttons: the status bar falls back to a focused panel's title as a label.)"""
     return sorted(bed.find_all(name, role="Button"), key=lambda widget: widget["rect"][0])[1:]
 
 
 def focus_editor(bed, name):
-    """Show `name`'s editor (its first tab) and click into it."""
+    """Show `name`'s editor (its first tab), switch a Markdown Editor to Source
+    mode, and click into its text editor."""
     tab = tabs(bed, name)[0]
     bed.click(tab)
-    bed.wait(5)
-    x0, y0, x1, y1 = tab["rect"]
-    bed.click((x0 + 40, y1 + 120))
+    x, _, _, y = tab["rect"]
+    bed.move(x + 60, y + 100)
+    bed.wait(10)
+    if bed.exists("Source", role="RadioButton"):
+        bed.click("Source", role="RadioButton")
+    until(bed, lambda: any(w["role"] == "TextInput" and w.get("value") for w in bed.widgets()),
+          "the editor shows its text")
+    editor = next(w for w in bed.widgets() if w["role"] == "TextInput" and w.get("value"))
+    x0, y0, x1, y1 = editor["rect"]
+    bed.click((x0 + 40, y0 + 20))
 
 
 def show_view(bed, name):
@@ -38,7 +47,7 @@ def show_view(bed, name):
 
 def row(bed, name):
     """The tree's row (tabs with the same name are further right)."""
-    return min(bed.find_all(name), key=lambda widget: widget["rect"][0])
+    return min(bed.find_all(name, role="Button"), key=lambda widget: widget["rect"][0])
 
 
 def open_with(bed, name, viewer):
@@ -92,9 +101,12 @@ with tempfile.TemporaryDirectory() as folder:
     with Bed(folder) as bed:
         until(bed, lambda: bed.exists("README.md"), "the root is listed")
 
-        # Markdown: the editor, then its preview beside it.
+        # Markdown opens in the Markdown Editor (Live mode), then its preview
+        # beside it via Open With.
         bed.click(row(bed, "README.md"))
-        until(bed, lambda: len(bed.find_all("README.md")) >= 2, "README.md opens in the editor")
+        until(bed, lambda: len(bed.find_all("README.md")) >= 2, "README.md opens in the Markdown Editor")
+        until(bed, lambda: bed.exists("Live", role="RadioButton"), "the Markdown Editor shows")
+        assert bed.find("Live", role="RadioButton")["toggled"] == "True", "Live is the default mode"
         open_with(bed, "README.md", "Markdown Preview")
         until(bed, lambda: bed.exists(contains="Some emphasis, strong text"), "the preview renders")
         assert bed.exists(contains="println!"), "the code block shows"
@@ -103,8 +115,9 @@ with tempfile.TemporaryDirectory() as folder:
         bed.screenshot("previews-markdown")
         assert not bed.status()["errors"], bed.status()["errors"]
 
-        # Typing in the editor shows in the preview.
+        # Typing in the editor's Source mode shows in the preview.
         focus_editor(bed, "README.md")
+        bed.key("Primary+A")
         bed.type("Typed live. ")
         show_view(bed, "README.md")
         until(bed, lambda: bed.exists(contains="Typed live."), "the preview follows the edit")

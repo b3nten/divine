@@ -1,7 +1,12 @@
 //! Ordinary, composable drawing functions. State belongs to egui IDs or ECS data.
 use crate::*;
 use bevy::prelude::*;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+
+/// An empty icon cache for headless contexts, which have no camera or UI
+/// runtime of their own to own one.
+static HEADLESS_ICONS: LazyLock<Mutex<icon_cache::IconCache>> =
+    LazyLock::new(|| Mutex::new(icon_cache::IconCache::default()));
 
 pub trait UiComponent {
     type Props<'a>;
@@ -22,13 +27,26 @@ pub struct UiContext<'a> {
     pub motion: MotionPolicy,
     pub(crate) icons: &'a Mutex<icon_cache::IconCache>,
 }
-impl UiContext<'_> {
+impl<'a> UiContext<'a> {
+    /// A context for drawing a component headlessly (tests, tools): no view or
+    /// surface entities, with an empty headless icon cache. Set `view`/`surface`
+    /// when the drawing needs them.
+    pub fn headless(theme: &'a Theme, metrics: &'a Metrics, motion: MotionPolicy) -> Self {
+        Self {
+            view: Entity::PLACEHOLDER,
+            surface: Entity::PLACEHOLDER,
+            theme,
+            metrics,
+            motion,
+            icons: &HEADLESS_ICONS,
+        }
+    }
     pub fn for_view(&self, view: Entity) -> Self {
         Self { view, ..*self }
     }
     /// Optional access to existing icon, clipping and motion helpers.
     /// Ordinary egui layout remains available through the separate Ui argument.
-    pub fn frame<'a>(&'a self, ui: &'a mut egui::Ui) -> UiFrame<'a> {
+    pub fn frame<'b>(&'b self, ui: &'b mut egui::Ui) -> UiFrame<'b> {
         UiFrame {
             view: self.view,
             surface: self.surface,
