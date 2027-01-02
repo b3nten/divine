@@ -6,7 +6,8 @@
 //! Code blocks are coloured from spans the caller gives (`colour`, from its
 //! analysis of the whole source), or with the `syntax` feature by
 //! `code_language`, which analyses them on a thread of its own.
-use super::{Block, Callout, Code, Item, Markdown, Run, parse};
+use super::parse::RunSource;
+use super::{Block, Callout, Code, Item, Markdown, Run, SourceMap, parse, parse_mapped};
 use crate::ContextMenuExt as _;
 use crate::{
     UiContext, egui,
@@ -29,9 +30,155 @@ pub enum MarkdownStyle {
     Compact,
 }
 
+/// Result of drawing one rendered top-level block with
+/// [`MarkdownView::draw_block`].
+#[derive(Clone)]
+pub struct BlockDraw {
+    /// Screen-space rectangle of the drawn block (at least the caller's column
+    /// width and the block's vertical extent).
+    pub rect: egui::Rect,
+    /// A link clicked in the block, for the caller to follow.
+    pub link: Option<String>,
+    /// Whether a task-list checkbox was clicked.
+    pub task_clicked: bool,
+    /// Source byte offset of the clicked task marker's `[` in `[ ]`/`[x]`,
+    /// when source mapping is available.
+    pub task_marker: Option<usize>,
+    /// Galley-based hit testing for this block's text.
+    pub hit: BlockHit,
+}
+
+impl BlockDraw {
+    /// Approximate nearest UTF-8 source byte offset for `pointer`, if this
+    /// block has source mapping.
+    pub fn source_offset(&self, pointer: egui::Pos2) -> Option<usize> {
+        self.hit.source_offset(pointer)
+    }
+}
+
+/// Galley-based hit testing for one drawn block.
+#[derive(Clone, Default)]
+pub struct BlockHit {
+    galleys: Vec<GalleyHit>,
+    regions: Vec<(egui::Rect, Range<usize>)>,
+    fallback: Option<Range<usize>>,
+}
+
+impl BlockHit {
+    /// Approximate nearest UTF-8 source byte offset for `pointer` in this
+    /// block. Uses each text galley's cursor position, then maps rendered text
+    /// back to the source; pointers outside the text use the nearest galley.
+    pub fn source_offset(&self, pointer: egui::Pos2) -> Option<usize> {
+        if let Some((_, range)) = self.regions.iter().find(|(rect, _)| rect.contains(pointer)) {
+            return Some(range.start);
+        }
+        if self.galleys.is_empty() {
+            return self.fallback.as_ref().map(|range| range.start);
+        }
+        let nearest = self.galleys.iter().min_by(|a, b| {
+            let a = rect_distance_sq(a.rect, pointer);
+            let b = rect_distance_sq(b.rect, pointer);
+            a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let local = pointer - nearest.rect.min;
+        let local = egui::vec2(
+            local.x.clamp(0.0, nearest.rect.width()),
+            local.y.clamp(0.0, nearest.rect.height()),
+        );
+        let cursor = nearest.galley.cursor_from_pos(local);
+        let byte = nearest
+            .galley
+            .job
+            .text
+            .char_indices()
+            .nth(cursor.index.into())
+            .map_or(nearest.galley.job.text.len(), |(byte, _)| byte);
+        Some(nearest.map.source_offset(byte))
+    }
+}
+
+fn rect_distance_sq(rect: egui::Rect, point: egui::Pos2) -> f32 {
+    let dx = if point.x < rect.left() {
+        rect.left() - point.x
+    } else if point.x > rect.right() {
+        point.x - rect.right()
+    } else {
+        0.0
+    };
+    let dy = if point.y < rect.top() {
+        rect.top() - point.y
+    } else if point.y > rect.bottom() {
+        point.y - rect.bottom()
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+#[derive(Clone)]
+struct GalleyHit {
+    rect: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    map: TextMap,
+}
+
+/// Maps byte offsets in one rendered galley back to source offsets.
+#[derive(Clone, Default)]
+struct TextMap {
+    pieces: Vec<TextPiece>,
+    fallback: Range<usize>,
+}
+
+#[derive(Clone)]
+struct TextPiece {
+    /// Byte range in the galley's text.
+    rendered: Range<usize>,
+    /// Source range it came from.
+    source: Range<usize>,
+    /// True when `source` holds exactly the rendered text.
+    exact: bool,
+}
+
+impl TextMap {
+    fn source_offset(&self, byte: usize) -> usize {
+        let mut best: Option<&TextPiece> = None;
+        for piece in &self.pieces {
+            if byte < piece.rendered.start {
+                break;
+            }
+            best = Some(piece);
+            if byte < piece.rendered.end {
+                return piece_offset(piece, byte - piece.rendered.start);
+            }
+        }
+        match best {
+            Some(piece) => piece_offset(piece, piece.rendered.len()),
+            None => self.fallback.start,
+        }
+    }
+}
+
+fn piece_offset(piece: &TextPiece, offset: usize) -> usize {
+    let len = piece.rendered.len();
+    let offset = offset.min(len);
+    if piece.exact && piece.source.len() >= len {
+        piece.source.start + offset
+    } else if len == 0 || offset == 0 {
+        piece.source.start
+    } else if offset >= len {
+        piece.source.end
+    } else if offset * 2 < len {
+        piece.source.start
+    } else {
+        piece.source.end
+    }
+}
+
 /// Parsed Markdown, ready to draw, and what drawing it needs to remember.
 pub struct MarkdownView {
     markdown: Markdown,
+    /// Present only for views built with [`MarkdownView::new_mapped`].
+    source_map: Option<SourceMap>,
     /// The folder image paths are relative to; without one only absolute
     /// paths show.
     pub base: Option<PathBuf>,
@@ -58,6 +205,20 @@ struct Analysis {
 impl MarkdownView {
     pub fn new(text: &str) -> Self {
         Self::from(parse(text))
+    }
+
+    /// Like [`MarkdownView::new`], but with a [`SourceMap`] for live editing:
+    /// top-level source segments, per-block hit testing, and task markers.
+    pub fn new_mapped(text: &str) -> Self {
+        let (markdown, source_map) = parse_mapped(text);
+        let mut view = Self::from(markdown);
+        view.source_map = Some(source_map);
+        view
+    }
+
+    /// The source map, when built with [`MarkdownView::new_mapped`].
+    pub fn source_map(&self) -> Option<&SourceMap> {
+        self.source_map.as_ref()
     }
 
     /// `text` as one paragraph, not read as Markdown.
@@ -184,6 +345,84 @@ impl MarkdownView {
         clicked
     }
 
+    /// Draw one rendered top-level block in the caller's UI/scroll area,
+    /// without the document scroll area or readable-measure centering. Uses
+    /// the view's `style`, `base`, `images` and `wrap_blocks`.
+    ///
+    /// Returns `None` when `block` is out of range. With a mapped view the
+    /// result includes the block rect, clicked link/task marker, and
+    /// galley-based hit testing.
+    pub fn draw_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        context: &UiContext<'_>,
+        block: usize,
+    ) -> Option<BlockDraw> {
+        self.draw_block_themed(ui, context.theme, context.metrics.rounding, block)
+    }
+
+    /// [`MarkdownView::draw_block`] with an explicit theme and rounding.
+    pub fn draw_block_themed(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        rounding: f32,
+        block: usize,
+    ) -> Option<BlockDraw> {
+        self.poll(ui.ctx());
+        let style = self.style;
+        let base = self.base.clone();
+        let images = self.images;
+        let wrap_blocks = self.wrap_blocks;
+        let markdown = &self.markdown;
+        let block_ref = markdown.blocks.get(block)?;
+        let source = self
+            .source_map
+            .as_ref()
+            .and_then(|map| map.block_source(block));
+        let (block_range, runs, tasks) = match source {
+            Some((range, runs, tasks)) => (Some(range), runs, tasks),
+            None => (None, &[][..], &[][..]),
+        };
+        let mut clicked = None;
+        let mut draw = Draw::new(ui, theme, rounding, &mut clicked, None);
+        draw.base = base;
+        draw.images = images;
+        draw.wrap_blocks = wrap_blocks;
+        draw.compact = style == MarkdownStyle::Compact;
+        draw.live = true;
+        draw.source_range = block_range.clone();
+        draw.source_runs = runs;
+        draw.source_tasks = tasks;
+        draw.hit = Some(BlockHit {
+            fallback: block_range,
+            ..Default::default()
+        });
+        let size = draw.body.size;
+        let outer = ui.max_rect();
+        let inner = ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = match style {
+                MarkdownStyle::Document => egui::vec2(size * 0.4, size * 0.75),
+                MarkdownStyle::Compact => egui::vec2(size * 0.35, size * 0.45),
+            };
+            draw.block(ui, block_ref);
+        });
+        let mut rect = inner.response.rect;
+        rect.min.x = rect.min.x.min(outer.left());
+        rect.max.x = rect.max.x.max(outer.right());
+        let task_clicked = draw.task_clicked;
+        let task_marker = draw.task_marker;
+        let hit = draw.hit.take().unwrap_or_default();
+        drop(draw);
+        Some(BlockDraw {
+            rect,
+            link: clicked,
+            task_clicked,
+            task_marker,
+            hit,
+        })
+    }
+
     /// Take code colours that arrived.
     fn poll(&mut self, ctx: &egui::Context) {
         #[cfg(feature = "syntax")]
@@ -225,6 +464,7 @@ impl From<Markdown> for MarkdownView {
     fn from(markdown: Markdown) -> Self {
         Self {
             markdown,
+            source_map: None,
             base: None,
             images: false,
             style: MarkdownStyle::Document,
@@ -317,6 +557,22 @@ struct Draw<'a> {
     compact: bool,
     /// Wrap code blocks and fit tables to the width instead of scrolling.
     wrap_blocks: bool,
+    /// Drawing a single block for live editing: disable Label selection and
+    /// code context menus so live input gets the pointer.
+    live: bool,
+    /// Source range of the top-level block being drawn, when mapped.
+    source_range: Option<Range<usize>>,
+    /// Source mappings for the runs of the top-level block being drawn.
+    source_runs: &'a [RunSource],
+    source_cursor: usize,
+    /// Task marker source offsets in the block being drawn.
+    source_tasks: &'a [usize],
+    task_cursor: usize,
+    task_counter: usize,
+    /// Hit-testing data, collected only by `draw_block`.
+    hit: Option<BlockHit>,
+    task_marker: Option<usize>,
+    task_clicked: bool,
 }
 
 impl<'a> Draw<'a> {
@@ -353,7 +609,54 @@ impl<'a> Draw<'a> {
             images: false,
             compact: false,
             wrap_blocks: false,
+            live: false,
+            source_range: None,
+            source_runs: &[],
+            source_cursor: 0,
+            source_tasks: &[],
+            task_cursor: 0,
+            task_counter: 0,
+            hit: None,
+            task_marker: None,
+            task_clicked: false,
         }
+    }
+
+    fn collect_hit(&self) -> bool {
+        self.hit.is_some() && self.source_range.is_some()
+    }
+
+    fn take_sources(&mut self, count: usize) -> &'a [RunSource] {
+        let runs = self.source_runs;
+        let start = self.source_cursor.min(runs.len());
+        let end = (start + count).min(runs.len());
+        self.source_cursor = end;
+        &runs[start..end]
+    }
+
+    fn record_galley(
+        &mut self,
+        rect: egui::Rect,
+        galley: std::sync::Arc<egui::Galley>,
+        map: TextMap,
+    ) {
+        if let Some(hit) = &mut self.hit {
+            hit.galleys.push(GalleyHit { rect, galley, map });
+        }
+    }
+
+    fn record_region(&mut self, rect: egui::Rect, range: Option<Range<usize>>) {
+        if let (Some(hit), Some(range)) = (&mut self.hit, range) {
+            hit.regions.push((rect, range));
+        }
+    }
+
+    fn next_task_marker(&mut self) -> Option<usize> {
+        let marker = self.source_tasks.get(self.task_cursor).copied();
+        if marker.is_some() {
+            self.task_cursor += 1;
+        }
+        marker
     }
 
     fn document(&mut self, ui: &mut egui::Ui, markdown: &Markdown) {
@@ -413,7 +716,21 @@ impl<'a> Draw<'a> {
                     self.muted,
                     ui.available_width(),
                 );
-                ui.add(egui::Label::new(job).selectable(true));
+                let hit_job = self.collect_hit().then(|| job.clone());
+                let response = ui.add(egui::Label::new(job).selectable(!self.live));
+                if let Some(job) = hit_job {
+                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    let fallback = self.source_range.clone().unwrap_or(0..0);
+                    let mut pieces = Vec::new();
+                    if !html.is_empty() {
+                        pieces.push(TextPiece {
+                            rendered: 0..html.len(),
+                            source: fallback.clone(),
+                            exact: false,
+                        });
+                    }
+                    self.record_galley(response.rect, galley, TextMap { pieces, fallback });
+                }
             }
         }
     }
@@ -456,14 +773,16 @@ impl<'a> Draw<'a> {
         font: &egui::FontId,
         color: egui::Color32,
     ) -> egui::Response {
+        let sources = self.take_sources(runs.len());
         if runs.iter().all(|run| run.image.is_none()) {
-            return self.text(ui, runs, font, color);
+            return self.text(ui, runs, font, color, sources);
         }
         // Text and images, one after another, wrapping.
         let full = ui.max_rect().width();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let mut rest = runs;
+            let mut offset = 0;
             while let Some(first) = rest.first() {
                 let same = |run: &Run| match &first.image {
                     Some(source) => run.image.as_ref() == Some(source),
@@ -471,11 +790,15 @@ impl<'a> Draw<'a> {
                 };
                 let length = rest.iter().take_while(|run| same(run)).count();
                 let (piece, after) = rest.split_at(length);
+                let piece_sources = sources
+                    .get(offset..(offset + length).min(sources.len()))
+                    .unwrap_or(&[]);
+                offset += length;
                 rest = after;
                 match &first.image {
-                    Some(source) if self.image(ui, source, piece, full) => {}
+                    Some(source) if self.image(ui, source, piece, full, piece_sources) => {}
                     _ => {
-                        self.text(ui, piece, font, color);
+                        self.text(ui, piece, font, color, piece_sources);
                     }
                 }
             }
@@ -485,7 +808,14 @@ impl<'a> Draw<'a> {
 
     /// The image `source`, no wider than `full`; false when it can't show
     /// (not loaded, failed, or on the web), for its description to show.
-    fn image(&mut self, ui: &mut egui::Ui, source: &str, runs: &[Run], full: f32) -> bool {
+    fn image(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: &str,
+        runs: &[Run],
+        full: f32,
+        sources: &[RunSource],
+    ) -> bool {
         let Some(path) = source_path(self.base.as_deref(), source) else {
             return false;
         };
@@ -499,7 +829,7 @@ impl<'a> Draw<'a> {
             Ok(egui::load::ImagePoll::Pending { .. }) => return false,
             Err(error) => {
                 let error = format!("{}: {error}", path.display());
-                self.text(ui, runs, &self.body.clone(), self.text)
+                self.text(ui, runs, &self.body.clone(), self.text, sources)
                     .on_hover_text(error);
                 return true;
             }
@@ -513,12 +843,28 @@ impl<'a> Draw<'a> {
             egui::Image::new(uri)
                 .fit_to_exact_size(shown)
                 .alt_text(&description)
-                .sense(egui::Sense::click()),
+                .sense(if self.live {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                }),
         );
+        if self.collect_hit() {
+            let range = sources
+                .first()
+                .and_then(|source| source.fallback_range())
+                .or_else(|| self.source_range.clone());
+            self.record_region(response.rect, range);
+        }
         let link = runs.iter().find_map(|run| run.link.clone());
         if let Some(link) = link {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if response.clicked() {
+            let clicked = if self.live {
+                response.hovered() && ui.input(|i| i.pointer.primary_clicked())
+            } else {
+                response.clicked()
+            };
+            if clicked {
                 *self.clicked = Some(link.clone());
             }
             response.on_hover_text_at_pointer(link);
@@ -535,10 +881,18 @@ impl<'a> Draw<'a> {
         runs: &[Run],
         font: &egui::FontId,
         color: egui::Color32,
+        sources: &[RunSource],
     ) -> egui::Response {
+        let collect = self.collect_hit();
+        let fallback = if collect {
+            self.source_range.clone().unwrap_or(0..0)
+        } else {
+            0..0
+        };
         let mut job = egui::text::LayoutJob::default();
         let mut links = Vec::new();
-        for run in runs {
+        let mut pieces = Vec::new();
+        for (index, run) in runs.iter().enumerate() {
             let start = job.text.len();
             let text = if run.style.image {
                 format!(
@@ -556,10 +910,99 @@ impl<'a> Draw<'a> {
             if let Some(link) = &run.link {
                 links.push((start..job.text.len(), link.clone()));
             }
+            if collect {
+                let source = sources.get(index);
+                if run.style.image {
+                    let image_range = source
+                        .and_then(|source| source.fallback_range())
+                        .unwrap_or_else(|| fallback.clone());
+                    if run.text.is_empty() {
+                        if start < job.text.len() {
+                            pieces.push(TextPiece {
+                                rendered: start..job.text.len(),
+                                source: image_range,
+                                exact: false,
+                            });
+                        }
+                    } else if let Some(source) = source {
+                        pieces.push(TextPiece {
+                            rendered: start..start + 1,
+                            source: image_range.clone(),
+                            exact: false,
+                        });
+                        for piece in source.pieces() {
+                            let len = piece.len.min(run.text.len().saturating_sub(piece.at));
+                            if len == 0 {
+                                continue;
+                            }
+                            let rendered = start + 1 + piece.at;
+                            if rendered + len > start + text.len() {
+                                continue;
+                            }
+                            pieces.push(TextPiece {
+                                rendered: rendered..rendered + len,
+                                source: piece.source.clone(),
+                                exact: piece.exact,
+                            });
+                        }
+                        pieces.push(TextPiece {
+                            rendered: start + text.len() - 1..start + text.len(),
+                            source: image_range,
+                            exact: false,
+                        });
+                    } else if start < job.text.len() {
+                        pieces.push(TextPiece {
+                            rendered: start..job.text.len(),
+                            source: image_range,
+                            exact: false,
+                        });
+                    }
+                } else if let Some(source) = source {
+                    let mut any = false;
+                    for piece in source.pieces() {
+                        let len = piece.len.min(run.text.len().saturating_sub(piece.at));
+                        if len == 0 {
+                            continue;
+                        }
+                        let rendered = start + piece.at;
+                        pieces.push(TextPiece {
+                            rendered: rendered..rendered + len,
+                            source: piece.source.clone(),
+                            exact: piece.exact,
+                        });
+                        any = true;
+                    }
+                    if !any && start < start + text.len() {
+                        let range = source.fallback_range().unwrap_or_else(|| fallback.clone());
+                        pieces.push(TextPiece {
+                            rendered: start..start + text.len(),
+                            source: range,
+                            exact: false,
+                        });
+                    }
+                } else if start < start + text.len() {
+                    pieces.push(TextPiece {
+                        rendered: start..start + text.len(),
+                        source: fallback.clone(),
+                        exact: false,
+                    });
+                }
+            }
         }
         job.wrap.max_width = ui.available_width();
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
+        let label = if self.live {
+            // Non-interactive so live input gets the pointer; no built-in
+            // selection or context menu. Link clicks are read from the input
+            // below while the pointer is over the link.
+            egui::Label::new(galley.clone()).selectable(false)
+        } else {
+            egui::Label::new(galley.clone()).selectable(true)
+        };
+        let response = ui.add(label);
+        if collect {
+            self.record_galley(response.rect, galley.clone(), TextMap { pieces, fallback });
+        }
         if links.is_empty() {
             return response;
         }
@@ -579,7 +1022,12 @@ impl<'a> Draw<'a> {
         });
         if let Some(link) = link {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if response.clicked() {
+            let clicked = if self.live {
+                ui.input(|i| i.pointer.primary_clicked())
+            } else {
+                response.clicked()
+            };
+            if clicked {
                 *self.clicked = Some(link.clone());
             }
             return response.on_hover_text_at_pointer(link);
@@ -656,6 +1104,38 @@ impl<'a> Draw<'a> {
             at = range.end;
         }
         plain(&mut job, &code.text[at..], self.text);
+        let collect = self.collect_hit();
+        let mut code_map = if collect {
+            let fallback = self.source_range.clone().unwrap_or(0..0);
+            let mut pieces = Vec::new();
+            let code_pieces = code.pieces();
+            for (i, (at, source)) in code_pieces.iter().enumerate() {
+                let end = code_pieces
+                    .get(i + 1)
+                    .map_or(code.text.len(), |(next, _)| *next)
+                    .min(code.text.len());
+                let start = (*at).min(code.text.len());
+                if start >= end {
+                    continue;
+                }
+                pieces.push(TextPiece {
+                    rendered: start..end,
+                    source: source.clone(),
+                    exact: code.piece_exact().get(i).copied().unwrap_or(false)
+                        && source.len() >= end - start,
+                });
+            }
+            if pieces.is_empty() && !code.text.is_empty() {
+                pieces.push(TextPiece {
+                    rendered: 0..code.text.len(),
+                    source: fallback.clone(),
+                    exact: false,
+                });
+            }
+            Some(TextMap { pieces, fallback })
+        } else {
+            None
+        };
         let frame = egui::Frame::NONE
             .fill(self.code_fill)
             .corner_radius(self.rounding)
@@ -668,10 +1148,25 @@ impl<'a> Draw<'a> {
                     job.wrap.max_width = ui.available_width();
                     job.wrap.break_anywhere = true;
                     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                    ui.add(egui::Label::new(galley).selectable(true));
+                    let response = ui.add(egui::Label::new(galley.clone()).selectable(!self.live));
+                    if let Some(map) = code_map.take() {
+                        self.record_galley(response.rect, galley, map);
+                    }
                 } else {
+                    let hit_job = if collect {
+                        let mut job = job.clone();
+                        job.wrap.max_width = f32::INFINITY;
+                        Some(job)
+                    } else {
+                        None
+                    };
                     egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-                        ui.add(egui::Label::new(job).extend().selectable(true));
+                        let response =
+                            ui.add(egui::Label::new(job).extend().selectable(!self.live));
+                        if let (Some(map), Some(job)) = (code_map.take(), hit_job) {
+                            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                            self.record_galley(response.rect, galley, map);
+                        }
                     });
                 }
             });
@@ -686,14 +1181,16 @@ impl<'a> Draw<'a> {
                 self.muted,
             );
         }
-        frame
-            .response
-            .interact(egui::Sense::click())
-            .context_menu_styled(|ui| {
-                if ui.button("Copy Code").clicked() {
-                    ui.ctx().copy_text(code.text.clone());
-                }
-            });
+        if !self.live {
+            frame
+                .response
+                .interact(egui::Sense::click())
+                .context_menu_styled(|ui| {
+                    if ui.button("Copy Code").clicked() {
+                        ui.ctx().copy_text(code.text.clone());
+                    }
+                });
+        }
     }
 
     fn quote(&mut self, ui: &mut egui::Ui, kind: Option<Callout>, blocks: &[Block]) {
@@ -754,6 +1251,35 @@ impl<'a> Draw<'a> {
         for (i, item) in items.iter().enumerate() {
             let top = ui.cursor().min;
             let row = self.body.size * 1.0 + 2.0;
+            let center_y = top.y + row * 0.55;
+            // Consume task markers in source order (before nested item blocks).
+            let marker = if self.hit.is_some() && item.checked.is_some() {
+                self.next_task_marker()
+            } else {
+                None
+            };
+            let checkbox_rect = item.checked.map(|_| {
+                let side = size * 0.8;
+                egui::Rect::from_center_size(
+                    egui::pos2(top.x + gutter - size * 0.9, center_y),
+                    egui::vec2(side, side),
+                )
+            });
+            if self.hit.is_some()
+                && let Some(rect) = checkbox_rect
+            {
+                if let Some(marker) = marker {
+                    self.record_region(rect.expand(2.0), Some(marker..marker + 3));
+                }
+                let id = ui.id().with(("task", self.task_counter));
+                self.task_counter += 1;
+                let response = ui.interact(rect.expand(2.0), id, egui::Sense::click());
+                if response.clicked() {
+                    self.task_clicked = true;
+                    self.task_marker = marker;
+                }
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
             ui.scope(|ui| {
                 // Tight items sit closer than paragraphs.
                 ui.spacing_mut().item_spacing.y = spacing * 0.6;
@@ -762,14 +1288,9 @@ impl<'a> Draw<'a> {
                 ui.indent(("item", i), |ui| self.blocks(ui, &item.blocks));
             });
             let painter = ui.painter();
-            let center_y = top.y + row * 0.55;
             match (item.checked, start) {
                 (Some(checked), _) => {
-                    let side = size * 0.8;
-                    let rect = egui::Rect::from_center_size(
-                        egui::pos2(top.x + gutter - size * 0.9, center_y),
-                        egui::vec2(side, side),
-                    );
+                    let rect = checkbox_rect.expect("checked item has a checkbox");
                     let stroke =
                         egui::Stroke::new(1.2, if checked { self.accent } else { self.muted });
                     painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
@@ -912,6 +1433,189 @@ mod tests {
             panic!("{:?}", view.markdown().blocks);
         };
         assert_eq!(runs[0].text, "a *b*\n# c");
+    }
+
+    fn draw_in(
+        ctx: &egui::Context,
+        view: &mut MarkdownView,
+        theme: &Theme,
+        block: usize,
+        events: Vec<egui::Event>,
+    ) -> Option<BlockDraw> {
+        let mut result = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                result = view.draw_block_themed(ui, theme, 0.0, block);
+            },
+        );
+        output.textures_delta.clear();
+        result
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        view: &mut MarkdownView,
+        theme: &Theme,
+        block: usize,
+        pos: egui::Pos2,
+    ) -> BlockDraw {
+        let _ = draw_in(
+            ctx,
+            view,
+            theme,
+            block,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let _ = draw_in(ctx, view, theme, block, vec![button(true)]);
+        draw_in(ctx, view, theme, block, vec![button(false)]).unwrap()
+    }
+
+    #[test]
+    fn drawing_one_block_hit_tests_text_through_galleys() {
+        let source = "Hello *world*\n";
+        let mut view = MarkdownView::new_mapped(source);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let draw = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        assert_eq!(draw.rect.left(), 0.0);
+        assert!(draw.rect.width() >= 600.0);
+        assert_eq!(draw.hit.galleys.len(), 1);
+        let galley = &draw.hit.galleys[0];
+        assert_eq!(galley.galley.job.text, "Hello world");
+        let local = galley
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(8))
+            .center();
+        let pointer = galley.rect.min + local.to_vec2();
+        let offset = draw.source_offset(pointer).unwrap();
+        assert_eq!(offset, 9, "rendered 'r' maps into *world* in the source");
+        assert!(source.is_char_boundary(offset));
+        let end_pointer = egui::pos2(galley.rect.right() + 20.0, galley.rect.center().y);
+        assert_eq!(draw.source_offset(end_pointer), Some(12));
+        let above = egui::pos2(galley.rect.left(), galley.rect.top() - 50.0);
+        let offset = draw.source_offset(above).unwrap();
+        assert!(source.is_char_boundary(offset));
+        assert!(offset <= 6);
+    }
+
+    #[test]
+    fn drawing_a_block_reports_link_clicks() {
+        let source = "[site](https://x.org)\n";
+        let mut view = MarkdownView::new_mapped(source);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let first = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        let center = first.hit.galleys[0].rect.center();
+        let clicked = click_at(&ctx, &mut view, &theme, 0, center);
+        assert_eq!(clicked.link.as_deref(), Some("https://x.org"));
+    }
+
+    #[test]
+    fn drawing_a_list_reports_checkbox_clicks_with_marker_offset() {
+        let source = "- [ ] one\n- [x] two\n";
+        let mut view = MarkdownView::new_mapped(source);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let first = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        assert!(!first.task_clicked);
+        assert_eq!(first.hit.regions.len(), 2);
+        assert_eq!(
+            first.source_offset(first.hit.regions[0].0.center()),
+            Some(2)
+        );
+        assert_eq!(
+            first.source_offset(first.hit.regions[1].0.center()),
+            Some(source.find("[x]").unwrap())
+        );
+        let center = first.hit.regions[0].0.center();
+        let clicked = click_at(&ctx, &mut view, &theme, 0, center);
+        assert!(clicked.task_clicked);
+        assert_eq!(clicked.task_marker, Some(2));
+    }
+
+    #[test]
+    fn hit_testing_returns_utf8_source_boundaries() {
+        let source = "a 😀 b\n";
+        let mut view = MarkdownView::new_mapped(source);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let draw = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        let galley = &draw.hit.galleys[0];
+        for index in 0..=galley.galley.job.text.chars().count() {
+            let local = galley
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(index))
+                .center();
+            let pointer = galley.rect.min + local.to_vec2();
+            let offset = draw.source_offset(pointer).unwrap();
+            assert!(source.is_char_boundary(offset), "{index} -> {offset}");
+            assert!(offset <= source.len());
+        }
+    }
+
+    #[test]
+    fn drawing_blocks_with_multiple_galleys_maps_each_part() {
+        let source = "| a | b |\n|---|---|\n| 1 | 2 |\n\n- one\n- two\n";
+        let mut view = MarkdownView::new_mapped(source).wrap_blocks(true);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let table = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        assert_eq!(table.hit.galleys.len(), 4);
+        for galley in &table.hit.galleys {
+            let offset = table.source_offset(galley.rect.center()).unwrap();
+            assert!(source.is_char_boundary(offset));
+            assert!(offset < source.find("\n\n- one").unwrap());
+        }
+        let list = draw_in(&ctx, &mut view, &theme, 1, vec![]).unwrap();
+        assert_eq!(list.hit.galleys.len(), 2);
+        let first = list.hit.galleys[0].rect.center();
+        let second = list.hit.galleys[1].rect.center();
+        let first_offset = list.source_offset(first).unwrap();
+        let second_offset = list.source_offset(second).unwrap();
+        assert!(first_offset < second_offset);
+        assert!(second_offset >= source.find("- two").unwrap());
+    }
+
+    #[test]
+    fn unmapped_views_draw_blocks_without_source_hits() {
+        let mut view = MarkdownView::new("Hello\n");
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let draw = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        assert!(draw.source_offset(draw.rect.center()).is_none());
+        assert!(!draw.task_clicked);
+        assert!(draw_in(&ctx, &mut view, &theme, 1, vec![]).is_none());
+    }
+
+    #[test]
+    fn code_block_hit_maps_rendered_offsets_into_the_source() {
+        let source = "```rust\nfn main() {}\n```\n";
+        let mut view = MarkdownView::new_mapped(source).wrap_blocks(true);
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let draw = draw_in(&ctx, &mut view, &theme, 0, vec![]).unwrap();
+        let galley = &draw.hit.galleys[0];
+        let local = galley
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(3))
+            .center();
+        let pointer = galley.rect.min + local.to_vec2();
+        let offset = draw.source_offset(pointer).unwrap();
+        assert_eq!(offset, source.find("fn main").unwrap() + 3);
     }
 
     #[cfg(feature = "syntax")]
