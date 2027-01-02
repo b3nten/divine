@@ -190,6 +190,36 @@ pub(crate) fn dither(painter: &Painter, rect: Rect, ink: Color32, from_left: boo
     px.paint(painter);
 }
 
+/// A bottom-up ordered-dither fade, densest along the bottom edge and
+/// dissolving toward the top.
+pub(crate) fn dither_up(painter: &Painter, rect: Rect, ink: Color32) {
+    if !rect.is_positive() || ink == Color32::TRANSPARENT {
+        return;
+    }
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let mut px = Pixels::default();
+    let cell = (rect.height() / 14.0).round().clamp(1.0, 3.0);
+    let rows = ((rect.height() / cell).ceil() as usize).clamp(1, 64);
+    let row_start = ((rect.bottom() - clip.bottom()) / cell).floor().max(0.0) as usize;
+    let row_end = (((rect.bottom() - clip.top()) / cell).ceil().max(0.0) as usize).min(rows);
+    let x_start = ((clip.left() - rect.left()) / cell).floor().max(0.0) as usize;
+    let x_end = (((clip.right() - rect.left()) / cell).ceil().max(0.0) as usize).min(x_start + 512);
+    for row in row_start..row_end {
+        let weight = (rows - row) * 8;
+        let y = rect.bottom() - (row + 1) as f32 * cell;
+        for x in x_start..x_end {
+            if BAYER[row % 4][x % 4] * rows < weight {
+                let at = pos2(rect.left() + x as f32 * cell, y);
+                px.block(Rect::from_min_size(at, Vec2::splat(cell)).intersect(rect), ink);
+            }
+        }
+    }
+    px.paint(painter);
+}
+
 /// A stepped reflection crosses the key only while the pointer enters.
 pub(crate) fn glint(painter: &Painter, rect: Rect, hover: f32) {
     if hover <= 0.0 || hover >= 1.0 {

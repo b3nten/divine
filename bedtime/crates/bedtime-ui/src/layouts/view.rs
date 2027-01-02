@@ -1524,17 +1524,27 @@ fn draw(
                 let mut face = er(position);
                 face.min.x += 1.0;
                 face.max.y -= 1.0;
-                face.min.y += (1.0 - lift) * face.height();
-                let face = face.intersect(er(bar).shrink2(egui::vec2(1.0, 0.0)));
-                tabs_painter.rect_filled(
+                let mut clip = face
+                    .intersect(er(bar).shrink2(egui::vec2(1.0, 0.0)))
+                    .intersect(tabs_painter.clip_rect());
+                clip.min.y = clip.min.y.max(face.max.y - lift * face.height());
+                let layer = tabs_painter.layer_id();
+                let start = frame.ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                crate::retro::dither_up(
+                    &tabs_painter.with_clip_rect(clip),
                     face,
-                    egui::CornerRadius {
-                        nw: 4,
-                        ne: 4,
-                        ..Default::default()
-                    },
-                    accent.gamma_multiply(0.07 * hover + 0.14 * latched),
+                    accent.gamma_multiply(0.07 * hover + 0.15 * latched),
                 );
+                if settings.rounding > 0.0 {
+                    crate::clipping::finish(
+                        frame.ui.ctx(),
+                        layer,
+                        start,
+                        clip,
+                        er(s),
+                        settings.rounding.into(),
+                    );
+                }
             }
             let emphasis = frame.animate_bool_with_duration(
                 response.id.with("text-color"),
