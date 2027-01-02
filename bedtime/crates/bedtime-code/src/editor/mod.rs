@@ -54,6 +54,7 @@ pub use panel::{
     CodePlugin, ComparisonRequest, EditorComparison, EditorDefaults, EditorPanel, ToggleWordWrap,
     draw_editor, editor_id, navigate_change,
 };
+pub use panel::{TextSurface, draw_text_surface};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,6 +183,7 @@ pub struct EditorView {
     upstream: bool,
     focused: bool,
     request_focus: bool,
+    reveal_selection: bool,
     scroll: egui::Vec2,
     scroll_gesture: ScrollGesture,
     drag_anchor: Option<usize>,
@@ -545,13 +547,14 @@ impl EditorView {
             .prepare(ctx, snapshot, width, changes.as_deref());
         Ok(())
     }
-    pub(crate) fn show(
+    // Shared by the source editor and alternate document layouts. Reconcile
+    // changes before Find or a pending navigation touches the selection.
+    fn prepare(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
         session: &mut dyn TextSession,
-        motion: MotionPolicy,
-    ) -> Result<EditorOutput, EditorError> {
+    ) -> Result<(TextSnapshot, Option<Navigation>), EditorError> {
         let now = ui.input(|i| i.time);
         let mut snapshot = session.snapshot()?;
         if self
@@ -629,7 +632,16 @@ impl EditorView {
         }
         self.reconcile_folds(session, &snapshot)?;
         self.search_ui(ui, id, session, &mut snapshot)?;
-        let navigation = self.navigation.take();
+        let resume = std::mem::take(&mut self.reveal_selection);
+        let navigation = self.navigation.take().or_else(|| {
+            resume.then(|| Navigation {
+                revision: snapshot.revision,
+                range: self.selection.range(),
+                selection: None,
+                reveal: Scroll::Minimal,
+                focus: true,
+            })
+        });
         if let Some(nav) = &navigation {
             if nav.revision != snapshot.revision {
                 return Err(EditorError(
@@ -652,6 +664,18 @@ impl EditorView {
             session.end_undo_group();
             self.last_edit = None;
         }
+        Ok((snapshot, navigation))
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        session: &mut dyn TextSession,
+        motion: MotionPolicy,
+    ) -> Result<EditorOutput, EditorError> {
+        let now = ui.input(|i| i.time);
+        let (mut snapshot, navigation) = self.prepare(ui, id, session)?;
         let metrics = layout::Metrics::new(ui);
         let available = ui.available_size().max(egui::vec2(1.0, 1.0));
         let gutter_width = if self.settings.line_numbers {

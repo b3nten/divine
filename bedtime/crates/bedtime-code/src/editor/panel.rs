@@ -2,6 +2,7 @@
 //! history are the panel's document (`DocumentReference`); the panel keeps
 //! only the view (selection, scroll, composition).
 use super::*;
+mod surface;
 use bedtime_document::{TextOpenState, TextPosition};
 use bedtime_ui::ContextMenuExt as _;
 use bedtime_ui::UiContext;
@@ -17,6 +18,7 @@ use bedtime_workbench::{
     ViewersAppExt,
 };
 use bevy::prelude::*;
+pub use surface::{TextSurface, draw_text_surface};
 
 /// Registers the editor as the default viewer for text files, analyses the
 /// documents editors show, and keeps Structure following the focused editor.
@@ -359,6 +361,16 @@ fn draw(
     context: &UiContext<'_>,
     panel: Entity,
 ) -> Result<(), EditorError> {
+    draw_inner(ui, world, context, panel, None)
+}
+
+fn draw_inner(
+    ui: &mut egui::Ui,
+    world: &mut World,
+    context: &UiContext<'_>,
+    panel: Entity,
+    surface: Option<&mut surface::Layout<'_>>,
+) -> Result<(), EditorError> {
     let Some(document) = world.get::<DocumentReference>(panel).map(|r| r.document()) else {
         return Ok(());
     };
@@ -381,9 +393,10 @@ fn draw(
         .cast_document::<TextBuffer>(document)
         .map_err(error)?;
     let id = editor_id(panel, document);
-    let breadcrumbs = world
-        .get_resource::<EditorDefaults>()
-        .is_some_and(|defaults| defaults.breadcrumbs)
+    let breadcrumbs = surface.is_none()
+        && world
+            .get_resource::<EditorDefaults>()
+            .is_some_and(|defaults| defaults.breadcrumbs)
         && world.get::<EditorComparison>(panel).is_none()
         && crate::syntax::document_language(world, document, &info.title).is_some();
     // The breadcrumbs take a strip along the bottom; the text gets the rest.
@@ -481,19 +494,26 @@ fn draw(
         None if editor.view.comparing() => editor.view.set_comparison(None, Vec::new()),
         None => {}
     }
-    let shown = editor.view.show(ui, id, &mut session, context.motion);
+    let shown = if let Some(layout) = surface {
+        surface::show(ui, id, &mut session, &mut editor.view, layout).map(|()| None)
+    } else {
+        editor
+            .view
+            .show(ui, id, &mut session, context.motion)
+            .map(Some)
+    };
     world.entity_mut(panel).insert(editor);
-    if let Ok(output) = &shown
+    if let Ok(Some(output)) = &shown
         && let Some(request) = output.diff_request.clone()
     {
         world.entity_mut(panel).insert(ComparisonRequest(request));
     }
-    if let Ok(output) = &shown {
+    if let Ok(Some(output)) = &shown {
         context_menu(world, panel, &output.response);
     }
     // Hover, completions and Cmd/Ctrl-click, from the language server.
     #[cfg(unix)]
-    if let Ok(output) = &shown
+    if let Ok(Some(output)) = &shown
         && crate::lsp::server_of(world, panel).is_some()
     {
         crate::lsp::assist::draw(ui, world, context, panel, output);
