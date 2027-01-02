@@ -285,7 +285,11 @@ In `config.ron`, `title_model: Current` uses the chat model (default). Use `titl
 
 `max_turns` and `max_duration` in `config.ron` cap the model rounds and wall-clock seconds of one turn. Both default to unlimited (`None`); set `Some(12)` or `Some(1800)` to restore a cap. Changes apply to threads opened after the server reloads configuration.
 
-`compaction` in `config.ron` controls the server defaults. `automatic: false` leaves manual compaction available. `threshold_percent: Some(75)` overrides the automatic trigger (1 to 99). By default Celeste reserves 20% of the window, or 20,000 tokens above 200,000. `tail_tokens` targets the amount kept verbatim, normally 15% of the window, capped at 25%. Short conversations can be summarized in full on request. `prune_tool_results` independently shortens older large tool outputs in model requests when history reaches 60% of the window. `prompt: Some("...")` replaces the checkpoint system prompt; `/compact` instructions are still appended separately.
+`compaction` in `config.ron` controls the server defaults. `automatic: false` leaves manual compaction available. The default trigger is 80% of the first 250k tokens of the model window plus 40% of the rest (260k for a 400k window, 500k for 1M). Override it with `threshold_percent: Some(75)` (1 to 99) or `threshold_tokens: Some(300000)`; the lower limit wins and output headroom still applies. `tail_tokens` targets the amount kept verbatim, normally 20% of the trigger, capped at 25% of the window. Short conversations can be summarized in full on request.
+
+At 80% of the trigger, Celeste considers shortening older large tool results, protecting the last five user turns. It only changes the prefix if estimated savings reach 25% of the trigger. The first qualifying boundary stays fixed until the next checkpoint for the same window and policy. `prune_tool_results: false` disables this independently. Stored conversation history is unchanged. Hover the bEd context ring to see the number of completed checkpoints in the thread.
+
+`prompt: Some("...")` replaces the checkpoint system prompt; `/compact` instructions are appended separately. Truncated checkpoint requests get one retry. If automatic compaction fails and the original request still has room, Celeste records the failure and continues without replacing the previous checkpoint.
 
 Example `config.ron` with a separate title model, reviewer and optional host commands:
 

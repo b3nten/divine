@@ -182,6 +182,7 @@ pub struct Transcript {
     live_reasoning: Option<usize>,
     pub messages: usize,
     pub covered_messages: usize,
+    pub completed_compactions: usize,
     pub context: Context,
 }
 
@@ -411,8 +412,14 @@ impl Transcript {
                 }
             }
             CompactionRecord::Ended { id, outcome } => {
+                self.completed_compactions +=
+                    usize::from(matches!(outcome, CompactionOutcome::Completed { .. }));
                 if let Some(index) = self.compaction_index(id) {
                     if let Some(Entry::Compaction(row)) = self.entries.get_mut(index) {
+                        self.completed_compactions -= usize::from(matches!(
+                            row.outcome,
+                            Some(CompactionOutcome::Completed { .. })
+                        ));
                         row.outcome = Some(outcome);
                     }
                 } else {
@@ -783,6 +790,13 @@ impl ChatState {
     }
 
     fn apply_agent_event(&mut self, kind: EventKind) {
+        // Automatic compaction can fail and resume generation without a new turn.
+        if matches!(
+            kind,
+            EventKind::ReasoningRequested | EventKind::Delta { .. } | EventKind::Committed { .. }
+        ) {
+            self.compacting = false;
+        }
         match kind {
             EventKind::CompactionStarted {
                 id,
@@ -1196,6 +1210,41 @@ mod tests {
     }
 
     #[test]
+    fn completed_compactions_replay_once_per_id() {
+        let mut transcript = Transcript::default();
+        let completed = |id| {
+            ServerItem::Compaction(CompactionRecord::Ended {
+                id: CompactionId(id),
+                outcome: CompactionOutcome::Completed {
+                    summary: "ok".into(),
+                    covered_messages: 2,
+                    estimated_tokens: 50,
+                },
+            })
+        };
+        transcript.reset(ServerHistory {
+            items: vec![
+                completed(1),
+                completed(1),
+                completed(2),
+                ServerItem::Compaction(CompactionRecord::Ended {
+                    id: CompactionId(3),
+                    outcome: CompactionOutcome::Cancelled,
+                }),
+                ServerItem::Compaction(CompactionRecord::Ended {
+                    id: CompactionId(4),
+                    outcome: CompactionOutcome::Failed {
+                        error: "failed".into(),
+                    },
+                }),
+            ],
+        });
+        assert_eq!(transcript.completed_compactions, 2);
+        transcript.reset(ServerHistory::default());
+        assert_eq!(transcript.completed_compactions, 0);
+    }
+
+    #[test]
     fn compaction_and_status_pairs_fold_into_one_row() {
         let mut transcript = Transcript::default();
         transcript.apply_item(ServerItem::Compaction(CompactionRecord::Started {
@@ -1216,6 +1265,7 @@ mod tests {
             },
         }));
         transcript.compacted(2, Some(900));
+        assert_eq!(transcript.completed_compactions, 1);
         assert!(!transcript.can_compact());
         assert_eq!(transcript.context, Context::Compacted(Some(900)));
         assert_eq!(

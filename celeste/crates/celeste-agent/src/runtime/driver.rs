@@ -120,7 +120,9 @@ pub(super) struct Driver {
     mail: Option<Mailbox>,
     observer: Option<tokio::sync::mpsc::UnboundedSender<EventKind>>,
     queued: VecDeque<Work>,
-    token_correction: u32,
+    token_correction: i64,
+    last_estimate: u32,
+    retry_compaction_at: u32,
     steering: Vec<Steering>,
     questions: Vec<Question>,
     next_queue_id: u64,
@@ -189,6 +191,8 @@ impl Driver {
             observer: None,
             queued: VecDeque::new(),
             token_correction: 0,
+            last_estimate: 0,
+            retry_compaction_at: 0,
             steering: vec![],
             questions: vec![],
             next_queue_id: 0,
@@ -208,6 +212,8 @@ impl Driver {
             observer: None,
             queued: VecDeque::new(),
             token_correction: 0,
+            last_estimate: 0,
+            retry_compaction_at: 0,
             steering: vec![],
             questions: vec![],
             next_queue_id: 0,
@@ -356,6 +362,8 @@ impl Driver {
                 Ok(model) => {
                     self.agent.model = model;
                     self.token_correction = 0;
+                    self.last_estimate = 0;
+                    self.retry_compaction_at = 0;
                     self.turn_state = None;
                 }
                 Err(reason) => return self.emit(EventKind::ConfigureFailed { reason }),
@@ -910,11 +918,7 @@ impl Driver {
         let messages = self
             .agent
             .compactor
-            .context(
-                &history,
-                checkpoint,
-                self.agent.model.spec().context_window,
-            )
+            .context(&history, checkpoint, self.agent.model.spec().context_window)
             .map_err(Stop::Error)?;
         celeste_core::check(&messages).map_err(|error| Stop::Error(error.into()))?;
         let mut tools = self.agent.tools.specs();
@@ -1036,6 +1040,8 @@ impl Driver {
         };
         self.agent.checkpoint = Some(checkpoint);
         self.token_correction = 0;
+        self.last_estimate = 0;
+        self.retry_compaction_at = 0;
         Ok((request, outcome))
     }
 
@@ -1067,16 +1073,44 @@ impl Driver {
             .checkpoint
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.covered_messages);
-        let used = compaction::estimate(&request).saturating_add(self.token_correction);
-        if self.agent.history.message_count().saturating_sub(covered) > 1
+        let estimated = compaction::estimate(&request);
+        // A pruned prefix no longer has the previous request's tokenizer error.
+        let used = if estimated < self.last_estimate {
+            estimated
+        } else {
+            (i64::from(estimated) + self.token_correction).clamp(0, u32::MAX.into()) as u32
+        };
+        let safe_to_defer = window.is_some_and(|limit| {
+            let reserve = request
+                .sampling
+                .max_tokens
+                .unwrap_or_default()
+                .max(limit / 10);
+            estimated.max(used) < limit.saturating_sub(reserve)
+        });
+        if (used >= self.retry_compaction_at || !safe_to_defer)
+            && self.agent.history.message_count().saturating_sub(covered) > 1
             && self.agent.compactor.should_compact(&request, window, used)
         {
-            request = self.compact(deadline, None).await?;
-            if self
-                .agent
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.covered_messages > turn_start)
+            let compacted = match self.compact(deadline, None).await {
+                Ok(next) => {
+                    request = next;
+                    true
+                }
+                Err(Stop::Error(AgentError::Compaction(_))) if safe_to_defer => {
+                    // The failure event is already recorded. Keep the old view and
+                    // don't pay for the same failed summary every tool round.
+                    self.retry_compaction_at = used.saturating_add((used / 10).max(1));
+                    false
+                }
+                Err(stop) => return Err(stop),
+            };
+            if compacted
+                && self
+                    .agent
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.covered_messages > turn_start)
                 && let Some(original) = self.agent.history.message_at(turn_start)
             {
                 let original = original.text();
@@ -1188,11 +1222,12 @@ impl Driver {
                 ..AssistantMessage::text_message(answer)
             };
         }
-        if let Some(usage) = assistant.usage {
+        if let Some(usage) = assistant.usage.filter(|u| u.input_tokens > 0) {
             let answer_tokens = compaction::assistant_tokens(&assistant) as u32;
             let measured = usage.input_tokens.saturating_add(usage.output_tokens);
             let estimated = compaction::estimate(&request).saturating_add(answer_tokens);
-            self.token_correction = measured.saturating_sub(estimated);
+            self.last_estimate = estimated;
+            self.token_correction = i64::from(measured) - i64::from(estimated);
         }
         self.commit(assistant.clone().into());
         let history = assistant

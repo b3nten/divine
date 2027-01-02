@@ -448,7 +448,8 @@ fn draw_bar(
                 (true, Some(r)) => format!("Context: {:.0}% full · click to compact", r * 100.0),
                 (true, None) => "Compact context".to_owned(),
             };
-            (&click).tip(tip);
+            let count = state.transcript.completed_compactions;
+            (&click).tip(format!("{tip}\nCompleted compactions in this thread: {count}"));
             if click.clicked() {
                 local.compact_text.clear();
                 local.compact_open = !local.compact_open;

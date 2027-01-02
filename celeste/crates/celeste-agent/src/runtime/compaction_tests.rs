@@ -57,10 +57,15 @@ fn trigger_reserves_output_caps_large_windows_and_requires_a_known_window_by_def
     assert!(!policy.should_compact(&request, Some(0), u32::MAX));
     assert!(!policy.should_compact(&request, Some(200_000), 159_999));
     assert!(policy.should_compact(&request, Some(200_000), 160_000));
-    assert!(!policy.should_compact(&request, Some(400_000), 239_999));
-    assert!(policy.should_compact(&request, Some(400_000), 240_000));
-    assert!(!policy.should_compact(&request, Some(1_050_000), 239_999));
-    assert!(policy.should_compact(&request, Some(1_050_000), 240_000));
+    for (window, threshold) in [
+        (250_000, 200_000),
+        (400_000, 260_000),
+        (1_000_000, 500_000),
+        (1_050_000, 520_000),
+    ] {
+        assert!(!policy.should_compact(&request, Some(window), threshold - 1));
+        assert!(policy.should_compact(&request, Some(window), threshold));
+    }
     request.sampling.max_tokens = Some(100_000);
     assert!(policy.should_compact(&request, Some(200_000), 150_000));
     policy.threshold_tokens = Some(500_000);
@@ -76,26 +81,77 @@ fn trigger_reserves_output_caps_large_windows_and_requires_a_known_window_by_def
 }
 
 #[test]
-fn pruning_is_off_by_default_and_when_enabled_preserves_two_recent_turns() {
+fn pruning_waits_for_savings_then_freezes_the_prefix_across_turns_and_restore() {
     let mut history = vec![];
-    for id in ["old", "current", "next"] {
+    for id in ["small", "old", "a", "b", "c", "d", "e", "f", "g"] {
         history.push(Message::user(id));
-        history.extend(tool_round(id, &"text".repeat(1024)));
+        history.extend(tool_round(
+            id,
+            &"text".repeat(if id == "small" { 200 } else { 1024 }),
+        ));
         history.push(Message::assistant("answer"));
     }
     let history: Vec<_> = history.into_iter().map(Arc::new).collect();
     let mut policy = CompactionPolicy::default();
-    assert!(!policy.prune_tool_results);
-    assert_eq!(policy.context(&history, None, Some(4096)).unwrap(), history);
-    policy.prune_tool_results = true;
-    let view = policy.context(&history, None, Some(4096)).unwrap();
+    // Pressure is high at six turns, but only the small result is eligible.
+    assert_eq!(
+        policy.context(&history[..24], None, Some(5000)).unwrap(),
+        history[..24]
+    );
+    let view = policy.context(&history[..28], None, Some(5000)).unwrap();
     check(&view).unwrap();
-    let result = view[2].tool_results().next().unwrap();
+    let result = view[6].tool_results().next().unwrap();
     assert_eq!(result.id, "old");
     assert!(result.text().contains("output omitted"));
-    assert_eq!(history[2].tool_results().next().unwrap().text().len(), 4096);
-    assert_eq!(&view[3..], &history[3..]);
-    assert_eq!(policy.context(&history, None, Some(8192)).unwrap(), history);
+    assert_eq!(history[6].tool_results().next().unwrap().text().len(), 4096);
+    assert_eq!(&view[7..], &history[7..28]);
+    let restored = CompactionPolicy::default()
+        .context(&history, None, Some(5000))
+        .unwrap();
+    assert_eq!(restored[..28], view);
+    assert_eq!(restored[28..], history[28..]);
+    assert_eq!(
+        policy.context(&history, None, Some(20000)).unwrap(),
+        history
+    );
+    policy.prune_tool_results = false;
+    assert_eq!(policy.context(&history, None, Some(5000)).unwrap(), history);
+}
+
+#[tokio::test]
+async fn compaction_does_not_restore_pruned_results_in_a_long_tail() {
+    let model = WindowModel::new(20_000, vec![Script::says("summary")]);
+    let policy = CompactionPolicy {
+        threshold_tokens: Some(6000),
+        tail_tokens: Some(2000),
+        ..Default::default()
+    };
+    let mut messages = vec![
+        Message::user("earlier"),
+        Message::assistant("x".repeat(14000)),
+        Message::user("read"),
+    ];
+    messages.extend(tool_round("tool", &"large".repeat(1500)));
+    messages.push(Message::assistant("read done"));
+    for _ in 0..5 {
+        messages.extend([Message::user("next"), Message::assistant("ok")]);
+    }
+    let history: Vec<_> = messages.into_iter().map(Arc::new).collect();
+    let checkpoint = policy
+        .compact(model.as_ref(), &history, None, None)
+        .await
+        .unwrap();
+    assert!(checkpoint.covered_messages >= 5);
+    assert!(
+        model.scripted.requests()[0].messages[0]
+            .text()
+            .contains("output omitted")
+    );
+    let view = policy
+        .context(&history, Some(&checkpoint), Some(20_000))
+        .unwrap();
+    assert!(view.iter().all(|m| !m.is_tool_answer()));
+    assert_eq!(view[view.len() - 10..], history[6..]);
 }
 
 #[tokio::test]
@@ -265,6 +321,7 @@ async fn cancellation_and_rejected_summaries_leave_the_last_checkpoint_usable() 
         Script::hanging("partial"),
         Script::cut_short("interrupted"),
         truncated,
+        Script::says(""),
         Script::says("  "),
         Script::calls(vec![ToolCall::new("no", "write", serde_json::Value::Null)]),
         Script::says("done"),
@@ -318,11 +375,76 @@ async fn cancellation_and_rejected_summaries_leave_the_last_checkpoint_usable() 
     thread.say(Message::user("again"));
     while !matches!(next(&mut thread).await, EventKind::Idle { .. }) {}
     let requests = model.requests();
-    let final_view = &requests[5].messages;
+    let final_view = &requests[6].messages;
     assert_eq!(final_view.len(), 3);
     assert!(final_view[0].text().contains("previous"));
     assert_eq!(final_view[1].text(), "recent");
     assert_eq!(final_view[2].text(), "again");
+}
+
+#[tokio::test]
+async fn truncation_retries_without_folding_the_partial_answer() {
+    let mut truncated = Script::says("discard me");
+    truncated.message.as_mut().unwrap().stop = Some(StopReason::MaxTokens);
+    let model = WindowModel::new(1_000_000, vec![truncated, Script::says("complete")]);
+    let history = [Arc::new(Message::user("task"))];
+    let result = CompactionPolicy::default()
+        .compact(model.as_ref(), &history, None, Some(""))
+        .await
+        .unwrap();
+    assert_eq!(result.summary, "complete");
+    let requests = model.scripted.requests();
+    assert_eq!(requests[0].reasoning, Some(celeste_core::Reasoning::Low));
+    assert!(requests[1].sampling.max_tokens > requests[0].sampling.max_tokens);
+    assert!(!requests[1].messages[0].text().contains("discard me"));
+}
+
+#[tokio::test]
+async fn failed_automatic_summary_keeps_the_turn_running_with_backoff() {
+    let model = WindowModel::new(
+        20_000,
+        vec![
+            Script::says("  "),
+            Script::calls(vec![ToolCall::new(
+                "one",
+                "unknown",
+                serde_json::Value::Null,
+            )]),
+            Script::says("done"),
+        ],
+    );
+    let run = Agent::builder(model.clone())
+        .compaction(CompactionPolicy {
+            threshold_tokens: Some(3000),
+            ..Default::default()
+        })
+        .build()
+        .with_history([
+            Message::user("x".repeat(13000)),
+            Message::assistant("answered"),
+        ])
+        .run("continue")
+        .await
+        .unwrap();
+    assert!(run.checkpoint.is_none());
+    assert_eq!(run.rounds, 2);
+    assert_eq!(model.scripted.requests().len(), 3);
+    assert!(run.history.items.iter().any(|item| matches!(item, HistoryItem::Compaction(CompactionRecord::Ended { outcome: CompactionOutcome::Failed {error}, .. }) if error.contains("no visible text"))));
+}
+
+#[tokio::test]
+async fn no_fallback_when_the_original_context_is_full() {
+    let model = WindowModel::new(4096, vec![Script::says("  ")]);
+    let error = Agent::new(model.clone())
+        .with_history([
+            Message::user("large".repeat(3500)),
+            Message::assistant("old"),
+        ])
+        .run("next")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no visible text"));
+    assert_eq!(model.scripted.requests().len(), 1);
 }
 
 #[tokio::test]
