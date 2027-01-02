@@ -828,6 +828,7 @@ dependencies = [
  "bedtime-filesystem",
  "bedtime-font",
  "bedtime-frame-rate",
+ "bedtime-gerber",
  "bedtime-git",
  "bedtime-hex",
  "bedtime-http-client",
@@ -1012,6 +1013,17 @@ dependencies = [
  "bedtime-ui",
  "bedtime-workbench",
  "bevy",
+]
+
+[[package]]
+name = "bedtime-gerber"
+version = "0.1.0"
+dependencies = [
+ "bedtime-document",
+ "bedtime-ui",
+ "bedtime-workbench",
+ "bevy",
+ "tiny-skia 0.12.0",
 ]
 
 [[package]]

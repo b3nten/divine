@@ -61,6 +61,7 @@ impl PluginGroup for BedPlugins {
             .add(bedtime::code::CodePlugin)
             .add(bedtime::hex::HexPlugin)
             .add(bedtime::image::ImagePlugin)
+            .add(bedtime::gerber::GerberPlugin)
             .add(bedtime::model::ModelViewerPlugin)
             .add(bedtime::font::FontPlugin)
             .add(bedtime::audio::AudioPlugin)

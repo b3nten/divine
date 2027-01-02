@@ -1,0 +1,14 @@
+M48
+; Plated through holes for demo-F_Cu.gbr
+METRIC
+T1C1.000
+%
+G90
+G05
+T1
+X4.000Y18.000
+Y6.000
+X36.000
+Y18.000
+T0
+M30

@@ -29,6 +29,8 @@ bedtime-document = { path = "bedtime/crates/bedtime-document" }
 bedtime-code = { path = "bedtime/crates/bedtime-code" }
 bedtime-font = { path = "bedtime/crates/bedtime-font" }
 bedtime-hex = { path = "bedtime/crates/bedtime-hex" }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+bedtime-gerber = { path = "bedtime/crates/bedtime-gerber" }
 bedtime-image = { path = "bedtime/crates/bedtime-image" }
 bedtime-model = { path = "bedtime/crates/bedtime-model" }
 bedtime-clipboard = { path = "bedtime/crates/bedtime-clipboard", default-features = false }

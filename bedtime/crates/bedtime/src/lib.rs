@@ -49,6 +49,8 @@ pub use bedtime_git as git;
 pub use bedtime_hex as hex;
 #[cfg(feature = "http_client")]
 pub use bedtime_http_client as http_client;
+#[cfg(feature = "gerber")]
+pub use bedtime_gerber as gerber;
 #[cfg(feature = "image")]
 pub use bedtime_image as image;
 #[cfg(feature = "markdown")]

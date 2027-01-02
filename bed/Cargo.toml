@@ -25,7 +25,7 @@ bedtime = { workspace = true, features = [
     "workspaces", "documents", "filesystem", "system-fonts",
     "file_explorer", "code", "terminal", "git", "search",
     "markdown", "datatree", "table", "sqlite", "diagram", "hex",
-    "image", "audio", "video", "model", "font",
+    "gerber", "image", "audio", "video", "model", "font",
     "http_client", "web", "notes", "schedules", "mascots",
     "cat", "frame_rate", "scripted_scenes",
 ] }
