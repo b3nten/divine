@@ -12,6 +12,7 @@ pub struct ModelInfo {
     pub modalities: Option<Modalities>,
     pub limit: Option<Limits>,
     pub reasoning: Option<bool>,
+    pub supports_reasoning_effort: Option<bool>,
     pub reasoning_options: Option<Vec<ReasoningOption>>,
     pub tool_call: Option<bool>,
     pub temperature: Option<bool>,
@@ -81,6 +82,7 @@ impl ModelInfo {
         }
         spec.tools = self.tool_call.unwrap_or(true);
         spec.reasoning = self.reasoning;
+        spec.supports_reasoning_effort = self.supports_reasoning_effort;
         spec.structured_output = self.structured_output;
         spec.temperature = self.temperature;
         spec.reasoning_efforts = self

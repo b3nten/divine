@@ -1,9 +1,10 @@
 use crate::{codex::Tokens as CodexTokens, store::Store};
 use async_trait::async_trait;
-use celeste_auth::Keychain;
+use celeste_auth::{Keychain, grok::Tokens as GrokTokens};
+mod grok_catalog;
 use celeste_core::{CompletionRequest, CompletionStream, Model, ModelError, ModelSpec};
 use celeste_protocol::{ModelDetails, ProviderInfo, ProviderRegistration};
-use celeste_providers::{ProviderConfig, ProviderId, ProviderModel};
+use celeste_providers::{ProviderAuth, ProviderConfig, ProviderId, ProviderModel};
 use reqwest::{Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -107,23 +108,34 @@ fn parse_catalog(id: ProviderId, bytes: &[u8]) -> io::Result<Registered> {
     })
 }
 
-async fn fetch_catalog() -> io::Result<Vec<u8>> {
+async fn fetch_catalog(grok: Option<&GrokTokens>) -> io::Result<Vec<u8>> {
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(io::Error::other)?;
-    let mut response = client.get(CATALOG).send().await.map_err(io::Error::other)?;
+    let (source, request) = match grok {
+        None => ("models.dev", client.get(CATALOG)),
+        // The CLI proxy lists account entitlements, but its inference route
+        // requires Grok CLI version headers that Celeste doesn't supply.
+        Some(tokens) => (
+            "Grok subscription",
+            client
+                .get("https://cli-chat-proxy.grok.com/v1/models")
+                .bearer_auth(tokens.access_token()),
+        ),
+    };
+    let mut response = request.send().await.map_err(io::Error::other)?;
     if !response.status().is_success() {
         return Err(io::Error::other(format!(
-            "models.dev returned {}",
+            "{source} returned {}",
             response.status()
         )));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
         if bytes.len() + chunk.len() > MAX_CATALOG_BYTES {
-            return Err(io::Error::other("models.dev catalog exceeds size limit"));
+            return Err(io::Error::other("provider catalog exceeds size limit"));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -140,19 +152,31 @@ struct Credential {
 enum Secret {
     ApiKey(String),
     Codex(CodexTokens),
+    Grok(GrokTokens),
 }
 
 impl Secret {
     fn parse(provider: ProviderId, key: Option<String>) -> io::Result<Option<Self>> {
-        match (provider, key) {
+        match (provider.auth(), key) {
             (_, None) => Ok(None),
-            (ProviderId::Codex, Some(bundle)) => {
+            (ProviderAuth::GrokOAuth, Some(bundle)) => {
+                Ok(Some(Self::Grok(GrokTokens::parse(&bundle)?)))
+            }
+            (ProviderAuth::CodexOAuth, Some(bundle)) => {
                 Ok(Some(Self::Codex(CodexTokens::parse(&bundle)?)))
             }
             (_, Some(key)) if key.trim().is_empty() || key.chars().any(char::is_control) => {
                 Err(invalid("invalid provider API key"))
             }
-            (_, Some(key)) => Ok(Some(Self::ApiKey(key))),
+            (ProviderAuth::ApiKey, Some(key)) => Ok(Some(Self::ApiKey(key))),
+        }
+    }
+
+    fn auth(&self) -> ProviderAuth {
+        match self {
+            Self::ApiKey(_) => ProviderAuth::ApiKey,
+            Self::Codex(_) => ProviderAuth::CodexOAuth,
+            Self::Grok(_) => ProviderAuth::GrokOAuth,
         }
     }
 }
@@ -214,10 +238,33 @@ impl Registry {
     pub(crate) async fn add(&self, registration: ProviderRegistration) -> io::Result<ProviderInfo> {
         let ProviderRegistration { id, api_key } = registration;
         let secret = Secret::parse(id, api_key)?;
-        let catalog = fetch_catalog().await?;
-        let entry = spawn_blocking(move || parse_catalog(id, &catalog))
+        let catalog = fetch_catalog(None).await?;
+        let mut entry = spawn_blocking(move || parse_catalog(id, &catalog))
             .await
             .map_err(io::Error::other)??;
+        if id == ProviderId::Grok {
+            let stored;
+            let tokens = match &secret {
+                Some(Secret::Grok(tokens)) => tokens,
+                _ => {
+                    let previous = self
+                        .lookup(id.id())?
+                        .ok_or_else(|| invalid("sign in with provider add grok first"))?;
+                    let _guard = previous.refresh.lock().await;
+                    let account = previous
+                        .account
+                        .clone()
+                        .ok_or_else(|| invalid("missing Grok account"))?;
+                    let Secret::Grok(tokens) = self.credential(id, account.clone()).await? else {
+                        return Err(invalid("invalid Grok credential"));
+                    };
+                    entry.account = Some(account);
+                    stored = tokens;
+                    &stored
+                }
+            };
+            grok_catalog::apply(&mut entry, &fetch_catalog(Some(tokens)).await?)?;
+        }
         self.register(entry, secret).await
     }
 
@@ -234,6 +281,10 @@ impl Registry {
         let guard = self.writes.clone().lock_owned().await;
         let previous = self.lookup(&entry.info.id)?;
         let old_account = previous.as_ref().and_then(|old| old.account.clone());
+        // Account-specific discovery may race a new sign-in while fetching the list.
+        if entry.account.is_some() && entry.account != old_account {
+            return Err(invalid("provider account changed; retry catalog refresh"));
+        }
         if let Some(old) = previous {
             entry.refresh = old.refresh.clone();
             if secret.is_none() {
@@ -264,10 +315,8 @@ impl Registry {
 
     fn store_credential(&self, kind: ProviderId, secret: Secret) -> io::Result<String> {
         let id = kind.id();
-        if (kind == ProviderId::Codex) != matches!(secret, Secret::Codex(..)) {
-            return Err(invalid(
-                "codex requires a Codex sign-in credential and other providers require an API key",
-            ));
+        if kind.auth() != secret.auth() {
+            return Err(invalid("credential type does not match provider"));
         }
         let nonce = getrandom::u64()
             .map_err(|_| io::Error::other("could not allocate keychain account"))?;
@@ -406,20 +455,30 @@ impl Registry {
     }
 
     // Callers hold the provider's refresh lock through keychain access.
-    async fn api_key(&self, id: &str, account: String) -> io::Result<String> {
+    async fn credential(&self, kind: ProviderId, account: String) -> io::Result<Secret> {
         let vault = self.vault.clone();
-        let raw = spawn_blocking(move || vault.get(&account))
+        let name = account.clone();
+        let raw = spawn_blocking(move || vault.get(&name))
             .await
             .map_err(io::Error::other)??;
-        let credential: Credential =
+        let mut credential: Credential =
             serde_json::from_str(&raw).map_err(|_| invalid("invalid keychain credential"))?;
-        if credential.provider != id {
+        if credential.provider != kind.id() || credential.secret.auth() != kind.auth() {
             return Err(invalid("credential does not match provider endpoint"));
         }
-        match credential.secret {
-            Secret::ApiKey(key) => Ok(key),
-            Secret::Codex(_) => Err(invalid("provider requires an API key credential")),
+        let refreshed = match &mut credential.secret {
+            Secret::ApiKey(_) => false,
+            Secret::Codex(tokens) => tokens.refresh_if_needed().await?,
+            Secret::Grok(tokens) => tokens.refresh_if_needed().await?,
+        };
+        if refreshed {
+            let value = serde_json::to_string(&credential)?;
+            let vault = self.vault.clone();
+            spawn_blocking(move || vault.set(&account, &value))
+                .await
+                .map_err(io::Error::other)??;
         }
+        Ok(credential.secret)
     }
 
     async fn web_key(&self) -> io::Result<String> {
@@ -432,7 +491,10 @@ impl Registry {
             .account
             .clone()
             .ok_or_else(|| invalid("no DeepSeek credential"))?;
-        self.api_key("deepseek", account).await
+        match self.credential(ProviderId::DeepSeek, account).await? {
+            Secret::ApiKey(key) => Ok(key),
+            _ => Err(invalid("provider requires an API key credential")),
+        }
     }
 }
 
@@ -449,9 +511,6 @@ impl celeste_tools::web::DeepSeekKey for Registry {
 
 impl RegisteredModel {
     async fn provider(&self) -> io::Result<ProviderConfig> {
-        if self.kind == ProviderId::Codex {
-            return self.codex_provider().await;
-        }
         let _guard = self.refresh.clone().lock_owned().await;
         let id = &self.spec.provider;
         let entry = self
@@ -459,56 +518,22 @@ impl RegisteredModel {
             .lookup(id)?
             .ok_or_else(|| invalid("provider is no longer registered"))?;
         let Some(account) = entry.account.clone() else {
-            return Ok(self.kind.config());
-        };
-        let key = self.registry.api_key(id, account).await?;
-        Ok(self.kind.config().with_key(key))
-    }
-
-    async fn codex_provider(&self) -> io::Result<ProviderConfig> {
-        let _guard = self.refresh.clone().lock_owned().await;
-        let id = &self.spec.provider;
-        let entry = self
-            .registry
-            .lookup(id)?
-            .ok_or_else(|| invalid("provider is no longer registered"))?;
-        let account = entry.account.clone().ok_or_else(|| {
-            io::Error::new(
+            if self.kind.auth() == ProviderAuth::ApiKey {
+                return Ok(self.kind.config());
+            }
+            return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "codex is not signed in; run `celeste provider add codex`",
-            )
-        })?;
-        let vault = self.registry.vault.clone();
-        let name = account.clone();
-        let raw = spawn_blocking(move || vault.get(&name))
-            .await
-            .map_err(io::Error::other)??;
-        let credential: Credential =
-            serde_json::from_str(&raw).map_err(|_| invalid("invalid keychain credential"))?;
-        if credential.provider != *id {
-            return Err(invalid("credential does not match provider endpoint"));
-        }
-        let Secret::Codex(mut tokens) = credential.secret else {
-            return Err(invalid("codex requires a Codex sign-in credential"));
+                format!("{id} is not signed in; run `celeste provider add {id}`"),
+            ));
         };
-        let refreshed = tokens.refresh_if_needed().await?;
-        let key = tokens.access_token().to_owned();
-        let account_id = tokens.account_id().to_owned();
-        if refreshed {
-            let updated = Credential {
-                provider: credential.provider,
-                secret: Secret::Codex(tokens),
-            };
-            let value = serde_json::to_string(&updated)?;
-            let vault = self.registry.vault.clone();
-            spawn_blocking(move || vault.set(&account, &value))
-                .await
-                .map_err(io::Error::other)??;
-        }
-        Ok(ProviderId::Codex
-            .config()
-            .with_key(key)
-            .with_header("chatgpt-account-id", account_id))
+        let config = self.kind.config();
+        Ok(match self.registry.credential(self.kind, account).await? {
+            Secret::ApiKey(key) => config.with_key(key),
+            Secret::Codex(tokens) => config
+                .with_key(tokens.access_token().to_owned())
+                .with_header("chatgpt-account-id", tokens.account_id().to_owned()),
+            Secret::Grok(tokens) => config.with_key(tokens.access_token().to_owned()),
+        })
     }
 }
 
@@ -536,6 +561,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     const FIXTURE: &[u8] = br#"{
+        "xai": {"models":{"shared":{}}},
         "deepseek": {"models": {"deepseek-flash": {}}},
         "openrouter": {
             "api": "https://untrusted.invalid/",
@@ -821,6 +847,44 @@ mod tests {
             .unwrap();
         assert!(vault.get(&previous).is_err());
         assert_eq!(vault.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn grok_and_xai_credentials_never_substitute_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(FakeVault::default());
+        let registry = registry(dir.path(), vault.clone());
+        let key = || Secret::ApiKey("metered-key".into());
+        registry.register(entry("xai"), Some(key())).await.unwrap();
+        assert!(registry.resolve("grok", "shared").is_err());
+        assert!(registry.register(entry("grok"), Some(key())).await.is_err());
+        assert!(Secret::parse(ProviderId::Grok, Some("metered-key".into())).is_err());
+        let bundle = r#"{"access_token":"subscription-token","refresh_token":"refresh","client_id":"test-client","expires_at":4102444800}"#;
+        let tokens = || Secret::parse(ProviderId::Grok, Some(bundle.into())).unwrap();
+        assert!(registry.register(entry("xai"), tokens()).await.is_err());
+        registry.register(entry("grok"), tokens()).await.unwrap();
+        let grok = registry.lookup("grok").unwrap().unwrap();
+        assert!(
+            !serde_json::to_string(&grok.as_ref())
+                .unwrap()
+                .contains("subscription-token")
+        );
+        let account = grok.account.clone().unwrap();
+        assert!(
+            registry
+                .credential(ProviderId::Xai, account.clone())
+                .await
+                .is_err()
+        );
+        let Secret::Grok(saved) = registry
+            .credential(ProviderId::Grok, account)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(saved.access_token(), "subscription-token");
+        assert_eq!(vault.0.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

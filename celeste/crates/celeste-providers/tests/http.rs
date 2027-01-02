@@ -244,6 +244,85 @@ async fn chat_handles_multiline_events_comments_and_usage_after_finish() {
 }
 
 #[tokio::test]
+async fn xai_and_grok_send_responses_payload_to_their_endpoints() {
+    let stream = include_str!("fixtures/grok_responses.sse").to_owned();
+    for provider in [ProviderId::Xai, ProviderId::Grok] {
+        let (addr, server) = serve(stream.clone()).await;
+        let credential = if provider == ProviderId::Grok {
+            "subscription-token"
+        } else {
+            "api-key"
+        };
+        let model = ProviderModel::new(
+            provider
+                .config()
+                .with_endpoint(format!("http://{addr}/v1"))
+                .with_key(credential),
+            "grok-4.7",
+        )
+        .unwrap();
+        let answer = model
+            .complete(
+                &CompletionRequest::user("hello")
+                    .with_system("be helpful")
+                    .with_session_id("sess-1")
+                    .with_reasoning(celeste_core::Reasoning::High),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.text(), "hi");
+        assert_eq!(answer.reasoning().as_deref(), Some("plan"));
+        let (head, body) = server.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("POST /v1/responses HTTP/1.1"), "{head}");
+        assert_eq!(lower.matches("authorization:").count(), 1);
+        assert!(lower.contains(&format!("authorization: bearer {credential}")));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["model"], "grok-4.7");
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["store"], false);
+        assert_eq!(json["instructions"], "be helpful");
+        assert_eq!(json["input"][0]["content"], "hello");
+        assert_eq!(json["prompt_cache_key"], "sess-1");
+        assert_eq!(json["reasoning"]["effort"], "high");
+    }
+}
+
+#[tokio::test]
+async fn grok_requires_sign_in_and_never_falls_back_to_xai_env() {
+    use celeste_core::{ModelError, model::ProviderErrorKind as Kind};
+    assert!(
+        ProviderId::Grok
+            .implementation()
+            .defaults()
+            .variables
+            .is_empty()
+    );
+    let grok = ProviderModel::new(
+        ProviderId::Grok
+            .config()
+            .with_endpoint("http://127.0.0.1:9/v1"),
+        "grok-4.7",
+    )
+    .unwrap();
+    let err = grok
+        .complete(&CompletionRequest::user("hello"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ModelError::Provider {
+                kind: Kind::InvalidResponse,
+                message,
+                ..
+            } if message == "requires sign-in"
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn partial_responses_and_in_band_errors_never_confirm_a_completion() {
     for stream in [
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",

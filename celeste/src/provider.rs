@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, IsTerminal};
 
 use celeste_client::{Client, ProviderId, ProviderRegistration};
+use celeste_providers::ProviderAuth;
 use clap::{Args, Subcommand};
 
 #[derive(Subcommand)]
@@ -50,28 +51,47 @@ impl Add {
             id: self.provider,
             api_key: None,
         };
-        if self.provider == ProviderId::Codex {
-            if self.key_stdin {
-                return Err("codex uses browser sign-in; omit --key-stdin".into());
-            }
-            if !self.catalog_only {
-                registration.api_key = Some(celeste_server::codex::authorize().await?);
-            }
-        } else if !self.catalog_only {
-            let secret = if self.key_stdin {
-                if io::stdin().is_terminal() {
-                    return Err("--key-stdin requires a pipe; omit it for a hidden prompt".into());
+        match self.provider.auth() {
+            ProviderAuth::CodexOAuth => {
+                if self.key_stdin {
+                    return Err("codex uses browser sign-in; omit --key-stdin".into());
                 }
-                let mut line = String::new();
-                io::stdin().lock().read_line(&mut line)?;
-                line
-            } else {
-                rpassword::prompt_password("Provider API key: ")?
-            };
-            if secret.trim().is_empty() {
-                return Err("empty API key".into());
+                if !self.catalog_only {
+                    registration.api_key = Some(celeste_server::codex::authorize().await?);
+                }
             }
-            registration.api_key = Some(secret.trim().to_owned());
+            ProviderAuth::GrokOAuth => {
+                if self.key_stdin {
+                    return Err("grok uses device sign-in; omit --key-stdin".into());
+                }
+                if !self.catalog_only {
+                    registration.api_key = Some(
+                        celeste_server::grok::authorize(|url, code| {
+                            println!(
+                                "Open this URL in your browser and enter the code:\n\n  {url}\n\n  Code: {code}\n"
+                            );
+                        })
+                        .await?,
+                    );
+                }
+            }
+            ProviderAuth::ApiKey if !self.catalog_only => {
+                let secret = if self.key_stdin {
+                    if io::stdin().is_terminal() {
+                        return Err("--key-stdin requires a pipe; omit it for a hidden prompt".into());
+                    }
+                    let mut line = String::new();
+                    io::stdin().lock().read_line(&mut line)?;
+                    line
+                } else {
+                    rpassword::prompt_password("Provider API key: ")?
+                };
+                if secret.trim().is_empty() {
+                    return Err("empty API key".into());
+                }
+                registration.api_key = Some(secret.trim().to_owned());
+            }
+            ProviderAuth::ApiKey => (),
         }
         Ok(registration)
     }
@@ -136,8 +156,41 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    use super::ProviderId;
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn provider_auth_flows_are_wired() {
+        use celeste_providers::ProviderAuth;
+        assert!(matches!(ProviderId::Xai.auth(), ProviderAuth::ApiKey));
+        assert!(matches!(ProviderId::Codex.auth(), ProviderAuth::CodexOAuth));
+        assert!(matches!(ProviderId::Grok.auth(), ProviderAuth::GrokOAuth));
+        assert!(matches!(ProviderId::OpenAi.auth(), ProviderAuth::ApiKey));
+    }
+
+    #[tokio::test]
+    async fn oauth_providers_reject_piped_keys_and_catalog_only_skips_sign_in() {
+        for id in [ProviderId::Grok, ProviderId::Codex] {
+            let add = super::Add {
+                provider: id,
+                key_stdin: true,
+                catalog_only: false,
+            };
+            let error = add.registration().await.err().unwrap();
+            assert!(error.to_string().contains("key-stdin"));
+        }
+        for id in [ProviderId::Grok, ProviderId::Codex, ProviderId::Xai] {
+            let add = super::Add {
+                provider: id,
+                key_stdin: false,
+                catalog_only: true,
+            };
+            let registration = add.registration().await.unwrap();
+            assert_eq!(registration.id, id);
+            assert!(registration.api_key.is_none());
+        }
+    }
 
     #[test]
     fn only_native_providers_can_be_added() {

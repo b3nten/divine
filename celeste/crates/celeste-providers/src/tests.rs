@@ -11,10 +11,216 @@ fn native_ids_are_explicit_and_have_one_canonical_spelling() {
     for provider in ProviderId::ALL {
         assert_eq!(provider.id().parse(), Ok(provider));
     }
+    assert_eq!("xai".parse(), Ok(Xai));
+    assert_eq!("grok".parse(), Ok(Grok));
     assert_eq!("fireworks".parse(), Ok(Fireworks));
     assert_eq!("open-router".parse(), Ok(OpenRouter));
     assert!("anthropic".parse::<ProviderId>().is_err());
+    assert!("x-ai".parse::<ProviderId>().is_err());
     assert!("openai::custom".parse::<ProviderId>().is_err());
+    assert_eq!(serde_json::to_value(Xai).unwrap(), json!("xai"));
+    assert_eq!(serde_json::to_value(Grok).unwrap(), json!("grok"));
+    assert_eq!(serde_json::from_value::<ProviderId>(json!("xai")).unwrap(), Xai);
+    assert_eq!(serde_json::from_value::<ProviderId>(json!("grok")).unwrap(), Grok);
+}
+
+#[test]
+fn provider_auth_matches_registration_and_signing_flows() {
+    assert_eq!(Codex.auth(), ProviderAuth::CodexOAuth);
+    assert_eq!(Grok.auth(), ProviderAuth::GrokOAuth);
+    for provider in ProviderId::ALL {
+        let expected = match provider {
+            Codex => ProviderAuth::CodexOAuth,
+            Grok => ProviderAuth::GrokOAuth,
+            _ => ProviderAuth::ApiKey,
+        };
+        assert_eq!(provider.auth(), expected, "{provider:?}");
+    }
+    assert_eq!(Xai.auth(), ProviderAuth::ApiKey);
+}
+
+#[test]
+fn xai_and_grok_defaults_share_the_xai_catalog_and_responses_model() {
+    let xai = Xai.implementation().defaults();
+    assert_eq!(xai.endpoint, "https://api.grok.com/v1");
+    assert_eq!(xai.catalog, "xai");
+    assert_eq!(xai.variables, &["XAI_API_KEY"]);
+    assert_eq!(xai.model, "grok-4.7");
+
+    let grok = Grok.implementation().defaults();
+    assert_eq!(grok.endpoint, "https://api.x.ai/v1");
+    assert_eq!(grok.catalog, "xai");
+    assert!(grok.variables.is_empty());
+    assert_eq!(grok.model, "grok-4.7");
+
+    assert_eq!(Xai.config().endpoint, "https://api.grok.com/v1");
+    assert_eq!(Grok.config().endpoint, "https://api.x.ai/v1");
+    assert!(!Xai.inputs(None).pdf);
+    assert!(!Grok.inputs(None).pdf);
+    assert!(Xai.inputs(None).image);
+    assert!(Grok.inputs(None).image);
+}
+
+#[test]
+fn grok_family_effort_is_capped_or_omitted_by_model() {
+    let effort = |provider: ProviderId, model: &str, reasoning: Reasoning| {
+        encode(
+            provider,
+            model,
+            &CompletionRequest::user("hi").with_reasoning(reasoning),
+        )
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    };
+
+    for provider in [Xai, Grok] {
+        for model in ["grok-4.7", "grok-4.6", "grok-4.7-latest", "grok-4.6-latest"] {
+            for (level, expected) in [
+                (Reasoning::Low, "low"),
+                (Reasoning::Medium, "medium"),
+                (Reasoning::High, "high"),
+                (Reasoning::Max, "xhigh"),
+            ] {
+                assert_eq!(
+                    effort(provider, model, level).as_deref(),
+                    Some(expected),
+                    "{provider:?} {model} {level:?}"
+                );
+            }
+            assert_eq!(effort(provider, model, Reasoning::Off), None);
+        }
+        for model in ["grok-4.5", "grok-4.5-latest"] {
+            for (level, expected) in [
+                (Reasoning::Low, "low"),
+                (Reasoning::Medium, "medium"),
+                (Reasoning::High, "high"),
+                (Reasoning::Max, "high"),
+            ] {
+                assert_eq!(
+                    effort(provider, model, level).as_deref(),
+                    Some(expected),
+                    "{provider:?} {model} {level:?}"
+                );
+            }
+            assert_eq!(effort(provider, model, Reasoning::Off), None);
+        }
+        for model in [
+            "grok-build-0.1",
+            "grok-4.20",
+            "grok-4.20-0309-reasoning",
+            "grok-4.20-multi-agent-0309",
+        ] {
+            for level in [
+                Reasoning::Off,
+                Reasoning::Low,
+                Reasoning::Medium,
+                Reasoning::High,
+                Reasoning::Max,
+                Reasoning::Budget(2000),
+            ] {
+                assert_eq!(
+                    effort(provider, model, level),
+                    None,
+                    "{provider:?} {model} {level:?}"
+                );
+            }
+        }
+        assert_eq!(
+            effort(provider, "test", Reasoning::Max).as_deref(),
+            Some("xhigh")
+        );
+    }
+
+    let request = CompletionRequest::user("hi")
+        .with_reasoning(Reasoning::Max)
+        .with_extra("reasoning", json!({"effort": "xhigh", "summary": "auto"}));
+    let capped = encode(Xai, "grok-4.5", &request);
+    assert_eq!(capped["reasoning"]["effort"], "high");
+    assert_eq!(capped["reasoning"]["summary"], "auto");
+    for model in ["grok-build-0.1", "grok-4.20"] {
+        let omitted = encode(Xai, model, &request);
+        assert!(omitted.get("reasoning").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn grok_family_uses_catalog_reasoning_efforts_when_present() {
+    let wire = |provider: ProviderId, name: &str, levels: &[&str], reasoning: Reasoning| {
+        let mut spec = ModelSpec::new(name, provider.id());
+        spec.reasoning_efforts = levels.iter().map(|level| (*level).to_owned()).collect();
+        provider
+            .implementation()
+            .request(
+                &spec,
+                &CompletionRequest::user("hi").with_reasoning(reasoning),
+            )
+            .unwrap()
+            .body
+    };
+
+    let body = wire(
+        Xai,
+        "grok-4.7",
+        &["low", "medium", "high", "xhigh"],
+        Reasoning::Max,
+    );
+    assert_eq!(body["reasoning"]["effort"], "xhigh");
+    let body = wire(
+        Grok,
+        "grok-4.6",
+        &["low", "medium", "high"],
+        Reasoning::Max,
+    );
+    assert_eq!(body["reasoning"]["effort"], "high");
+    let body = wire(
+        Xai,
+        "grok-4.5",
+        &["low", "medium", "high", "xhigh"],
+        Reasoning::Max,
+    );
+    assert_eq!(body["reasoning"]["effort"], "high");
+    let body = wire(Xai, "grok-test", &["low", "medium"], Reasoning::High);
+    assert_eq!(body["reasoning"]["effort"], "medium");
+    let body = wire(
+        Xai,
+        "grok-4.7",
+        &["low", "medium", "high", "max"],
+        Reasoning::Max,
+    );
+    assert_eq!(body["reasoning"]["effort"], "max");
+    let body = wire(
+        Xai,
+        "grok-4.7",
+        &["none", "low", "medium"],
+        Reasoning::Off,
+    );
+    assert_eq!(body["reasoning"]["effort"], "none");
+    for model in ["grok-build-0.1", "grok-4.20"] {
+        let body = wire(
+            Xai,
+            model,
+            &["low", "medium", "high"],
+            Reasoning::High,
+        );
+        assert!(body.get("reasoning").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn xai_and_grok_disable_reasoning_for_disabled_models() {
+    let request = CompletionRequest::user("hi").with_reasoning(Reasoning::Max);
+    for (provider, name) in [(Xai, "xai"), (Grok, "grok")] {
+        let mut spec = ModelSpec::new("grok-4.7", name);
+        spec.reasoning = Some(false);
+        let wire = provider
+            .implementation()
+            .request(&spec, &request)
+            .unwrap()
+            .body;
+        assert!(wire.get("reasoning").is_none(), "{provider:?}");
+    }
 }
 
 #[test]
@@ -39,7 +245,7 @@ fn protocols_preserve_optional_tool_parameters_and_schema() {
         assert_eq!(wire["custom"], 42);
         assert_eq!(wire["stream"], true);
         match kind {
-            OpenAi => {
+            OpenAi | Xai | Grok => {
                 assert_eq!(wire["instructions"], "rules");
                 assert_eq!(wire["tools"][0]["parameters"], schema);
                 assert_eq!(wire["tools"][0]["strict"], false);
@@ -376,7 +582,7 @@ fn pdf_tool_outputs_use_native_wire_formats_and_survive_model_switches() {
         assert!(!wire.contains("AQID"));
         assert!(wire.contains("unsupported by this model"));
     }
-    for kind in [Codex, Fireworks, DeepSeek] {
+    for kind in [Codex, Fireworks, DeepSeek, Xai, Grok] {
         assert!(!encode(kind, "test", &req).to_string().contains("AQID"));
     }
     let openai = encode(OpenAi, "test", &req);
@@ -416,7 +622,7 @@ fn chat_rejects_duplicate_ids_changed_names_and_malformed_completed_calls() {
 
 #[test]
 fn responses_replay_interleaves_reasoning_and_calls_only_on_the_original_model() {
-    for kind in [Codex, OpenAi] {
+    for kind in [Codex, OpenAi, Xai, Grok] {
         let mut state = decoder(kind);
         let output = json!([
             {"type":"message","content":[{"type":"output_text","text":"checking"}]},
@@ -583,7 +789,7 @@ fn notices_project_to_user_messages_with_their_wire_text() {
         for kind in ProviderId::ALL {
             let wire = encode(kind, "test", &req);
             match kind {
-                OpenAi | Codex => {
+                OpenAi | Codex | Xai | Grok => {
                     assert_eq!(wire["input"].as_array().unwrap().len(), 1, "{kind:?}");
                     assert_eq!(wire["input"][0]["role"], "user", "{kind:?}");
                     assert_eq!(wire["input"][0]["content"], expected, "{kind:?}");

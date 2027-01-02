@@ -1,6 +1,17 @@
 // Offline test fixture from https://models.dev/api.json (2026-12-30).
-// Capability and limit fields for the six registered provider defaults.
+// Capability and limit fields for registered provider defaults.
 {
+  "xai": {
+    "models": {
+      "grok-4.7": {
+        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+        "tool_call": true,
+        "structured_output": true
+      }
+    }
+  },
   "openai": {
     "models": {
       "gpt-5.4": {

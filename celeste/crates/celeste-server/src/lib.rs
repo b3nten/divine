@@ -1,7 +1,7 @@
 //! Configuration, process lifecycle, authenticated local transport and sessions.
 mod approval;
 mod bash;
-pub use celeste_auth::codex;
+pub use celeste_auth::{codex, grok};
 mod context;
 mod host;
 mod instructions;

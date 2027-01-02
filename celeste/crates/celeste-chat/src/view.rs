@@ -255,9 +255,12 @@ impl App {
         }
         if let Some(registration) = &self.registration {
             let (title, message, help) = registration.display();
+            let inner = usize::from(64.min(screen.width).saturating_sub(4)).max(1);
+            let lines = wrap(&message, inner);
+            let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX).max(1);
             let block = dialog_block(&title, 64).title_bottom(help.fg(dim()));
-            let area = dialog(frame, screen, 64, 1, block);
-            frame.render_widget(Paragraph::new(message).fg(ink()), area);
+            let area = dialog(frame, screen, 64, rows, block);
+            frame.render_widget(Paragraph::new(lines.join("\n")).fg(ink()), area);
         } else if let Some(target) = &self.deleting {
             self.deletion_shown = true;
             let main = modal_area(screen, main);

@@ -181,6 +181,8 @@ enum LibraryProvider {
         switch id.lowercased() {
         case "openai": "OpenAI"
         case "codex": "Codex"
+        case "xai": "SpaceXSI"
+        case "grok": "Grok"
         case "mistral": "Mistral"
         case "deepseek": "DeepSeek"
         case "openrouter": "OpenRouter"

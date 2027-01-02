@@ -12,7 +12,7 @@ Pick the smallest layer that owns the work you need. Only the server needs a run
 | `celeste-sandbox` | Restricted subprocess execution independent of the agent and model |
 | `celeste-client` | Remote inference, persistent sessions, or an embedded text or voice assistant with local tools |
 | `celeste-protocol` | Shared HTTP, SSE and WebSocket messages |
-| `celeste-auth` | OS keychain access and Codex browser authentication |
+| `celeste-auth` | OS keychain access, Codex browser sign-in and Grok device authorization |
 | `celeste-server` | Provider registry, approvals, SQLite storage and live threads |
 | `celeste-chat` | Ratatui chat client and multiline editor |
 | `celeste-audio` | Optional device capture, echo cancellation, resampling and playback via `celeste-client`’s `audio` feature |
@@ -44,10 +44,18 @@ Both `celeste provider add` and `/provider add` accept only the supported provid
 |---|---|---|
 | `openai` | Responses | `OPENAI_API_KEY` |
 | `codex` | Responses (ChatGPT subscription) | Server only, after sign-in |
+| `xai` | Responses (SpaceXSI / Grok API, metered) | `XAI_API_KEY` |
+| `grok` | Responses (Grok subscription, experimental) | Server only, after device sign-in |
 | `mistral` | Chat Completions | `MISTRAL_API_KEY` |
 | `deepseek` | Chat Completions | `DEEPSEEK_API_KEY` |
 | `openrouter` | Chat Completions | `OPENROUTER_API_KEY` or `OPEN_ROUTER_API_KEY` |
 | `fireworks-ai` | Chat Completions | `FIREWORKS_API_KEY` |
+
+For the metered Grok API, use `celeste provider add xai` or `/provider add xai` and enter your API key at the masked prompt. Choose `xai:<model>` in `/model`.
+
+For **experimental Grok subscription access**, run `celeste provider add grok` or `/provider add grok`, visit the displayed HTTPS URL, and enter the short code. The server stores the tokens in the OS keychain and refreshes them as needed. Select `grok:<model>` to use the subscription. Celeste never switches to `xai` when sign-in fails or subscription usage runs out.
+
+`grok` uses the authenticated subscription model listing and supplements it with matching models.dev metadata. `celeste provider add grok --catalog-only` requires a previous sign-in. Use `celeste provider models grok --all` if the picker omits a model with incomplete metadata. Celeste uses the public Grok CLI OAuth client with `referrer=celeste`, so the consent screen may name Grok Build. `CELESTE_GROK_CLIENT_ID` is an optional override for new sign-ins. Live subscription access and eligibility remain unverified.
 
 For an OpenAI Codex subscription, use `provider add codex`. The CLI opens the browser for OpenAI sign-in on the loopback callback registered for Codex, then the server stores and refreshes the credential in the OS keychain. The `codex` provider uses the `openai` models.dev catalog and sends requests to the Codex backend with the Responses API; model availability depends on the subscription.
 

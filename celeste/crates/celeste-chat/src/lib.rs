@@ -99,7 +99,7 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => break,
             _ = tick.tick() => {
-                let animate = app.busy() && app.approvals.is_empty() && last_draw.elapsed() >= Duration::from_millis(160);
+                let animate = (app.busy() && app.approvals.is_empty() || app.registration.as_ref().is_some_and(|registration| registration.polling())) && last_draw.elapsed() >= Duration::from_millis(160);
                 if dirty || animate {
                     terminal.draw(|frame| app.draw(frame))?;
                     dirty = false;

@@ -104,6 +104,8 @@ pub struct ModelSpec {
     pub input: InputCapabilities,
     /// None means the catalog made no claim, not that the feature is disabled.
     pub reasoning: Option<bool>,
+    /// Some reasoning models run at a fixed effort and reject the effort parameter.
+    pub supports_reasoning_effort: Option<bool>,
     pub reasoning_efforts: Vec<String>,
     pub structured_output: Option<bool>,
     pub temperature: Option<bool>,
@@ -119,6 +121,7 @@ impl ModelSpec {
             tools: true,
             input: InputCapabilities::ALL,
             reasoning: None,
+            supports_reasoning_effort: None,
             reasoning_efforts: vec![],
             structured_output: None,
             temperature: None,

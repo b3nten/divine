@@ -9,5 +9,7 @@ mod stream;
 mod tests;
 mod transport;
 pub use model::ProviderModel;
-pub use provider::{Provider, ProviderConfig, ProviderDefaults, ProviderId, ProviderRequest};
+pub use provider::{
+    Provider, ProviderAuth, ProviderConfig, ProviderDefaults, ProviderId, ProviderRequest,
+};
 pub use stream::StreamDecoder;

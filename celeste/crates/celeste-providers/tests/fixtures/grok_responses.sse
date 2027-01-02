@@ -1,0 +1,8 @@
+data: {"type":"response.created","response":{"id":"resp_xai","status":"in_progress"}}
+
+data: {"type":"response.reasoning_summary_text.delta","content_index":0,"delta":"plan","output_index":0}
+
+data: {"type":"response.output_text.delta","content_index":0,"delta":"hi","output_index":1}
+
+data: {"type":"response.completed","response":{"id":"resp_xai","status":"completed","model":"grok-4.7","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":2,"output_tokens":1}}}
+

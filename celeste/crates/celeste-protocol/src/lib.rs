@@ -9,7 +9,7 @@ pub use celeste_agent::{
     PendingMessage, QueueId, SettingsChange, SubagentInstance, ThreadId, TurnId, TurnOutcome,
 };
 use celeste_core::{Message, Reasoning, ToolCall, UserPart};
-pub use celeste_providers::ProviderId;
+pub use celeste_providers::{ProviderAuth, ProviderId};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 

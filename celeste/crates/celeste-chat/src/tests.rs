@@ -182,6 +182,14 @@ async fn provider_picker_and_direct_sign_in_work_from_the_session_list() {
         names,
         celeste_client::ProviderId::ALL.map(celeste_client::ProviderId::id)
     );
+    let hints: Vec<_> = menu
+        .choices
+        .iter()
+        .map(|choice| (choice.label.as_str(), choice.hint.as_str()))
+        .collect();
+    assert!(hints.contains(&("codex", "Browser sign-in")));
+    assert!(hints.contains(&("xai", "SpaceXSI API key")));
+    assert!(hints.contains(&("grok", "Grok subscription")));
     enter(&mut app, "fireworks").await;
     assert!(render(&mut app, 90, 20).contains("fireworks-ai · API key"));
     app.handle(ctrl('c')).await.unwrap();
@@ -192,6 +200,37 @@ async fn provider_picker_and_direct_sign_in_work_from_the_session_list() {
     enter(&mut app, "/provider add codex --catalog-only").await;
     assert!(render(&mut app, 90, 20).contains("Registering provider"));
     assert!(app.on_list());
+}
+
+#[tokio::test]
+async fn grok_device_login_shows_link_and_code_and_cancels() {
+    let mut app = fixture();
+    enter(&mut app, "/provider add grok").await;
+    let screen = render(&mut app, 90, 20);
+    assert!(screen.contains("grok · Sign in"));
+    assert!(screen.contains("Continue in your browser"));
+    let url = "https://accounts.x.ai/oauth2/device";
+    let code = "ABCD-1234";
+    assert!(
+        app.registration
+            .as_mut()
+            .unwrap()
+            .show_grok_prompt(url, code)
+    );
+    let screen = render(&mut app, 90, 20);
+    assert!(screen.contains(url));
+    assert!(screen.contains(code));
+    app.handle(key(KeyCode::Esc)).await.unwrap();
+    assert!(app.registration.is_none());
+}
+
+#[tokio::test]
+async fn xai_uses_the_api_key_prompt() {
+    let mut app = fixture();
+    enter(&mut app, "/provider add xai").await;
+    assert!(render(&mut app, 90, 20).contains("xai · API key"));
+    app.handle(key(KeyCode::Esc)).await.unwrap();
+    assert!(app.registration.is_none());
 }
 
 #[tokio::test]

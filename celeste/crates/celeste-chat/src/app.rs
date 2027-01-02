@@ -11,6 +11,7 @@ use celeste_client::{
     WorkspaceInfo,
 };
 use celeste_core::{Delta, Message, Reasoning};
+use celeste_protocol::ProviderAuth;
 mod attachments;
 use attachments::Load;
 use crossterm::event::{
@@ -428,6 +429,13 @@ impl App {
                 return;
             }
         };
+        // Automatic compaction can fail and resume generation without a new turn.
+        if matches!(
+            kind,
+            EventKind::ReasoningRequested | EventKind::Delta { .. } | EventKind::Committed { .. }
+        ) {
+            self.compacting = false;
+        }
         match kind {
             EventKind::CompactionStarted {
                 id,
@@ -840,10 +848,11 @@ impl App {
         let choices = ProviderId::ALL
             .into_iter()
             .map(|id| {
-                let hint = if id == ProviderId::Codex {
-                    "Browser sign-in"
-                } else {
-                    "API key"
+                let hint = match id.auth() {
+                    ProviderAuth::CodexOAuth => "Browser sign-in",
+                    ProviderAuth::GrokOAuth => "Grok subscription",
+                    ProviderAuth::ApiKey if id == ProviderId::Xai => "SpaceXSI API key",
+                    ProviderAuth::ApiKey => "API key",
                 };
                 Choice::new(id.id(), hint, Action::AddProvider(id))
             })
@@ -858,7 +867,7 @@ impl App {
 
     pub fn registration_result(&mut self, result: Result<Option<ProviderInfo>>) {
         match result {
-            Ok(None) => return, // Browser login finished; saving the credential next.
+            Ok(None) => return, // Sign-in finished; saving the credential next.
             Ok(Some(info)) => self.note(format!(
                 "{} registered · {} agent models · /model to choose",
                 info.id,

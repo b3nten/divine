@@ -76,10 +76,10 @@ pub(crate) fn resolve(provider: &str, name: &str) -> celeste_core::Result<Arc<dy
             model: name.into(),
             message,
         })?;
-    if kind == ProviderId::Codex {
+    if kind.auth() != celeste_providers::ProviderAuth::ApiKey {
         return Err(ModelError::BadModel {
             model: name.into(),
-            message: "sign in with provider add codex first".into(),
+            message: format!("sign in with provider add {} first", kind.id()),
         });
     }
     Ok(Arc::new(ProviderModel::new(kind.config(), name)?))

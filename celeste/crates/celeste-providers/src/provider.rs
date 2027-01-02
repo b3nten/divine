@@ -3,6 +3,13 @@ use celeste_core::{CompletionRequest, InputCapabilities, ModelSpec, Result};
 use serde_json::Value;
 use std::{fmt, str::FromStr};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderAuth {
+    ApiKey,
+    CodexOAuth,
+    GrokOAuth,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     OpenAi,
@@ -11,16 +18,20 @@ pub enum ProviderId {
     DeepSeek,
     OpenRouter,
     Fireworks,
+    Xai,
+    Grok,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::OpenAi,
         Self::Codex,
         Self::Mistral,
         Self::DeepSeek,
         Self::OpenRouter,
         Self::Fireworks,
+        Self::Xai,
+        Self::Grok,
     ];
 
     pub fn id(self) -> &'static str {
@@ -31,6 +42,16 @@ impl ProviderId {
             Self::DeepSeek => "deepseek",
             Self::OpenRouter => "openrouter",
             Self::Fireworks => "fireworks-ai",
+            Self::Xai => "xai",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub fn auth(self) -> ProviderAuth {
+        match self {
+            Self::Codex => ProviderAuth::CodexOAuth,
+            Self::Grok => ProviderAuth::GrokOAuth,
+            _ => ProviderAuth::ApiKey,
         }
     }
 
@@ -42,6 +63,8 @@ impl ProviderId {
             Self::Codex => &Codex,
             Self::OpenRouter => &OpenRouter,
             Self::Fireworks => &Fireworks,
+            Self::Xai => &Xai,
+            Self::Grok => &Grok,
         }
     }
 
